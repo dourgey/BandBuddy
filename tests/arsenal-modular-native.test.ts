@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import { createEffectModule, defaultEffectChain, moduleChain, type EffectModule } from '../packages/shared/src/arsenal.js'
 
-const executable = path.resolve('native/audio-host/build/win32-x64/effects/Release/bandbuddy-effects-test.exe')
+const executable = path.resolve('native/audio-host/build', `${process.platform}-${process.arch}`, 'effects', ...(process.platform === 'win32' ? ['Release'] : []), `bandbuddy-effects-test${process.platform === 'win32' ? '.exe' : ''}`)
 let directory: string
 const frames = 24000
 const source = new Float32Array(frames * 2)

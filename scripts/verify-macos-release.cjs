@@ -18,7 +18,12 @@ async function smokeApp(app, directory) {
   })
   const line = stdout.split(/\r?\n/).find(line => line.startsWith('BAND_BUDDY_SMOKE '))
   const result = line ? JSON.parse(line.slice('BAND_BUDDY_SMOKE '.length)) : null
-  if (result?.apiType !== 'object' || !result.ffmpegReady) throw new Error('MAC_PACKAGED_SMOKE_FAILED')
+  if (result?.apiType !== 'object' || !['unchecked', 'verified'].includes(result.ffmpegVerification)) throw new Error('MAC_PACKAGED_SMOKE_FAILED')
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    const { stdout: version } = await run(path.join(app, 'Contents/Resources/bin', tool), ['-version'])
+    if (!version.startsWith(tool + ' version ')) throw new Error('MAC_PACKAGED_TOOL_FAILED:' + tool)
+  }
+  result.packagedFfmpegExecution = true
   return result
 }
 
