@@ -187,6 +187,18 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 13px; heigh
   .dialog-content { max-height: calc(100dvh - 24px); padding: 20px; }
 }
 
+@media (max-width: 650px) {
+  .app-shell > .titlebar { height: 82px; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: 44px 38px; column-gap: 5px; row-gap: 0; padding-left: 8px; }
+  .titlebar > .brand { grid-area: 1 / 1; }
+  .titlebar > .title-actions { grid-area: 1 / 2; min-width: 0; gap: 2px; }
+  .titlebar > .top-nav { grid-row: 2; grid-column: 1 / -1; width: 100%; justify-self: stretch; justify-content: flex-start; padding-right: 8px; }
+  .titlebar .quiet-button { padding-inline: 4px; gap: 3px; }
+  .titlebar .title-divider { margin-inline: 2px; }
+  .titlebar .window-controls { margin-left: 0; }
+  .titlebar .window-controls button { width: 26px; }
+  .app-shell > .realtime-page { height: calc(100vh - 82px); }
+}
+
 .ws-page { --ws-green: var(--success); --ws-gold: var(--accent); height: calc(100dvh - 56px); }
 .arsenal-page, .rehearsal-page { height: calc(100dvh - 56px); }
 .arsenal-workspace { grid-template-rows: 72px minmax(180px, 1fr) 56px auto minmax(64px, auto); }

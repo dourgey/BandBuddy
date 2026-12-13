@@ -1,6 +1,6 @@
 import { StartupCoordinator, readStartupAppearance } from './startup.js'
 import { RealtimeSeparationService } from './realtime-separation.js'
-import { REALTIME_EVENT } from '@shared/realtime-separation.js'
+import { REALTIME_EVENT, REALTIME_LEVELS } from '@shared/realtime-separation.js'
 import { databaseNeedsPreparation, startDatabasePreparation } from './database-preparation.js'
 import { normalizeAppearance, resolveTheme, themeBackground, type Appearance } from '@shared/appearance.js'
 import { ArsenalService } from './arsenal.js'
@@ -476,7 +476,7 @@ else {
     }
     let topologyCheck: Promise<void> | null = null
     const devicesChanged = (): Promise<void> => {
-      void realtimeSeparation?.invalidate('音频设备已变化，请重新测试')
+      void realtimeSeparation?.invalidate('音频设备已变化，请确认来源和输出设备')
       if (topologyCheck) return topologyCheck
       if (startupRecovery.safeMode || !(recording?.isActive() || rehearsalRecording?.isActive() || arsenal.monitorState().active)) return Promise.resolve()
       topologyCheck = (async () => {
@@ -505,8 +505,9 @@ else {
     realtimeSeparation = new RealtimeSeparationService(paths, database, runtime,
       state => { emit(REALTIME_EVENT, state); if (state.phase !== 'idle' && state.phase !== 'failed') environmentManager?.deferForLiveAudio() },
       () => Boolean(recording?.isActive() || rehearsalRecording?.isActive() || liveMonitor || audioHost.isTestSession()),
-      () => Boolean(scheduler?.isBusy() || media.isModelBusy()), () => scheduler?.kick())
-    powerMonitor.on('suspend', () => { void realtimeSeparation?.invalidate('系统已休眠，请重新测试') })
+      () => Boolean(scheduler?.isBusy() || media.isModelBusy()), () => scheduler?.kick(),
+      levels => { if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) emit(REALTIME_LEVELS, levels) })
+    powerMonitor.on('suspend', () => { void realtimeSeparation?.invalidate('系统已休眠，恢复后请确认音频设备') })
     recording.beforeDeleteTake = takeId => nativeAudio.releaseRecording(takeId)
     registerIpc({
       realtimeSeparation,

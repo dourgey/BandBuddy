@@ -1,3 +1,4 @@
+import { PracticeTools } from '../components/PracticeTools.js'
 import { RecordingEffects } from '../arsenal/RecordingEffects.js'
 import { TrackMeter } from '../components/TrackMeter.js'
 import { promptAction } from '../components/ui/confirm.js'
@@ -39,7 +40,8 @@ import { SelectMenu } from '../components/SelectMenu.js'
 import { Waveform } from '../components/Waveform.js'
 import { VolumeControl } from '../components/VolumeControl.js'
 import { clamp, isImpliedMuted, isSilenced, silenceToggle } from '../utils.js'
-import { practiceMix } from '@shared/practice-mix.js'
+import { restoreSegment } from '@shared/practice-training.js'
+import { listeningTracks, practiceMix } from '@shared/practice-mix.js'
 import '../vocal-split.css'
 
 const icons: Record<StemType, typeof Mic2> = {
@@ -57,6 +59,7 @@ const icons: Record<StemType, typeof Mic2> = {
 }
 
 interface PracticeRoomProps {
+  onOpenScore?(): void
   song: SongDetail
   practice: PracticeState
   currentMs?: number
@@ -120,6 +123,7 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
     const stemType = getStemTypeFromTrackOrderKey(key)
     return stemType === null || (song.sourceFormat === 'existing-stems' ? stems.has(stemType) : isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
   })
+  const audibleTracks = listeningTracks(practice)
   const soloActive = practiceMix(song, practice).solo
   const toggleMute = (
     track: Pick<TrackState, 'muted' | 'gainDb' | 'solo'>,
@@ -266,6 +270,7 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
     <div className="practice-song-caption"><b>{song.title}</b><span>{song.artist || '未知艺术家'}</span></div>
     <section className="practice-heading">
       <button className="outline-button" onClick={onBack}><ArrowLeft size={17} />{backLabel}</button>
+      <PracticeTools key={song.id} {...props} />
       <button className="outline-button" disabled={locked} onClick={onEdit}><Pencil size={16} />编辑信息</button>
       <button className="outline-button" disabled={locked} onClick={onExport}><Upload size={17} />导出</button>
       <button className="outline-button" disabled={locked} onClick={onAddRecordingTrack}><Plus size={17} />添加录音轨</button>
@@ -305,6 +310,16 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
     <div className="practice-workspace">
       <section className="mixer-card">
         <div className="track-list" ref={trackListRef}>
+          {!!practice.segments?.length && <div className="shared-wave-timeline section-flags">
+            {practice.segments.map(segment => {
+              const x = (segment.startMs / song.durationMs - practice.scroll * (1 - 1 / practice.zoom)) * practice.zoom
+              if (x < 0 || x >= 1) return null
+              return <button key={segment.id} style={{ left: `${100 * x}%` }} disabled={locked} title={segment.name + ' · ' + segment.note}
+                aria-pressed={practice.selectedSegmentId === segment.id && practice.loopEnabled} onClick={() => {
+                  onPatch(restoreSegment(song, segment)); onSeek(segment.startMs)
+                }}>{segment.name}</button>
+            })}
+          </div>}
           <SharedPlayhead durationMs={song.durationMs} currentMs={currentMs} zoom={practice.zoom} scroll={practice.scroll} />
           {renderedVisibleTrackOrder.map((key) => {
             const type = getStemTypeFromTrackOrderKey(key)
@@ -317,8 +332,10 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
             }
             if (type) {
               const stem = stems.get(type)
-              const state = practice.tracks.find((track) => track.stemType === type)
+              const manual = practice.tracks.find((track) => track.stemType === type)
                 ?? { stemType: type, gainDb: 0, muted: false, solo: false, outputChannelPair: 1 }
+              const audible = audibleTracks.find((track) => track.stemType === type)
+              const state = audible && audible !== manual ? { ...manual, muted: audible.muted, solo: audible.solo } : manual
               return <TrackRow
                 key={key}
                 {...sharedDragProps}
@@ -354,8 +371,9 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
                 onViewChange={(zoom, scroll) => onPatch({ zoom, scroll })}
               />
             }
-            const recordingTrack = recordingTracks.get(key.slice('recording:'.length))
-            if (!recordingTrack) return null
+            const saved = recordingTracks.get(key.slice('recording:'.length))
+            if (!saved) return null
+            const recordingTrack = saved.solo && practice.listen && practice.listen !== 'mix' ? { ...saved, solo: false } : saved
             return <RecordingTrackRow
               key={key}
               {...sharedDragProps}
@@ -559,6 +577,8 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
   const liveMeter = useRecordingMeterStore((store) => state.recordingTrackId === track.id ? store.meter : null)
   const meter = suppliedMeter ?? liveMeter ?? useRecordingMeterStore.getState().meter
   const activeTake = takes.find((take) => take.id === track.activeTakeId) ?? null
+  const initialOffset = activeTake?.deviceSnapshot?.initialAlignmentOffsetMs
+  const canRestoreOffset = typeof initialOffset === 'number' && Math.abs(initialOffset) <= 1000 && initialOffset !== activeTake?.alignmentOffsetMs
   const practiceMatches = !activeTake || (
     Math.abs(activeTake.playbackRate - practice.playbackRate) < 0.0001
     && (activeTake.pitchSemitones ?? 0) === practice.pitchSemitones
@@ -621,8 +641,13 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
       <div className="take-toolbar">
         {activeTake && <>
           <button disabled={running} title="重命名" onClick={() => renameTake(activeTake)}><Pencil size={13} /></button>
-          {([-10, -1, 1, 10] as const).map((delta) => <button key={delta} disabled={running} onClick={() => onUpdateTake(activeTake.id, { alignmentOffsetMs: clamp(activeTake.alignmentOffsetMs + delta, -1000, 1000) })}>{delta > 0 ? '+' : ''}{delta} ms</button>)}
-          <small>{activeTake.alignmentOffsetMs >= 0 ? '+' : ''}{activeTake.alignmentOffsetMs.toFixed(1)} ms</small>
+          {([-10, -1, 1, 10] as const).map((delta) => <button key={delta} disabled={running || locked} onClick={() => onUpdateTake(activeTake.id, { alignmentOffsetMs: clamp(activeTake.alignmentOffsetMs + delta, -1000, 1000) })}>{delta > 0 ? '+' : ''}{delta} ms</button>)}
+          {canRestoreOffset
+            ? <button disabled={running || locked} title={`恢复录制时的偏移 ${initialOffset.toFixed(1)} ms`}
+                aria-label="恢复录制时的偏移" onClick={() => onUpdateTake(activeTake.id, { alignmentOffsetMs: initialOffset })}>
+                {activeTake.alignmentOffsetMs >= 0 ? '+' : ''}{activeTake.alignmentOffsetMs.toFixed(1)} ms ↶
+              </button>
+            : <small>{activeTake.alignmentOffsetMs >= 0 ? '+' : ''}{activeTake.alignmentOffsetMs.toFixed(1)} ms</small>}
         </>}
         {!practiceMatches && activeTake && <button className="speed-mismatch" onClick={() => onUseTakePractice(activeTake.playbackRate, activeTake.pitchSemitones ?? 0)}>切回 {activeTake.playbackRate.toFixed(2)}× · {(activeTake.pitchSemitones ?? 0) === 0 ? '原调' : `${(activeTake.pitchSemitones ?? 0) > 0 ? '+' : '−'}${Math.abs(activeTake.pitchSemitones ?? 0)} 半音`}</button>}
         {activeRunning && <small className="recording-status">{state.message}{state.sampleRate > 0 ? ` · ${state.sampleRate} Hz · ${state.bufferFrames} f · ${state.latencyMs.toFixed(1)} ms` : ''}{state.xruns > 0 ? ` · xrun ${state.xruns}（可增大 buffer）` : ''}</small>}

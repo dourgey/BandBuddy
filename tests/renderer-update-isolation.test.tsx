@@ -11,7 +11,7 @@ const counters = vi.hoisted(() => ({ library: vi.fn(), engines: vi.fn() }))
 vi.mock('../src/renderer/src/pages/LibraryPage.js', () => ({ LibraryPage: ({ loading }: { loading: boolean }) => { counters.library(); return <p>{loading ? 'loading-library' : 'ready-library'}</p> } }))
 vi.mock('../src/renderer/src/audio-engine.js', () => ({ MultiTrackAudioEngine: class {
   constructor() { counters.engines() }
-  onTime() {} onEnded() {} onError() {} destroy() {} applyPractice() {}
+  onTime() {} onLoop() {} onEnded() {} onError() {} destroy() {} applyPractice() {}
 } }))
 beforeEach(() => {
   vi.clearAllMocks()

@@ -26,6 +26,7 @@ import {
   type StemType
 } from '@shared/domain.js'
 import { lyricFrameAt, lyricWordFrame } from '@shared/lyrics.js'
+import { LoopTrainer } from '@shared/practice-training.js'
 import { nextLoopState, restartPositionMs } from '@shared/playback.js'
 import { MultiTrackAudioEngine } from './audio-engine.js'
 import { PracticePersistence } from './practice-persistence.js'
@@ -64,10 +65,12 @@ export default function App(): React.JSX.Element {
   const client = useQueryClient()
   const [audioEngine] = useState(() => new MultiTrackAudioEngine({ applySongEq: true, nativeTransport: true }))
   const engine = useRef(audioEngine)
+  const trainer = useRef(new LoopTrainer())
   const [practicePersistence] = useState(() => new PracticePersistence(snapshot => window.bandbuddy.library.savePractice(snapshot)))
   const [eqOpen, setEqOpen] = useState(false)
   const songLoadGeneration = useRef(0)
   const [view, setView] = useState<'library' | 'scores' | 'practice' | 'woodshed' | 'rehearsal' | 'arsenal' | 'realtime'>('library')
+  const [scoreRange, setScoreRange] = useState<{ songId: string; a: number; b: number; rate: number } | null>(null)
   const [scoreSourceSongId, setScoreSourceSongId] = useState<string | null>(null)
   const [activeRehearsalId, setActiveRehearsalId] = useState<string | null>(null)
   const [rehearsalReturn, setRehearsalReturn] = useState<{
@@ -238,8 +241,14 @@ export default function App(): React.JSX.Element {
       }),
       window.bandbuddy.library.onUpdated((update) => {
         if (update.kind !== 'updated' || !update.song) { void client.invalidateQueries({ queryKey: ['songs'] }); return }
-        void client.invalidateQueries({ queryKey: ['practice-songs'] })
         const summary = update.song
+        client.setQueriesData<SongSummary[]>({ queryKey: ['practice-songs'] }, list => {
+          const index = list?.findIndex(item => item.id === summary.id) ?? -1
+          if (!list || index < 0) return list
+          const next = list.slice()
+          next[index] = summary
+          return next
+        })
         for (const [key, page] of client.getQueriesData<LibraryPageResult>({ queryKey: ['songs'] })) {
           if (!page) continue
           const index = page.items.findIndex((item) => item.id === update.songId)
@@ -369,6 +378,12 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     engine.current.onTime(setCurrentMs)
+    engine.current.onLoop(() => {
+      const { practice, playing } = usePlayerStore.getState()
+      if (!practice) return
+      const rate = trainer.current.wrap(practice, !playing || isRecordingLocked() || viewRef.current !== 'practice')
+      if (rate !== null) patchPractice({ playbackRate: rate })
+    })
     engine.current.onEnded(() => { releaseAudioSession('practice'); setPlaying(false); setCountInRemaining(0); setCurrentMs(0) })
     engine.current.onError((error) => {
       if (/SIGNALSMITH|PITCH/i.test(String(error))) {
@@ -401,6 +416,8 @@ export default function App(): React.JSX.Element {
       pausePractice(); setPlaying(false); setCountInRemaining(0); releaseAudioSession('practice')
     })
     try {
+      const current = usePlayerStore.getState()
+      trainer.current.start(current.practice, current.currentMs)
       const started = await engine.current.play(countIn, setCountInRemaining)
       if (request !== playbackRequestGeneration.current) return false
       if (!started) releaseAudioSession('practice', session)
@@ -508,6 +525,9 @@ export default function App(): React.JSX.Element {
     const detail = await window.bandbuddy.library.get(typeof summaryOrId === 'string' ? summaryOrId : summaryOrId.id)
     if (generation !== songLoadGeneration.current || isRecordingLocked()) return
     if (!detail) { setToast('歌曲不存在或已被删除'); return }
+    const saved = detail.practice
+    if (saved.loopEnabled && saved.selectedSegmentId && saved.loopStartMs !== null && saved.loopEndMs !== null
+      && (autoPlay || saved.positionMs < saved.loopStartMs || saved.positionMs >= saved.loopEndMs)) saved.positionMs = saved.loopStartMs
     pausePractice()
     setCountInRemaining(0)
     loadSong(detail)
@@ -567,6 +587,7 @@ export default function App(): React.JSX.Element {
     if (!allowAudioAction()) return
     if (!song || !['idle', 'failed'].includes(recordingState.phase)) return
     const position = clamp(milliseconds, 0, song.durationMs)
+    trainer.current.start(usePlayerStore.getState().practice, position)
     engine.current.seek(position)
     setCurrentMs(position)
     patchPractice({ positionMs: position })
@@ -650,6 +671,12 @@ export default function App(): React.JSX.Element {
     // outstanding write will refresh once all optimistic edits are committed.
     if (recordingWrites.current.size) return
     if (updated && revision === songRefreshRevision.current && usePlayerStore.getState().song?.id === updated.id && !isRecordingLocked()) {
+      const changed = updated.stems.length !== current.stems.length || updated.stems.some(stem =>
+        current.stems.find(previous => previous.type === stem.type)?.mediaUrl !== stem.mediaUrl)
+      if (changed) {
+        await engine.current.updateStemSources(updated)
+        if (revision !== songRefreshRevision.current || usePlayerStore.getState().song?.id !== updated.id || isRecordingLocked()) return
+      }
       // The take is already committed. Waveforms/selection must not depend on
       // device reopening or an optional wet-preview render succeeding.
       updateSongDetails(updated)
@@ -805,6 +832,7 @@ export default function App(): React.JSX.Element {
     const current = usePlayerStore.getState().song
     if (!current) return
     ++songRefreshRevision.current
+    if (usePlayerStore.getState().practice?.listen && usePlayerStore.getState().practice?.listen !== 'mix') patchPractice({ listen: 'mix' })
     const updated = { ...current, recordingTracks: current.recordingTracks.map(track => track.id === recordingTrackId ? { ...track, ...patch } : track) }
     updateSongDetails(updated)
     engine.current.updateRecordingMix(updated)
@@ -1027,9 +1055,20 @@ export default function App(): React.JSX.Element {
     />
     <EnvironmentStatus compact start onNotify={setToast} />
     <Suspense fallback={<main className="page"><p role="status">正在打开…</p></main>}>
-    {(visitedRooms.scores || view === 'scores') && <div className="kept-audio-page" style={{ display: view === 'scores' ? 'contents' : 'none' }} aria-hidden={view !== 'scores'} inert={view !== 'scores'}><ScoresPage active={view === 'scores'} outputDeviceId={settings?.audioOutputDeviceId} sourceSongId={scoreSourceSongId} onSourceHandled={() => setScoreSourceSongId(null)} onToast={setToast} /></div>}
+    {(visitedRooms.scores || view === 'scores') && <div className="kept-audio-page" style={{ display: view === 'scores' ? 'contents' : 'none' }} aria-hidden={view !== 'scores'} inert={view !== 'scores'}><ScoresPage active={view === 'scores'} outputDeviceId={settings?.audioOutputDeviceId} sourceSongId={scoreSourceSongId} range={scoreRange} onSourceHandled={() => { setScoreSourceSongId(null); setScoreRange(null) }}
+      onReturnRange={async (songId, a, b) => {
+        if (isRecordingLocked()) return
+        if (song?.id !== songId) await openSong(songId)
+        const current = usePlayerStore.getState()
+        if (current.song?.id !== songId || isRecordingLocked()) return
+        const start = Math.round(a * 1000), end = Math.min(current.song.durationMs, Math.round(b * 1000))
+        if (end - start < 100) { setToast('谱面选区超出原曲或不足 0.1 秒'); return }
+        pausePractice(); setPlaying(false); setView('practice')
+        patchPractice({ loopStartMs: start, loopEndMs: end, loopEnabled: true, selectedSegmentId: null, positionMs: start })
+        engine.current.seek(start); setCurrentMs(start)
+      }} onToast={setToast} /></div>}
     {(visitedRooms.woodshed || view === 'woodshed') && <div className="kept-audio-page" style={{ display: view === 'woodshed' ? 'contents' : 'none' }} aria-hidden={view !== 'woodshed'} inert={view !== 'woodshed'}><WoodshedPage active={view === 'woodshed'} outputDeviceId={settings?.audioOutputDeviceId} onToast={setToast} /></div>}
-    {view === 'realtime' && <RealtimeSeparation recording={globallyRecording} onToast={setToast} />}
+    {view === 'realtime' && <RealtimeSeparation recording={globallyRecording} runtimeReady={runtime?.status === 'ready'} onToast={setToast} />}
     {view !== 'library' && audioSettingsQuery.isPending ? <main className="page" role="status"><p>正在检测音频设备…</p></main> : view === 'arsenal' ? <ArsenalPage onToast={setToast} /> : view === 'library' ? <LibraryPage
       songs={songs} loading={songsQuery.isLoading} recentSongs={recentQuery.data?.items ?? []} recentTotal={recentQuery.data?.total ?? 0} recentOffset={recentOffset} onRecentPage={setRecentOffset} total={songsQuery.data?.total ?? 0} offset={offset} pageSize={50} onPage={setOffset} error={songsQuery.error ? toUserErrorMessage(songsQuery.error, '无法读取曲库，请重试') : undefined} onRetry={() => void songsQuery.refetch()} query={query} filter={filter} layout={layout}
       onQuery={(value) => { setQuery(value); setOffset(0) }} onFilter={(value) => { setFilter(value); setOffset(0) }} onLayout={setLayout} onImport={() => setImportOpen(true)}
@@ -1048,6 +1087,12 @@ export default function App(): React.JSX.Element {
       guitarSplitReady={(fixtureGuitarPreview === 'ready' && !fixtureGuitarReadyDismissed) || guitarSplitReadySongId === song.id}
       onDismissGuitarSplitReady={() => { setFixtureGuitarReadyDismissed(true); setGuitarSplitReadySongId(null) }}
       backLabel={rehearsalReturn ? '返回排练房' : '返回曲库'}
+      onOpenScore={() => {
+        if (practice.loopStartMs === null || practice.loopEndMs === null || isRecordingLocked()) return
+        pausePractice(); setPlaying(false)
+        setScoreRange({ songId: song.id, a: practice.loopStartMs / 1000, b: practice.loopEndMs / 1000, rate: practice.playbackRate })
+        void changeView('scores')
+      }}
       onBack={() => void returnFromPractice()} onSeek={seek} onPatch={patch => { if (allowAudioAction()) patchPractice(patch) }} onGuitarSplit={(enabled) => void setGuitarSplitMode(enabled)} onTrack={(stem, patch) => { if (allowAudioAction()) patchTrack(stem, patch) }}
       onSelected={setSelectedStem} onExport={() => setExportOpen(true)} onAddRecordingTrack={() => void createRecordingTrack()} onEdit={() => { setMetadataSong(song); setMetadataOpen(true) }}
       onMore={() => { setActionSong(song); setSongActionsOpen(true) }}

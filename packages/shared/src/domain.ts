@@ -299,7 +299,36 @@ export function moveTrackOrder(
   return next
 }
 
+export type ListenMode = 'mix' | 'solo' | 'guide' | 'backing'
+
+export interface PracticeSegment {
+  id: string
+  name: string
+  note: string
+  startMs: number
+  endMs: number
+  playbackRate: number
+  pitchSemitones: number
+  stem: StemType
+  guitarSplitEnabled: boolean
+  vocalSplitEnabled: boolean
+  listen: ListenMode
+}
+
+export interface SeparationVersion {
+  id: string
+  createdAt: string
+  model: string
+  tracks: number
+  active: boolean
+  pending: boolean
+}
+
 export interface PracticeState {
+  segments?: PracticeSegment[]
+  selectedSegmentId?: string | null
+  listen?: ListenMode
+  trainer?: { repeats: number; step: number; target: number } | null
   eq: import('./equalizer.js').SongEqState
   songId: string
   positionMs: number
@@ -342,6 +371,7 @@ export interface StemRecord {
 }
 
 export interface SongSummary {
+  resumeLabel?: string
   id: string
   title: string
   artist: string
@@ -395,6 +425,7 @@ export interface DesktopLyricsPayload {
 
 export interface SongDetail extends SongSummary {
   bpm: number | null
+  beatGrid?: BeatGrid
   beatOffsetMs: number
   musicalKey: string | null
   musicalKeySource: MusicalKeySource | null
@@ -437,6 +468,8 @@ export interface RecordingTake {
 }
 
 export interface RecordingDeviceSnapshot {
+  initialAlignmentOffsetMs?: number
+  segment?: Pick<PracticeSegment, 'id' | 'name' | 'startMs' | 'endMs' | 'stem'>
   compactRecording?: boolean
   clockCorrectionRatio?: number
   pluginFaults?: import('./audio-plugins.js').PluginFaults | null
@@ -484,6 +517,7 @@ export interface RecordingDeviceInfo {
 }
 
 export interface RecordingAudioSettings {
+  playbackCacheMiB?: number
   desktopEngine?: 'native' | 'compatibility'
   backend: AudioBackend
   inputDeviceId: string
@@ -584,7 +618,16 @@ export interface MediaCapabilities {
   internalBitDepth: number
 }
 
+export interface BeatGrid {
+  bpm: number
+  beatOffsetMs: number
+  confidence: number
+  beatsMs: number[]
+  downbeatsMs: number[]
+}
+
 export interface BpmDetectionResult {
+  grid?: BeatGrid
   bpm: number
   confidence: number
   beatOffsetMs: number
@@ -666,6 +709,7 @@ export interface ImportResult {
 }
 
 export interface ExportRequest {
+  alignedPack?: boolean
   songId: string
   kind: 'stems' | 'mix'
   format: ExportFormat

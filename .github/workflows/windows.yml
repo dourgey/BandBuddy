@@ -43,10 +43,15 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Install HQ6 test dependencies
-        run: python -m pip install --disable-pip-version-check -r python/guitar_separator_hq/requirements-test.txt
+        run: python -m pip install --disable-pip-version-check -r python/guitar_separator_hq/requirements-test.txt -r python/worker/tests/requirements.txt
 
       - name: Fetch verified desktop tools
         run: pnpm tools:fetch
+
+      - name: Restore and check licensed drum samples
+        env:
+          BANDBUDDY_DRUM_BASE_URL: ${{ secrets.BANDBUDDY_DRUM_BASE_URL }}
+        run: node scripts/restore-drum-samples.mjs
 
       - name: Validate Python worker
         run: |

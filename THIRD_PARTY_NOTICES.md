@@ -393,3 +393,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+## SubRoFormer
+
+The optional native S′ v2 component links the SRF streaming network and DSP (copyright © 2026 Yihui Xiong) and ggml (copyright © 2023–2026 The ggml authors). Builds containing this component include `SRF-LICENSE.txt` and `ggml-LICENSE.txt` beside the native library. The first use downloads and verifies the FP16 GGUF checkpoint unless an existing local copy passes verification.
+
+The realtime mixer uses the four-stem SubRoFormer architecture and its DSP front end, copyright © 2026 ArchiMickey. The bundled source includes the upstream MIT license, the DSP3 license and the original DSP3 source manifest. BandBuddy downloads the perceptual-finetuned FP16 checkpoint separately and verifies its SHA-256 before use. See [upstream source](https://github.com/ArchiMickey/SubRoFormer/tree/bf4e35aff7905c8cd43b8d7365ffd1bcc7d1df02) and [checkpoint distribution](https://huggingface.co/archimickey/SubRoformer/tree/391ad82f0db325724fcefd40850d51ae27a9c115/checkpoints).

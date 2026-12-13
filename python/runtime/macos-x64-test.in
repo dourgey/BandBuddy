@@ -7,6 +7,7 @@ soundfile==0.14.0
 librosa==0.11.0
 PyYAML==6.0.3
 einops==0.8.1
+safetensors==0.7.0
 beartype==0.18.5
 rotary-embedding-torch==0.3.5
 packaging==26.2

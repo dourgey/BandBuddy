@@ -13,6 +13,9 @@ release-*/
 output/
 electron-builder.local-unsigned.yml
 models/
+!python/worker/muscriptor/models/
+python/worker/muscriptor/models/*
+!python/worker/muscriptor/models/*.py
 coverage/
 playwright-report/
 test-results/

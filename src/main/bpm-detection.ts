@@ -1,4 +1,5 @@
 export interface BpmAnalysis {
+  grid?: import('@shared/domain.js').BeatGrid
   bpm: number
   confidence: number
   /** Position of the beat grid relative to the start of the song. */

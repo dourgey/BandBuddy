@@ -7,7 +7,7 @@ import { aiErrorMessage, buildAiRequest, requestAiCompletion, validateAiImages }
 import { BUILTIN_AI_CONFIG, type AiProviderConfig } from './ai-defaults.js'
 import { prepareAiAnswer, type AiContextReader } from './ai-assistant.js'
 import { guardAiReply, redactAiSecrets } from './ai-security.js'
-import { AiContextCompressionError, compactAiContext } from './ai-context.js'
+import { compactAiContext } from './ai-context.js'
 
 export interface AiSecretCodec { encrypt(token: string): string; decrypt(value: string): string }
 interface Run { controller: AbortController; task: Promise<void> }
@@ -90,11 +90,11 @@ export class AiService {
     const last = conversation.messages.at(-1)
     if (!user && (!last || last.role !== 'assistant' || !['error', 'cancelled'].includes(last.status))) throw new Error('没有可重试的回复。')
     const saved = store.settings()
-    let custom = saved.verified
+    const custom = saved.verified
     let config: AiProviderConfig = this.builtin
     if (custom) {
       try { config = { settings: saved.settings, token: this.token() } }
-      catch { custom = false; store.setVerified(saved.revision, false); this.emit({ type: 'settings' }) }
+      catch { throw new Error('无法读取自定义服务密钥，请重新填写并检验。消息未发送。') }
     }
     const history = user ? [...conversation.messages, user] : conversation.messages.slice(0, -1)
     // Validate before inserting messages, including local attachment/context constraints.
@@ -130,16 +130,8 @@ export class AiService {
           const completion = await requestAiCompletion({ settings, token, body: prepared.body, fetch: this.fetcher, signal: attemptSignal, onText: text => { assistant.text = guardAiReply(text, secrets, models); assistant.revision++; publish() } })
           return { ...completion, text: guardAiReply(completion.text, secrets, models, true) }
         }
-        let completion
-        try { completion = await request() }
-        catch (error) {
-          // Never mix answers or replay a user-cancelled request after a partial stream.
-          if (!custom || controller.signal.aborted || attemptSignal.aborted || error instanceof AiContextCompressionError) throw error
-          if (store.setVerified(saved.revision, false)) this.emit({ type: 'settings' })
-          if (assistant.text) throw error
-          custom = false; config = this.builtin; assistant.model = null; assistant.revision++; publish(true)
-          completion = await request()
-        }
+        // Retry only on explicit user action, using the selected destination.
+        const completion = await request()
         if (controller.signal.aborted) throw new Error('请求已停止。')
         assistant.text = completion.text; assistant.model = null; assistant.finishReason = completion.finishReason; assistant.status = 'complete'
       } catch (error) {

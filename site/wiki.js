@@ -48,7 +48,7 @@
     buttons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.platformSelect === platform)));
     links.forEach(link => { link.hidden = link.dataset.platform !== platform; });
     label.textContent = `正在阅读 ${platforms[platform].name} 使用说明`;
-    issueLink.href = platform === 'ios' ? 'https://qm.qq.com/q/QLjkTrNNeg' : `https://github.com/dourgey/${platforms[platform].repo}/issues`;
+    issueLink.href = platform === 'ios' ? './#community' : `https://github.com/dourgey/${platforms[platform].repo}/issues`;
     issueLink.textContent = platform === 'ios' ? 'QQ 群反馈' : 'GitHub 提交问题';
     document.documentElement.dataset.wikiPlatform = platform;
     search();

@@ -112,7 +112,11 @@ def main() -> None:
         device = "cpu"
         tracker = Audio2Beats(checkpoint_path=args.checkpoint, device=device, dbn=False)
         beats, _downbeats = tracker(audio, sr)
-    print(json.dumps({"type": "result", "analysis": summarize_beats(beats), "device": device}))
+    analysis = summarize_beats(beats)
+    if analysis and len(beats) <= 50000:
+        analysis["beatsMs"] = [round(float(t) * 1000) for t in beats]
+        analysis["downbeatsMs"] = [round(float(t) * 1000) for t in _downbeats]
+    print(json.dumps({"type": "result", "analysis": analysis, "device": device}))
 
 
 if __name__ == "__main__":

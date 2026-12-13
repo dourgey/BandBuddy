@@ -94,31 +94,34 @@ export class ImportService {
     const settings = this.database.getSettings()
     const songRoot = this.paths.songDirectory(settings.libraryRoot, songId)
     const rawRoot = path.join(songRoot, 'source-stems')
-    mkdirSync(rawRoot, { recursive: true })
+    let jobId: string
     try {
-      const files = []
+      mkdirSync(rawRoot, { recursive: true })
+      const files: Array<{ type: typeof options.files[number]['type']; name: string; relPath: string }> = []
       for (const file of options.files) {
         const destination = path.join(rawRoot, `${file.type}${path.extname(file.path).toLowerCase()}`)
         await copyFile(file.path, destination)
         files.push({ type: file.type, name: file.name.trim(), relPath: this.paths.toLibraryRelative(settings.libraryRoot, destination) })
       }
-      this.database.createSong({
-        title: options.title?.trim() || path.basename(path.dirname(options.files[0]!.path)),
-        artist: options.artist?.trim() || '', sourceRelPath: null, sourceHash: null,
-        sourceFormat: 'existing-stems', durationMs, sampleRate: null, channels: null,
-        artworkRelPath: null, status: 'queued', phase: '等待标准化分轨'
-      }, songId)
-      const jobId = this.database.createJob('normalizeStems', songId, 'queued', '等待标准化分轨', {
-        files, targetDurationMs: durationMs, padMismatched: Boolean(options.padMismatched)
-      })
-      this.changed()
-      this.kickJobs()
-      return { songId, jobId, duplicate: null }
+      const commit = () => {
+        this.database.createSong({
+          title: options.title?.trim() || path.basename(path.dirname(options.files[0]!.path)),
+          artist: options.artist?.trim() || '', sourceRelPath: null, sourceHash: null,
+          sourceFormat: 'existing-stems', durationMs, sampleRate: null, channels: null,
+          artworkRelPath: null, status: 'queued', phase: '等待标准化分轨'
+        }, songId)
+        return this.database.createJob('normalizeStems', songId, 'queued', '等待标准化分轨', {
+          files, targetDurationMs: durationMs, padMismatched: Boolean(options.padMismatched)
+        })
+      }
+      jobId = this.database.sqlite.transaction(commit)()
     } catch (error) {
-      this.database.deleteSongRecord(songId)
-      await rm(songRoot, { recursive: true, force: true })
+      await rm(songRoot, { recursive: true, force: true }).catch(cleanup => this.logger.warn('import cleanup failed', { cleanup }))
       throw error
     }
+    this.changed()
+    this.kickJobs()
+    return { songId, jobId, duplicate: null }
   }
 
   async importLyrics(songId: string): Promise<SongDetail | null> {
@@ -168,52 +171,61 @@ export class ImportService {
     const songId = randomUUID()
     const settings = this.database.getSettings()
     const songRoot = this.paths.songDirectory(settings.libraryRoot, songId)
-    const sourceRoot = path.join(songRoot, 'source')
-    mkdirSync(sourceRoot, { recursive: true })
     const selectedExtension = path.extname(sourcePath).toLowerCase()
     const extension = selectedExtension === '.ncm' ? '.mp3' : selectedExtension
-    const copiedSource = path.join(sourceRoot, `original${extension}`)
-    if (selectedExtension === '.ncm') {
-      await this.media.convertNcmToMp3(
-        sourcePath,
-        path.join(sourceRoot, 'decoded.part'),
-        path.join(sourceRoot, 'original.part.mp3'),
-        copiedSource
-      )
-    } else {
-      await copyFile(sourcePath, copiedSource)
-      if (await sha256(copiedSource) !== sourceHash) throw new Error('SOURCE_COPY_HASH_MISMATCH')
-    }
-    const probe = sourceProbe ?? await this.media.probe(copiedSource)
-
-    let artworkRelPath: string | null = null
-    const artwork = path.join(songRoot, 'artwork', 'cover.jpg')
-    if (await this.media.extractArtwork(copiedSource, artwork)) artworkRelPath = this.paths.toLibraryRelative(settings.libraryRoot, artwork)
-    const runtimeReady = (await this.runtime.ensureDetected()).status === 'ready'
-    this.database.createSong({
-      title: options.title?.trim() || probe.title || path.basename(sourcePath, selectedExtension),
-      artist: options.artist?.trim() || probe.artist || '',
-      sourceRelPath: this.paths.toLibraryRelative(settings.libraryRoot, copiedSource),
-      sourceHash,
-      sourceFormat: probe.format ?? extension.slice(1),
-      durationMs: probe.durationMs,
-      sampleRate: probe.sampleRate,
-      channels: probe.channels,
-      artworkRelPath,
-      status: runtimeReady ? 'queued' : 'blockedRuntime',
-      phase: runtimeReady ? '等待分离' : '需要安装分离环境'
-    }, songId)
-    const jobId = this.database.createJob(
-      'separate', songId, runtimeReady ? 'queued' : 'blockedRuntime',
-      runtimeReady ? '等待分离' : '等待安装本地环境',
-      {
-        sourceRelPath: this.paths.toLibraryRelative(settings.libraryRoot, copiedSource),
-        storageFormat: stemStorageFormat(settings.highQualityStems),
-        guitarQuality: settings.guitarSeparationQuality,
-        vocalModelId: VOCAL_SEPARATION_PROFILES[settings.vocalSeparationQuality].modelId,
-        retry: 0
+    let jobId: string
+    try {
+      const sourceRoot = path.join(songRoot, 'source')
+      mkdirSync(sourceRoot, { recursive: true })
+      const copiedSource = path.join(sourceRoot, `original${extension}`)
+      if (selectedExtension === '.ncm') {
+        await this.media.convertNcmToMp3(
+          sourcePath,
+          path.join(sourceRoot, 'decoded.part'),
+          path.join(sourceRoot, 'original.part.mp3'),
+          copiedSource
+        )
+      } else {
+        await copyFile(sourcePath, copiedSource)
+        if (await sha256(copiedSource) !== sourceHash) throw new Error('SOURCE_COPY_HASH_MISMATCH')
       }
-    )
+      const probe = sourceProbe ?? await this.media.probe(copiedSource)
+
+      let artworkRelPath: string | null = null
+      const artwork = path.join(songRoot, 'artwork', 'cover.jpg')
+      if (await this.media.extractArtwork(copiedSource, artwork)) artworkRelPath = this.paths.toLibraryRelative(settings.libraryRoot, artwork)
+      const runtimeReady = (await this.runtime.ensureDetected()).status === 'ready'
+      const commit = () => {
+        this.database.createSong({
+          title: options.title?.trim() || probe.title || path.basename(sourcePath, selectedExtension),
+          artist: options.artist?.trim() || probe.artist || '',
+          sourceRelPath: this.paths.toLibraryRelative(settings.libraryRoot, copiedSource),
+          sourceHash,
+          sourceFormat: probe.format ?? extension.slice(1),
+          durationMs: probe.durationMs,
+          sampleRate: probe.sampleRate,
+          channels: probe.channels,
+          artworkRelPath,
+          status: runtimeReady ? 'queued' : 'blockedRuntime',
+          phase: runtimeReady ? '等待分离' : '需要安装分离环境'
+        }, songId)
+        return this.database.createJob(
+          'separate', songId, runtimeReady ? 'queued' : 'blockedRuntime',
+          runtimeReady ? '等待分离' : '等待安装本地环境',
+          {
+            sourceRelPath: this.paths.toLibraryRelative(settings.libraryRoot, copiedSource),
+            storageFormat: stemStorageFormat(settings.highQualityStems),
+            guitarQuality: settings.guitarSeparationQuality,
+            vocalModelId: VOCAL_SEPARATION_PROFILES[settings.vocalSeparationQuality].modelId,
+            retry: 0
+          }
+        )
+      }
+      jobId = this.database.sqlite.transaction(commit)()
+    } catch (error) {
+      await rm(songRoot, { recursive: true, force: true }).catch(cleanup => this.logger.warn('import cleanup failed', { cleanup }))
+      throw error
+    }
     this.logger.info('source imported', { songId, extension, sourceHash })
     this.changed()
     this.kickJobs()
@@ -249,6 +261,29 @@ export class ImportService {
       retry: 0
     })
     this.database.setJobState(jobId, status, phase, 0)
+    this.changed()
+    this.kickJobs()
+    return jobId
+  }
+
+  async refine(songId: string, group: 'vocals' | 'guitar', quality: 'fast' | 'high'): Promise<string> {
+    const song = this.database.getSong(songId), row = this.database.getSongRow(songId)
+    if (!song || !row?.source_rel_path || !row.active_separation_id) throw new Error('请使用保留原始音频的歌曲')
+    const settings = this.database.getSettings()
+    const file = this.database.getActiveStemFiles(songId).find(item => item.type === group)
+    if (!file) throw new Error('找不到来源轨')
+    const hash = group === 'vocals' ? await sha256(this.paths.resolveLibraryPath(settings.libraryRoot, file.relPath)) : ''
+    const model = group === 'vocals' ? VOCAL_SEPARATION_PROFILES[quality].modelId : 'guitar-' + quality
+    const storageFormat = stemStorageFormat(settings.highQualityStems)
+    const jobId = this.database.sqlite.transaction(() => {
+      const id = this.database.forkVersion(songId, row.active_separation_id!, group, model)
+      if (group === 'vocals') return this.database.queueVocalSplit(songId, hash, VOCAL_SEPARATION_PROFILES[quality].modelId, storageFormat, false, id)!
+      return this.database.createJob('guitarSplit', songId, 'queued', '等待生成吉他候选版本', {
+        candidate: true, baseSeparationId: id, expectedActiveSeparationId: row.active_separation_id,
+        guitarQuality: quality, sourceRelPath: row.source_rel_path, targetDurationMs: song.durationMs,
+        baseEncodingGain: file.encodingGain ?? 1, storageFormat, retry: 0
+      })
+    })()
     this.changed()
     this.kickJobs()
     return jobId
@@ -290,6 +325,7 @@ export class ImportService {
     const existingGuitar = this.database.listJobs().find((job) =>
       job.songId === songId
       && job.type === 'guitarSplit'
+      && (this.database.getJob(job.id)?.payload as { baseSeparationId?: string })?.baseSeparationId === row.active_separation_id
       && !['completed', 'cancelled', 'failed', 'interrupted'].includes(job.status)
     )
     if (existingGuitar) {
@@ -305,7 +341,7 @@ export class ImportService {
       && job.type === 'separate'
       && !['completed', 'cancelled', 'failed', 'interrupted'].includes(job.status)
     )
-    if (existingBase) {
+    if (existingBase && !row.active_separation_id) {
       const full = this.database.getJob(existingBase.id)
       this.database.updateJobPayload(existingBase.id, {
         ...(typeof full?.payload === 'object' && full.payload ? full.payload : {}),

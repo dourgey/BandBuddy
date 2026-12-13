@@ -54,7 +54,7 @@ struct Wasapi {
   ComPtr<IAudioRenderClient> render;
   ComPtr<IAudioClock> clock;
   UINT64 clockFrequency = 0;
-  UINT32 size = 0; double latency = 0; bool started = false;
+  UINT32 size = 0; bool started = false;
   Wasapi(IMMDeviceEnumerator* e, const std::string& id, unsigned rate, bool input) {
     ComPtr<IMMDevice> device; check(e->GetDevice(wide(id).c_str(), &device));
     check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client));
@@ -62,7 +62,7 @@ struct Wasapi {
     f.wBitsPerSample = 32; f.nBlockAlign = 8; f.nAvgBytesPerSec = rate * 8;
     const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | (input ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0);
     check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &f, nullptr));
-    check(client->GetBufferSize(&size)); REFERENCE_TIME delay; check(client->GetStreamLatency(&delay)); latency = delay / 10000000.0;
+    check(client->GetBufferSize(&size));
     if (input) check(client->GetService(IID_PPV_ARGS(&capture)));
     else {
       check(client->GetService(IID_PPV_ARGS(&render))); check(client->GetService(IID_PPV_ARGS(&clock)));
@@ -96,40 +96,54 @@ void run(Engine& e, const Json& c) {
   DWORD task = 0; HANDLE priority = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
   struct Priority { HANDLE h; ~Priority() { if (h) AvRevertMmThreadCharacteristics(h); } } scope{priority};
   input.start(); output.start(); if (test) test->start(); e.opened = true;
-  bool deviceStarving = false;
-  double submittedFrames = 0;
+  OutputClock outputClock;
+  double lastCaptureTime = 0;
+  UINT64 lastCapturePosition = 0;
   while (!e.stop) {
     UINT32 count = 0; check(input.capture->GetNextPacketSize(&count));
     while (count) {
       BYTE* bytes; DWORD flags; UINT64 pos, qpc;
-      check(input.capture->GetBuffer(&bytes, &count, &flags, &pos, &qpc));
-      if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ++e.clockErrors;
+      const auto status = input.capture->GetBuffer(&bytes, &count, &flags, &pos, &qpc);
+      check(status);
+      if (status == AUDCLNT_S_BUFFER_EMPTY) break;
+      double captureTime;
+      if ((flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || !qpc) {
+        ++e.clockErrors;
+        captureTime = lastCaptureTime && pos >= lastCapturePosition
+          ? lastCaptureTime + double(pos - lastCapturePosition) / e.rate
+          : clockSeconds() - double(count) / e.rate;
+      } else {
+        lastCaptureTime = captureTime = qpc / 10000000.0;
+        lastCapturePosition = pos;
+      }
       if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY && e.captured > 0) ++e.drops;
       const auto* samples = reinterpret_cast<float*>(bytes);
       for (unsigned i = 0; i < count; ++i) {
         const bool silent = flags & AUDCLNT_BUFFERFLAGS_SILENT;
-        e.capture(silent ? 0 : samples[2*i], silent ? 0 : samples[2*i+1], qpc / 10000000.0 + double(i) / e.rate);
+        e.capture(silent ? 0 : samples[2*i], silent ? 0 : samples[2*i+1], captureTime + double(i) / e.rate);
       }
       check(input.capture->ReleaseBuffer(count)); check(input.capture->GetNextPacketSize(&count));
     }
     UINT32 padding; check(output.client->GetCurrentPadding(&padding)); const auto available = output.size - padding;
     UINT64 position, qpc;
-    check(output.clock->GetPosition(&position, &qpc));
-    if (!qpc) ++e.clockErrors;
+    const auto status = output.clock->GetPosition(&position, &qpc);
+    check(status);
+    const bool timestampValid = status == S_OK && qpc != 0;
+    if (!timestampValid) ++e.clockErrors;
     const double playedFrames = double(position) * e.rate / output.clockFrequency;
-    // Zero padding alone also occurs exactly at a normal buffer boundary.
-    // Count starvation only when the hardware clock has actually advanced
-    // beyond all submitted audio (one frame permits integer rounding).
-    const bool gap = e.started && playedFrames > submittedFrames + 1;
-    if (gap && !deviceStarving) ++e.underruns;
-    deviceStarving = gap;
-    submittedFrames = std::max(submittedFrames, playedFrames);
+    if (timestampValid && outputClock.observe(playedFrames, padding, e.started)) ++e.underruns;
     if (available) {
       BYTE* bytes; check(output.render->GetBuffer(available, &bytes)); auto* out = reinterpret_cast<float*>(bytes);
-      const double dac = qpc / 10000000.0 + (submittedFrames - playedFrames) / e.rate + output.latency;
-      for (unsigned i = 0; i < available; ++i) { const auto f = e.render(dac + double(i) / e.rate); out[2*i] = f.left; out[2*i+1] = f.right; }
+      // GetPosition already timestamps the sample at the speakers. Add
+      // only the distance between its cursor and the next submitted frame.
+      const double dac = timestampValid
+        ? qpc / 10000000.0 + (outputClock.submittedFrames - playedFrames) / e.rate
+        : clockSeconds() + double(padding) / e.rate;
+      e.mixer.beginBlock();
+      for (unsigned i = 0; i < available; ++i) { const auto f = e.render(dac + double(i) / e.rate, timestampValid); out[2*i] = f.left; out[2*i+1] = f.right; }
+      e.mixer.endBlock();
       check(output.render->ReleaseBuffer(available, 0));
-      submittedFrames += available;
+      outputClock.submittedFrames += available;
     }
     if (test) {
       check(test->client->GetCurrentPadding(&padding)); const auto availableTest = test->size - padding;
@@ -159,6 +173,9 @@ BB_EXPORT const char* bb_open(const char* config) {
   try {
     auto c = Json::parse(config); engine = std::make_unique<Engine>(); engine->rate = c.at("rate");
     if (engine->rate != 44100 && engine->rate != 48000) throw std::runtime_error("UNSUPPORTED_RATE");
+    engine->mixer.prepare(engine->rate);
+    if (c.value("profile", std::string{}) == "buffered") engine->reserveSeconds = .24;
+    engine->reserveSeconds = std::clamp(c.value("startupReserveSeconds", engine->reserveSeconds), .01, .50);
     if (c.at("source") == c.at("output")) throw std::runtime_error("SOURCE_OUTPUT_MUST_DIFFER");
     audioThread = std::thread([c] { try { run(*engine, c); } catch (const std::exception& ex) { engine->error = ex.what(); engine->failed.store(true, std::memory_order_release); } });
     response = "{}";
@@ -170,21 +187,24 @@ BB_EXPORT unsigned bb_read(float* samples, double* times, unsigned maximum) {
   while (n < maximum && engine->input.pop(f)) { samples[2*n] = f.left; samples[2*n+1] = f.right; times[n++] = f.time; }
   return n;
 }
-BB_EXPORT unsigned bb_write(const float* samples, unsigned count, double firstTime, double timeStep) {
-  if (!engine || count > capacity) return 0;
-  unsigned n = 0;
-  for (; n < count; ++n) {
-    if (!std::isfinite(samples[2*n]) || !std::isfinite(samples[2*n+1])) { ++engine->overflows; break; }
-    if (!engine->output.push({samples[2*n], samples[2*n+1], firstTime + n * timeStep})) { ++engine->overflows; break; }
-  }
-  return n;
+BB_EXPORT unsigned bb_write_mix(const float* stems, const float* source, const double* times,
+                                unsigned sourceCount, unsigned count) {
+  return engine ? engine->writeMix(stems, source, times, sourceCount, count) : 0;
+}
+BB_EXPORT void bb_set_mix(const float* targets, float gain, int original) {
+  if (engine) engine->mixer.setTargets(targets, gain, original != 0);
+}
+BB_EXPORT void bb_mix_levels(float* peaks) {
+  if (engine) engine->mixer.readLevels(peaks);
+  else std::fill_n(peaks, StemMixer::levelCount, 0.f);
 }
 BB_EXPORT const char* bb_stats() {
   if (!engine) { response = "{}"; return response.c_str(); }
   auto& e = *engine;
   response = Json({{"opened", e.opened.load()}, {"error", e.failed.load(std::memory_order_acquire) ? e.error : ""},
     {"captured", e.captured.load()}, {"rendered", e.rendered.load()}, {"generated", e.generated.load()},
-    {"inputDrops", e.drops.load()}, {"underruns", e.underruns.load()}, {"overflows", e.overflows.load()}, {"clockErrors", e.clockErrors.load()},
+    {"inputDrops", e.drops.load()}, {"underruns", e.underruns.load()}, {"lateFrames", e.lateFrames.load()},
+    {"overflows", e.overflows.load()}, {"clockErrors", e.clockErrors.load()},
     {"inputFrames", e.input.size()}, {"outputFrames", e.output.size()}, {"latencyMs", e.latency.load()}, {"maxLatencyMs", e.maxLatency.load()}}).dump();
   return response.c_str();
 }

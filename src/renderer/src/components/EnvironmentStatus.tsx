@@ -49,7 +49,7 @@ export function EnvironmentStatus({ compact = false, start = false, onNotify }: 
     }
     return api.openAction(action, diagnosticId)
   }
-  return <section className={`environment-status ${compact ? 'compact' : ''}`} aria-label="运行状态">
+  return <section className={`environment-status ${compact ? 'compact' : ''}`} aria-label="运行状态" data-phase={state.phase}>
     {compact && <button className="environment-dismiss" aria-label="关闭系统状态检测" title="关闭窗口，检测会在后台继续，结果通过消息通知" onClick={() => setDismissed(true)}><X size={16} /></button>}
     <header>{state.phase === 'ready' ? <CheckCircle2 size={17} /> : preparing ? <Download size={17} /> : <AlertTriangle size={17} />}<strong>{state.phase === 'ready' ? '已就绪' : preparing ? '正在准备' : state.phase === 'paused' ? '已暂停' : '需要你处理'}</strong><span role="status">{state.message}</span></header>
     {state.totalBytes !== null && <small>{size(state.receivedBytes)} / {size(state.totalBytes)}</small>}

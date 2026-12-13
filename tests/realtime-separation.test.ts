@@ -3,15 +3,19 @@ import { PassThrough } from 'node:stream'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RealtimeSeparationService } from '../src/main/realtime-separation.js'
-import { DEFAULT_REALTIME_CONFIG, realtimePassed, type RealtimeMetrics } from '../packages/shared/src/realtime-separation.js'
+import { DEFAULT_REALTIME_CONFIG, realtimeConfigSchema, realtimePassed, type RealtimeMetrics } from '../packages/shared/src/realtime-separation.js'
 import type { AppPaths } from '../src/main/paths.js'
 import type { RuntimeManager } from '../src/main/runtime.js'
 import type { BandBuddyDatabase } from '../src/main/database.js'
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), run: vi.fn() }))
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), run: vi.fn(), download: vi.fn() }))
+const onLevels = vi.fn()
+const onChanged = vi.fn()
 vi.mock('electron', () => ({ app: { getAppMetrics: () => [{ pid: 17 }] }, shell: { openExternal: vi.fn() } }))
 vi.mock('../src/main/process.js', () => ({ spawnSafe: mocks.spawn, runProcess: mocks.run }))
-vi.mock('node:fs', () => ({ existsSync: () => true, statSync: () => ({ size: 10, mtimeMs: 100 }) }))
+vi.mock('node:fs', () => ({ existsSync: () => true, statSync: (file: string) => ({ size: file.endsWith('.gguf') ? 58031904 : 10, mtimeMs: 100 }) }))
+vi.mock('../src/main/runtime-network.js', () => ({ RuntimeNetwork: class { download = mocks.download; close() {} } }))
+vi.mock('../src/main/artifact-download.js', () => ({ artifactValid: async (file: string) => file.endsWith('.gguf') }))
 const devices = [{ id: 'source', name: 'virtual', kind: 'loopback', input: true, output: true }, { id: 'sink', name: 'speaker', kind: 'device', input: false, output: true }]
 const metrics: RealtimeMetrics = { passed: true, signalVerified: true, p99Ms: 50, maxMs: 70, latencyMs: 500, inputDrops: 0, underruns: 0, overflows: 0, clockErrors: 0 }
 let sqlite: DatabaseSync, service: RealtimeSeparationService, child: EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough }
@@ -28,32 +32,185 @@ beforeEach(() => {
   service = new RealtimeSeparationService({ audioHostExecutable: () => '/native/host' } as AppPaths,
     { sqlite, getSettings: () => ({ modelRoot: '/models' }) } as unknown as BandBuddyDatabase,
     { getInfo: () => ({ status: 'ready', selectedDevice: 'cuda', torchVersion: 'test' }), onChange: vi.fn(), workerScript: () => '/worker/worker.py', pythonExecutable: () => '/python' } as unknown as RuntimeManager,
-    vi.fn(), () => busy, () => job, vi.fn())
+    onChanged, () => busy, () => job, vi.fn(), onLevels)
   service.configure({ ...DEFAULT_REALTIME_CONFIG, source: 'source', output: 'sink' })
 })
 afterEach(async () => { await service.shutdown(); sqlite.close(); vi.clearAllMocks() })
+async function startWithoutTest(): Promise<void> {
+  const count = mocks.spawn.mock.calls.length
+  await service.begin(false)
+  await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(count + 1))
+  const args = mocks.spawn.mock.calls[count]![1] as string[]
+  expect(args).toContain('--model-root')
+  expect(args).not.toContain('--test')
+  expect(args).not.toContain('--monitor')
+  child.stdout.write(JSON.stringify({ type: 'phase', phase: 'running', message: '实时分轨运行中' }) + '\n')
+  expect(service.state().phase).toBe('running')
+  await service.stop()
+}
 async function testSuccess(): Promise<void> {
+  const expectedSpawns = mocks.spawn.mock.calls.length + 1
   await service.begin(true)
-  await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalled())
+  await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(expectedSpawns))
   child.stdout.write(JSON.stringify({ type: 'result', result: metrics }) + '\n')
   child.emit('close', 0)
   await vi.waitFor(() => expect(service.active).toBe(false))
 }
-describe('realtime admission and lifecycle', () => {
-  it('rejects start before testing and validates the complete gate', async () => {
-    await expect(service.begin(false)).rejects.toThrow('性能测试')
+describe('realtime recommendations and lifecycle', () => {
+  it('keeps legacy settings on Base and qualifies the native model independently of Torch', async () => {
+    const { model, ...old } = service.state().config
+    expect(realtimeConfigSchema.parse(old).model).toBe('base')
+    expect(model).toBe('base')
+    expect(() => service.configure({ ...old, model: 'sprime-v2', backend: 'cuda' })).toThrow()
+    expect(() => service.configure({ ...old, backend: 'vulkan' })).toThrow()
+    await testSuccess()
+    expect(mocks.download).toHaveBeenCalledOnce()
+    expect(mocks.download.mock.calls[0]![0].urls.map((url: string) => new URL(url).hostname)).toEqual(['modelscope.cn', 'huggingface.co'])
+    const next = service.configure({ ...old, model: 'sprime-v2' })
+    expect(next.testStatus).toBe('untested')
+    expect(next.metrics).toBeNull()
+    await testSuccess()
+    expect(mocks.download).toHaveBeenCalledOnce()
+    const args = mocks.spawn.mock.calls[1]![1] as string[]
+    expect(args[args.indexOf('--device') + 1]).toBe(process.platform === 'darwin' ? 'metal' : 'vulkan')
+    expect(JSON.parse(args[args.indexOf('--config') + 1]!)).toMatchObject({ model: 'sprime-v2' })
+    expect(service.state().testStatus).toBe('passed')
+    expect(service.configure(old).testStatus).toBe('untested')
+  })
+  it('explains a connection reset and retries weights on direct start', async () => {
+    mocks.download.mockRejectedValueOnce(new Error('net::ERR_CONNECTION_RESET'))
+    await service.begin(true)
+    await vi.waitFor(() => expect(service.active).toBe(false))
+    expect(service.state()).toMatchObject({ phase: 'failed', testStatus: 'untested' })
+    expect(service.state().message).toMatch(/Base 权重下载失败.*ERR_CONNECTION_RESET.*代理/)
+    expect(mocks.spawn).not.toHaveBeenCalled()
+    await startWithoutTest()
+    expect(mocks.download).toHaveBeenCalledTimes(2)
+  })
+  it('checks the S′ hop and latency budgets independently for each tier', () => {
+    for (const [profile, hop, limit] of [['lowLatency', 80, 300], ['smooth', 160, 500], ['buffered', 240, 850]] as const) {
+      const config = realtimeConfigSchema.parse({ ...DEFAULT_REALTIME_CONFIG, model: 'sprime-v2', profile })
+      const boundary = { ...metrics, p99Ms: hop * .8, maxMs: hop, latencyMs: limit }
+      expect(realtimePassed(config, boundary)).toBe(true)
+      expect(realtimePassed(config, { ...boundary, p99Ms: boundary.p99Ms + .01 })).toBe(false)
+      expect(realtimePassed(config, { ...boundary, maxMs: hop + .01 })).toBe(false)
+      expect(realtimePassed(config, { ...boundary, latencyMs: limit + .01 })).toBe(false)
+    }
+  })
+  it('previews the source without a model, respects route conflicts and leaves the assessment unchanged', async () => {
+    busy = true
+    await expect(service.monitor()).rejects.toThrow('录音')
+    busy = false
+    const config = service.state().config
+    service.configure({ ...config, output: config.source })
+    await expect(service.monitor()).rejects.toThrow('不同')
+    service.configure(config)
+    await service.monitor()
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce())
+    const args = mocks.spawn.mock.calls[0]![1]
+    expect(args).toContain('--monitor')
+    expect(args).not.toContain('--model-root')
+    expect(args).not.toContain('--test')
+    child.stdout.write(JSON.stringify({ type: 'phase', phase: 'monitoring', message: '正在试听' }) + '\n')
+    expect(service.state().phase).toBe('monitoring')
+    const levels = { vocals: 0, bass: 0, drums: 0, other: 0, left: .1, right: .2, reductionDb: 0 }
+    child.stdout.write(JSON.stringify({ type: 'levels', levels }) + '\n')
+    expect(onLevels).toHaveBeenCalledWith(levels)
+    child.stdout.write(JSON.stringify({ type: 'result', result: metrics }) + '\n')
+    await service.stop()
+    expect(service.state()).toMatchObject({ phase: 'idle', testStatus: 'untested', lastTest: null })
+    expect(mocks.download).not.toHaveBeenCalled()
+    await testSuccess()
+    await service.monitor()
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(3))
+    await service.stop()
+    expect(service.state().testStatus).toBe('passed')
+  })
+  it('starts without testing while keeping the recommendation criteria', async () => {
+    await startWithoutTest()
+    expect(mocks.download).toHaveBeenCalledOnce()
     expect(realtimePassed(DEFAULT_REALTIME_CONFIG, metrics)).toBe(true)
     expect(realtimePassed({ ...DEFAULT_REALTIME_CONFIG, profile: 'lowLatency' }, metrics)).toBe(false)
     expect(realtimePassed(DEFAULT_REALTIME_CONFIG, { ...metrics, signalVerified: false })).toBe(false)
     expect(realtimePassed(DEFAULT_REALTIME_CONFIG, { ...metrics, underruns: 1 })).toBe(false)
   })
-  it('allows mix changes after passing but revokes changed device settings', async () => {
+  it.each([
+    [{ ...metrics, passed: false, underruns: 1 }, '输出出现欠载'],
+    [{ ...metrics, passed: false, signalVerified: false }, '未识别到测试音'],
+    [{ ...metrics, latencyMs: 1150 }, '设备链路延迟不达标']
+  ] as const)('advises against a failed setup without blocking playback for %s', async (result, reason) => {
+    await service.begin(true)
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce())
+    child.stdout.write(JSON.stringify({ type: 'result', result }) + '\n')
+    child.emit('close', 0)
+    await vi.waitFor(() => expect(service.active).toBe(false))
+    expect(service.state().testStatus).toBe('notRecommended')
+    expect(service.state().message).toContain(reason)
+    expect(service.state().message).toContain('不推荐')
+    await startWithoutTest()
+    expect(service.state().testStatus).toBe('notRecommended')
+    expect(service.configure({ ...service.state().config, rate: 44100 }).testStatus).toBe('untested')
+  })
+  it('checks device availability and recording conflicts even on direct start', async () => {
+    busy = true
+    await expect(service.begin(false)).rejects.toThrow('录音')
+    busy = false
+    mocks.run.mockResolvedValueOnce({ code: 0, stdout: JSON.stringify({ type: 'devices', devices: devices.slice(0, 1) }) })
+    await service.begin(false)
+    await vi.waitFor(() => expect(service.active).toBe(false))
+    expect(service.state()).toMatchObject({ phase: 'failed', message: '所选音频设备已断开' })
+    expect(mocks.spawn).not.toHaveBeenCalled()
+  })
+  it('enforces the measured buffered playback limit and processing headroom', () => {
+    const config = { ...DEFAULT_REALTIME_CONFIG, profile: 'buffered' as const }
+    const boundary = { ...metrics, p99Ms: 400, maxMs: 500, latencyMs: 2000 }
+    expect(realtimePassed(config, boundary)).toBe(true)
+    for (const failure of [{ latencyMs: 2001 }, { maxMs: 501 }, { p99Ms: 401 }, { p99Ms: 0 }, { clockErrors: 1 }, { lateFrames: 1 }]) {
+      expect(realtimePassed(config, { ...boundary, ...failure })).toBe(false)
+    }
+  })
+  it('upgrades saved mixes, keeps master settings and never saves a live comparison', async () => {
+    const { master, ...legacy } = service.state().config
+    expect(realtimeConfigSchema.parse(legacy).master).toEqual(master)
     await testSuccess()
-    expect(service.state().eligible).toBe(true)
-    service.mix({ stems: ['drums', 'vocals'], mode: 'solo' })
-    expect(service.state().eligible).toBe(true)
+    const mix = { channels: legacy.channels, master: { gain: -4.5, mute: true }, original: true }
+    service.mix(mix)
+    expect(service.state().testStatus).toBe('passed')
+    expect(() => service.mix({ ...mix, master: { gain: 6.1, mute: false } })).toThrow()
+    expect(() => service.mix({ ...mix, original: 'true' })).toThrow()
+    await service.stop()
+    const row = sqlite.prepare('SELECT value FROM realtime_separation_settings WHERE id=1').get() as { value: string }
+    expect(JSON.parse(row.value).config).toEqual({ ...legacy, master: mix.master })
+    await service.begin(false)
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2))
+    const args = mocks.spawn.mock.calls.at(-1)![1]
+    const config = JSON.parse(args[args.indexOf('--config') + 1])
+    expect(config.master).toEqual(mix.master)
+    expect(config.original).toBeUndefined()
+  })
+  it('allows mix changes after passing but clears the recommendation for changed settings', async () => {
+    await testSuccess()
+    expect(service.state().testStatus).toBe('passed')
+    service.mix({ channels: { ...DEFAULT_REALTIME_CONFIG.channels, drums: { ...DEFAULT_REALTIME_CONFIG.channels.drums, solo: true } } })
+    expect(service.state().testStatus).toBe('passed')
     service.configure({ ...service.state().config, rate: 44100 })
-    await expect(service.begin(false)).rejects.toThrow('性能测试')
+    expect(service.state().metrics).toBeNull()
+    expect(service.state().lastTest?.config.rate).toBe(48000)
+    expect(service.state().testStatus).toBe('untested')
+    await startWithoutTest()
+  })
+  it('acknowledges changes without a session snapshot and persists the latest edit on stop', async () => {
+    const channels = structuredClone(DEFAULT_REALTIME_CONFIG.channels)
+    onChanged.mockClear()
+    channels.bass.gain = -8
+    expect(service.mix({ channels })).toBeUndefined()
+    channels.bass.gain = -2.5
+    service.mix({ channels })
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(() => service.mix({ channels: { ...channels, vocals: { ...channels.vocals, gain: 8 } } })).toThrow()
+    await service.stop()
+    const row = sqlite.prepare('SELECT value FROM realtime_separation_settings WHERE id=1').get() as { value: string }
+    expect(JSON.parse(row.value).config.channels).toEqual(channels)
   })
   it('can cancel while waiting without spawning a worker', async () => {
     job = true; await service.begin(true)
@@ -68,54 +225,78 @@ describe('realtime admission and lifecycle', () => {
     busy = false; await service.begin(true)
     await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalled())
     await service.stop()
-    expect(service.state()).toMatchObject({ phase: 'idle', eligible: false })
+    expect(service.state()).toMatchObject({ phase: 'idle', testStatus: 'untested' })
   })
-  it('revokes approval after device disappearance and worker errors', async () => {
+  it('clears the recommendation after device disappearance and worker errors', async () => {
     await testSuccess()
     await service.begin(false)
     await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2))
     child.stdout.write(JSON.stringify({ type: 'error', error: 'DEVICE_DISCONNECTED' }) + '\n'); child.emit('close', 1)
     await vi.waitFor(() => expect(service.state().phase).toBe('failed'))
-    expect(service.state().eligible).toBe(false)
+    expect(service.state().testStatus).toBe('untested')
   })
   it.each(['PERMISSION_DENIED', 'INFERENCE_TIMEOUT', 'BUFFER_OVERFLOW'])('releases and permits retesting after %s', async error => {
     await service.begin(true)
     await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalled())
     child.stdout.write(JSON.stringify({ type: 'error', error }) + '\n'); child.emit('close', 1)
     await vi.waitFor(() => expect(service.active).toBe(false))
-    expect(service.state()).toMatchObject({ phase: 'failed', eligible: false, message: error })
+    expect(service.state()).toMatchObject({ phase: 'failed', testStatus: 'untested', message: error })
     await testSuccess()
-    expect(service.state().eligible).toBe(true)
+    expect(service.state().testStatus).toBe('passed')
   })
-  it('invalidates the grant on device topology change and sleep', async () => {
+  it('invalidates the recommendation on device topology change and sleep', async () => {
     await testSuccess()
     mocks.run.mockResolvedValue({ code: 0, stdout: JSON.stringify({ type: 'devices', devices: devices.slice(0, 1) }) })
     await service.capabilities()
-    expect(service.state().eligible).toBe(false)
+    expect(service.state().testStatus).toBe('untested')
     mocks.run.mockResolvedValue({ code: 0, stdout: JSON.stringify({ type: 'devices', devices }) })
     await testSuccess()
-    await service.invalidate('系统休眠后需要重测')
-    await expect(service.begin(false)).rejects.toThrow('性能测试')
+    await service.invalidate('系统已休眠')
+    expect(service.state().testStatus).toBe('untested')
+    await startWithoutTest()
   })
   it('applies mix updates without interrupting playback and awaits duplicate stops', async () => {
     await testSuccess()
     await service.begin(false)
     await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2))
     const writes = vi.spyOn(child.stdin, 'write')
-    service.mix({ stems: ['guitar', 'piano'], mode: 'solo' })
-    expect(writes).toHaveBeenCalledWith(JSON.stringify({ op: 'mix', stems: ['guitar', 'piano'], mode: 'solo' }) + '\n')
+    const mix = { channels: DEFAULT_REALTIME_CONFIG.channels, master: { gain: -6, mute: false }, original: true }
+    service.mix(mix)
+    expect(writes).toHaveBeenCalledWith(JSON.stringify({ op: 'mix', ...mix }) + '\n')
     expect(service.active).toBe(true)
     await Promise.all([service.stop(), service.stop()])
     expect(service.active).toBe(false)
-    expect(service.state().eligible).toBe(true)
+    expect(service.state().testStatus).toBe('passed')
   })
-  it('kills an unresponsive inference worker and clears admission', async () => {
+  it('kills an unresponsive inference worker and clears the recommendation', async () => {
     vi.useFakeTimers()
     try {
       await service.begin(true)
       await vi.advanceTimersByTimeAsync(121000)
       expect(service.active).toBe(false)
-      expect(service.state()).toMatchObject({ phase: 'failed', eligible: false })
+      expect(service.state()).toMatchObject({ phase: 'failed', testStatus: 'untested' })
+      expect(service.state().message).toContain('响应超时')
+    } finally { vi.useRealTimers() }
+  })
+  it('forwards only live validated peaks without rerendering session state or hiding inference timeouts', async () => {
+    vi.useFakeTimers()
+    try {
+      await service.begin(true)
+      await vi.advanceTimersByTimeAsync(10)
+      const write = (event: unknown) => child.stdout.write(JSON.stringify(event) + '\n')
+      const levels = { vocals: .25, bass: 0, drums: 1.25, other: .5, left: .4, right: .8, reductionDb: 2 }
+      write({ type: 'levels', levels })
+      expect(onLevels).not.toHaveBeenCalled()
+      write({ type: 'phase', phase: 'testing', message: '测试中' })
+      onChanged.mockClear()
+      await vi.advanceTimersByTimeAsync(12000)
+      write({ type: 'levels', levels: { ...levels, bass: -1 } })
+      write({ type: 'levels', levels: { ...levels, reductionDb: -1 } })
+      write({ type: 'levels', levels })
+      expect(onLevels).toHaveBeenCalledExactlyOnceWith(levels)
+      expect(onChanged).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(service.state().phase).toBe('failed')
       expect(service.state().message).toContain('响应超时')
     } finally { vi.useRealTimers() }
   })

@@ -60,14 +60,17 @@ export function installFixtureBridge(): void {
   let arsenalMonitor:ArsenalMonitorState={active:false,mode:'off',sampleRate:0,bufferFrames:0,latencyMs:0,peak:[],outputPeak:0,xruns:0,error:null}
   const arsenalListeners=new Set<(s:ArsenalMonitorState)=>void>()
   try{const saved=localStorage.getItem('bb.fixture.arsenal');if(saved)arsenalWorkspace={...JSON.parse(saved),quick:{recording:false,looping:false,durationMs:0}}}catch{}
-  let realtime: RealtimeState = { phase: 'idle', config: DEFAULT_REALTIME_CONFIG, eligible: false, message: '浏览器预览，请在桌面软件中测试音频设备', progress: 0, metrics: null, lastTest: null }
+  let realtime: RealtimeState = { phase: 'idle', config: DEFAULT_REALTIME_CONFIG, testStatus: 'untested', message: '浏览器预览，请在桌面软件中测试音频设备', progress: 0, metrics: null, lastTest: null }
   const api: BandBuddyApi = {
     realtimeSeparation: {
       capabilities: async () => ({ supported: true, platform: 'win32', ready: false, device: 'cpu', devices: [], error: '请在桌面软件中配置音频设备' }),
       state: async () => realtime, configure: async config => (realtime = { ...realtime, config }),
+      importSprime: async () => false,
+      monitor: async () => { throw new Error('请使用桌面软件试听来源') },
       test: async () => { throw new Error('请使用桌面软件进行性能测试') },
-      start: async () => { throw new Error('请先通过性能测试') }, stop: async () => realtime,
-      mix: async mix => (realtime = { ...realtime, config: { ...realtime.config, ...mix } }),
+      start: async () => { throw new Error('请使用桌面软件开始实时分轨') }, stop: async () => realtime,
+      mix: async ({ channels, master }) => { realtime = { ...realtime, config: { ...realtime.config, channels, master } } },
+      onLevels: () => () => {},
       openSetup: async () => {}, onChanged: () => () => {}
     },
     scores: createScoreFixtureApi(),
@@ -113,6 +116,7 @@ export function installFixtureBridge(): void {
       onVocalSplitCompleted: noop,
       importLyrics: async (id) => { const song = fixtureSongs.find((item) => item.id === id); return song ? fixtureDetail(song) : null },
       update: async ({ id, patch }) => { const found = fixtureSongs.find((item) => item.id === id)!; return { ...fixtureDetail(found), ...patch } },
+      versions: async () => [], selectVersion: async () => undefined, refine: async () => crypto.randomUUID(),
       delete: async () => undefined, openLocation: async () => undefined, reSeparate: async () => '99999999-9999-4999-8999-999999999999', savePractice: async state => { savedPractices.set(state.songId, structuredClone(state)) }, onChanged: noop,
       onGuitarSplitCompleted: noop
     },
@@ -125,6 +129,8 @@ export function installFixtureBridge(): void {
     settings: {
       reconcileAudio: async () => settings,
       get: async () => settings,
+      playbackCacheUsage: async () => 0,
+      clearPlaybackCache: async () => 0,
       storageUsage: async () => ({ entries: [], totalBytes: 0, freeBytes: null }),
       chooseDataRoot: async () => ({ dataRoot: 'C:\\Users\\Musician\\BandBuddy', libraryRoot: settings.libraryRoot, runtimeRoot: settings.runtimeRoot, modelRoot: settings.modelRoot }),
       update: async (value) => value,

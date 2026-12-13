@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BandBuddy's finite, JSON-lines staged stem-separation worker."""
+"""BandBuddy's JSON-lines staged stem-separation worker."""
 
 from __future__ import annotations
 
@@ -66,6 +66,26 @@ def command_ensure_model(args: argparse.Namespace) -> None:
     )
     emit("progress", stage="verifying", progress=1.0, message="分轨资源校验完成")
     emit("result", modelReady=True, modelRepository=str(target))
+
+
+class CpuBatch:
+    """Share immutable weights only. Every job verifies its own model bundle."""
+    def __init__(self):
+        self.key = self.separator = self.callback = None
+
+    def forward(self, info):
+        if self.callback is not None:
+            self.callback(info)
+
+    def get(self, model_root, callback):
+        repository = verified_bundle(model_root, ("six_stem",))
+        key = (repository, DEMUCS_MODEL_NAME, DEMUCS_SEGMENT_SECONDS)
+        hit = self.key == key and self.separator is not None
+        self.callback = callback
+        if not hit:
+            self.separator = make_separator(model_root, "cpu", self.forward, repository)
+            self.key = key
+        return self.separator, hit
 
 
 def make_separator(
@@ -283,7 +303,7 @@ def command_probe(args: argparse.Namespace) -> None:
     emit("result", **result)
 
 
-def command_separate_demucs(args: argparse.Namespace) -> None:
+def command_separate_demucs(args: argparse.Namespace, batch=None) -> None:
     import numpy as np
     import soundfile as sf
     import torch
@@ -329,7 +349,12 @@ def command_separate_demucs(args: argparse.Namespace) -> None:
             last_progress = progress
             emit("progress", stage="separating", progress=progress, message="正在生成基础分轨")
 
-    separator = make_separator(model_root, args.device, demucs_callback)
+    started = time.perf_counter()
+    if batch is None:
+        separator, reused = make_separator(model_root, args.device, demucs_callback), False
+    else:
+        separator, reused = batch.get(model_root, demucs_callback)
+    preparation_ms = round((time.perf_counter() - started) * 1000)
     emit("progress", stage="separating", progress=0.01, message="正在生成基础分轨")
     _, separated = separator.separate_tensor(torch.from_numpy(mix), sr=SAMPLE_RATE)
     if set(separated) != set(SIX_STEMS):
@@ -358,6 +383,8 @@ def command_separate_demucs(args: argparse.Namespace) -> None:
         channels=2,
         frames=expected_frames,
         device=args.device,
+        reusedModel=reused,
+        modelPreparationMs=preparation_ms,
     )
 
 
@@ -675,8 +702,10 @@ def configure_accelerator_memory() -> None:
             os.environ["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = str(low_ratio)
 
 
-def main() -> int:
-    args = parser().parse_args()
+def main(argv=None, batch=None) -> int:
+    args = parser().parse_args(argv)
+    if batch is not None and (args.command != "separate-demucs" or args.device != "cpu"):
+        raise ValueError("INVALID_CPU_BATCH_COMMAND")
     configure_accelerator_memory()
     if hasattr(args, "output"):
         os.environ["BANDBUDDY_MEMORY_DIR"] = str(Path(args.output).resolve() / ".scratch")
@@ -684,7 +713,8 @@ def main() -> int:
         if args.command not in ("ensure-model", "probe"):
             import torch
             torch.set_num_threads(max(1, int(os.environ.get("BANDBUDDY_CPU_THREADS", "2"))))
-            torch.set_num_interop_threads(1)
+            if batch is None or batch.key is None:
+                torch.set_num_interop_threads(1)
         if args.command == "probe":
             command_probe(args)
         elif args.command == "ensure-model":
@@ -692,7 +722,7 @@ def main() -> int:
         elif args.command == "separate":
             command_separate(args)
         elif args.command == "separate-demucs":
-            command_separate_demucs(args)
+            command_separate_demucs(args, batch)
         elif args.command == "separate-guitar":
             command_separate_guitar(args)
         elif args.command == "separate-vocals":
@@ -759,5 +789,16 @@ def map_error(error: Exception) -> str:
     return "WORKER_FAILED"
 
 
+def cpu_batch():
+    batch = CpuBatch()
+    for line in sys.stdin:
+        status = main(json.loads(line), batch)
+        batch.callback = None
+        emit("batch-complete", code=status)
+        if status:
+            return status
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cpu_batch() if sys.argv[1:] == ["cpu-batch"] else main())

@@ -54,7 +54,7 @@ export function pythonRuntimeRequirements(
     'rotary-embedding-torch==0.3.5',
     'packaging==26.2',
     onnxRequirement,
-    ...(intel ? ['numba==0.61.2', 'llvmlite==0.44.0', 'sphn==0.1.12'] : [])
+    ...(intel ? ['numba==0.61.2', 'llvmlite==0.44.0', 'sphn==0.1.12', 'safetensors==0.7.0'] : [])
   ]
 }
 

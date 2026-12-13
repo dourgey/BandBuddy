@@ -156,6 +156,9 @@ export async function setAudioContextOutputDeviceOrDefault(
 }
 
 export class MultiTrackAudioEngine {
+  private stemRevision = 0
+  private loopListener?: () => void
+  onLoop(callback: () => void): void { this.loopListener = callback }
   private native = false
   private nativeUnsubscribe: (() => void) | null = null
   private nativeEnded = false
@@ -303,24 +306,23 @@ export class MultiTrackAudioEngine {
     this.native = useNative
     if (previousNative && !this.native) await native?.unload()
     if (this.native && native) {
+      let wraps = 0
       this.nativeUnsubscribe = native.onState(state => {
         if (!this.native) return
         this.lastNativePlaying = state.playing
+        if (state.wraps !== undefined) {
+          if (state.playing && state.wraps > wraps) this.loopListener?.()
+          wraps = state.wraps
+        }
         this.timeListener?.(state.positionMs); this.countInListener?.(state.countInRemaining)
         if (state.error && state.error !== this.nativeError) this.errorListener?.(new Error(state.error))
         this.nativeError = state.error
         if (state.ended && !this.nativeEnded) this.endedListener?.()
         this.nativeEnded = state.ended
         if (state.playing && this.practice && this.song) {
-          const mix = practiceMix(this.song, this.practice)
-          for (const track of this.practice.tracks) {
-            const gain = mix.gains.get(track.stemType) ?? 0
-            publishTrackLevel(track.stemType, gain > 0 ? Math.min(1, gain * (0.6 + 0.3 * Math.random())) : 0)
-          }
-          for (const track of this.song.recordingTracks) {
-            const gain = mix.gains.get(track.id) ?? 0
-            publishTrackLevel(track.id, gain > 0 ? Math.min(1, gain * (0.6 + 0.3 * Math.random())) : 0)
-          }
+          const levels = state.levels
+          for (const track of this.practice.tracks) publishTrackLevel(track.stemType, Math.min(1, levels?.[track.stemType] ?? 0))
+          for (const track of this.song.recordingTracks) publishTrackLevel(track.id, Math.min(1, levels?.[track.id] ?? 0))
         } else {
           clearTrackLevels()
         }
@@ -517,6 +519,7 @@ export class MultiTrackAudioEngine {
   async updateStemSources(song: SongDetail): Promise<void> {
     if (this.native) { if (this.song?.id !== song.id) return; await window.bandbuddy.nativeAudio!.refresh(song.id); this.song = song; return }
     if (!this.song || this.song.id !== song.id) return
+    const revision = ++this.stemRevision, loading = this.loadGeneration
     const previousStemByType = new Map(this.song.stems.map((stem) => [stem.type, stem]))
     const stemByType = new Map(song.stems.map((stem) => [stem.type, stem]))
     const generation = this.playbackGeneration
@@ -540,7 +543,15 @@ export class MultiTrackAudioEngine {
         const finish = (error?: Error): void => { clearTimeout(timer); element.removeEventListener('canplay', ready); element.removeEventListener('error', failed); error ? reject(error) : resolve() }
         element.addEventListener('canplay', ready, { once: true }); element.addEventListener('error', failed, { once: true }); element.load()
       })))
-      if (this.song?.id !== song.id || !this.context) return
+      if (loading !== this.loadGeneration || revision !== this.stemRevision || this.song?.id !== song.id || !this.context) return
+      for (const [type, track] of this.tracks) {
+        if (!stemByType.has(type) && previousStemByType.has(type)) {
+          this.resyncs.get(track.element)?.()
+          track.element.pause()
+          track.element.removeAttribute('src')
+          track.element.load()
+        }
+      }
       const anchor = this.anchor(), currentTime = anchor?.currentTime ?? (this.practice?.positionMs ?? 0) / 1000
       const mediaPlaying = Boolean(anchor && !anchor.paused)
       for (const { type, element } of prepared) {
@@ -558,8 +569,9 @@ export class MultiTrackAudioEngine {
     } finally {
       for (const { type, element } of prepared) if (this.tracks.get(type)?.element !== element) { element.pause(); element.removeAttribute('src'); element.load() }
     }
+    if (loading !== this.loadGeneration || revision !== this.stemRevision || this.song?.id !== song.id) return
     this.song = { ...song, practice: this.practice ?? song.practice }
-    if (this.practice) this.applyPractice(this.practice)
+    if (this.practice) this.applyPractice(this.practice, false, true)
   }
 
   async play(countInBeats: 0 | 4 | 8 = 0, onCountIn?: (remaining: number) => void): Promise<boolean> {
@@ -658,7 +670,26 @@ export class MultiTrackAudioEngine {
   }
 
   applyPractice(practice: PracticeState, immediate = false, forceMix = false): void {
-    if (this.native) { this.practice = practice; void window.bandbuddy.nativeAudio!.update(practice).catch(error => this.errorListener?.(error)); return }
+    // Scrolling, segment notes and cursor saves do not change any audio
+    // parameter. Avoid reconfiguring dozens of nodes or serializing markers.
+    const previous = this.practice
+    if (previous && !immediate && !forceMix && previous.songId === practice.songId
+      && previous.tracks === practice.tracks && previous.eq === practice.eq
+      && previous.playbackRate === practice.playbackRate && previous.pitchSemitones === practice.pitchSemitones
+      && previous.masterGainDb === practice.masterGainDb && previous.listen === practice.listen
+      && previous.selectedStem === practice.selectedStem && previous.guitarSplitEnabled === practice.guitarSplitEnabled
+      && previous.vocalSplitEnabled === practice.vocalSplitEnabled && previous.loopStartMs === practice.loopStartMs
+      && previous.loopEndMs === practice.loopEndMs && previous.loopEnabled === practice.loopEnabled
+      && previous.metronomeEnabled === practice.metronomeEnabled && previous.metronomeBpm === practice.metronomeBpm
+      && previous.metronomeOffsetMs === practice.metronomeOffsetMs && previous.metronomeGainDb === practice.metronomeGainDb) {
+      this.practice = practice
+      return
+    }
+    if (this.native) {
+      this.practice = practice
+      void window.bandbuddy.nativeAudio!.update({ ...practice, segments: undefined }).catch(error => this.errorListener?.(error))
+      return
+    }
     const previousPractice = this.practice
     const rateChanged = previousPractice?.playbackRate !== practice.playbackRate
     const guitarModeChanged = previousPractice !== null
@@ -1193,6 +1224,7 @@ export class MultiTrackAudioEngine {
     if (loop && (anchor.ended || anchor.currentTime * 1000 >= loop.endMs)) {
       const ended = anchor.ended
       this.seek(loop.startMs)
+      this.loopListener?.()
       if (ended) {
         // B may be the final sample. Browsers pause ended media, so seeking
         // alone would leave the loop silent at A.

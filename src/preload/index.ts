@@ -1,5 +1,5 @@
 import { normalizeAppearance, resolveTheme } from '@shared/appearance.js'
-import { REALTIME_CHANNEL, REALTIME_EVENT } from '@shared/realtime-separation.js'
+import { REALTIME_CHANNEL, REALTIME_EVENT, REALTIME_LEVELS } from '@shared/realtime-separation.js'
 import { SCORES_CHANNEL, SCORES_CHANGED } from '@shared/scores.js'
 import type { StartupState } from '@shared/startup.js'
 import { ARSENAL_CHANNEL, ARSENAL_MONITOR_EVENT } from '@shared/arsenal.js'
@@ -64,10 +64,13 @@ const api: BandBuddyApi = {
     capabilities: () => invoke(REALTIME_CHANNEL, { op: 'capabilities' }),
     state: () => invoke(REALTIME_CHANNEL, { op: 'state' }),
     configure: input => invoke(REALTIME_CHANNEL, { op: 'configure', input }),
+    importSprime: () => invoke(REALTIME_CHANNEL, { op: 'importSprime' }),
+    monitor: () => invoke(REALTIME_CHANNEL, { op: 'monitor' }),
     test: () => invoke(REALTIME_CHANNEL, { op: 'test' }),
     start: () => invoke(REALTIME_CHANNEL, { op: 'start' }),
     stop: () => invoke(REALTIME_CHANNEL, { op: 'stop' }),
     mix: input => invoke(REALTIME_CHANNEL, { op: 'mix', input }),
+    onLevels: callback => subscribe(REALTIME_LEVELS, callback),
     openSetup: target => invoke(REALTIME_CHANNEL, { op: 'openSetup', input: target }),
     onChanged: callback => subscribe(REALTIME_EVENT, callback)
   },
@@ -186,6 +189,9 @@ const api: BandBuddyApi = {
     update: (input) => invoke(IPC.libraryUpdate, input),
     delete: (songId) => invoke(IPC.libraryDelete, songId),
     openLocation: (songId) => invoke(IPC.libraryOpenLocation, songId),
+    versions: songId => invoke(IPC.libraryVersions, songId),
+    selectVersion: (songId, version) => invoke(IPC.librarySelectVersion, { songId, version }),
+    refine: (songId, group, quality) => invoke(IPC.libraryRefine, { songId, group, quality }),
     reSeparate: (songId) => invoke(IPC.libraryReseparate, songId),
     requestGuitarSplit: (songId) => invoke(IPC.libraryRequestGuitarSplit, songId),
     requestVocalSplit: (songId) => invoke(IPC.libraryRequestVocalSplit, songId),
@@ -218,6 +224,8 @@ const api: BandBuddyApi = {
   settings: {
     reconcileAudio: (input) => invoke(IPC.settingsReconcileAudio, input),
     get: () => invoke(IPC.settingsGet),
+    playbackCacheUsage: () => invoke(IPC.settingsCacheUsage),
+    clearPlaybackCache: () => invoke(IPC.settingsClearCache),
     storageUsage: () => invoke(IPC.settingsStorageUsage),
     chooseDataRoot: (currentLibraryRoot) => invoke(IPC.settingsChooseDataRoot, currentLibraryRoot),
     update: (settings) => invoke(IPC.settingsUpdate, settings),

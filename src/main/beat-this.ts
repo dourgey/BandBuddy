@@ -70,7 +70,7 @@ export class BeatThisService {
         { env, signal, timeoutMs: 10 * 60_000, stage: 'beat-this-inference' })
       if (result.code !== 0 || result.termination !== 'exited') throw processFailure(result, 'BPM_MODEL_FAILED')
       const message = result.stdout.split(/\r?\n/).filter(Boolean).map(line => {
-        try { return JSON.parse(line) as { type?: string; analysis?: BpmAnalysis | null } } catch { return null }
+        try { return JSON.parse(line) as { type?: string; analysis?: (BpmAnalysis & { beatsMs?: unknown; downbeatsMs?: unknown }) | null } } catch { return null }
       }).findLast(value => value?.type === 'result')
       if (!message || message.analysis === undefined) throw new Error('BPM_MODEL_INVALID_RESULT')
       const analysis = message.analysis
@@ -78,7 +78,12 @@ export class BeatThisService {
       if (!Number.isFinite(analysis.bpm) || analysis.bpm < 30 || analysis.bpm > 300
         || !Number.isFinite(analysis.confidence) || analysis.confidence < 0 || analysis.confidence > 1
         || !Number.isFinite(analysis.beatOffsetMs) || Math.abs(analysis.beatOffsetMs) > 30_000 / analysis.bpm + 1) throw new Error('BPM_MODEL_INVALID_RESULT')
-      return { bpm: analysis.bpm, confidence: analysis.confidence, beatOffsetMs: analysis.beatOffsetMs }
+      const tempo = { bpm: analysis.bpm, confidence: analysis.confidence, beatOffsetMs: analysis.beatOffsetMs }
+      const valid = (a: unknown): a is number[] => Array.isArray(a) && a.length <= 50000
+        && a.every((v, i) => Number.isSafeInteger(v) && v >= 0 && (!i || a[i - 1] < v))
+      const { beatsMs, downbeatsMs } = analysis
+      return valid(beatsMs) && beatsMs.length && valid(downbeatsMs)
+        ? { ...tempo, grid: { ...tempo, beatsMs, downbeatsMs } } : tempo
     } finally {
       this.active = false
       if (temporary) await rm(temporary, { recursive: true, force: true })

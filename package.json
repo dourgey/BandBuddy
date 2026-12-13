@@ -43,6 +43,7 @@
     "test:watch": "vitest",
     "native:electron": "electron-builder install-app-deps",
     "native:audio": "node scripts/build-audio-host.mjs",
+    "native:sprime": "node scripts/build-audio-host.mjs --sprime-only",
     "native:audio:test": "node scripts/test-audio-host.mjs",
     "test:arsenal-output": "node scripts/test-arsenal-output.mjs",
     "test:recording-roundtrip": "node scripts/test-recording-roundtrip.mjs",

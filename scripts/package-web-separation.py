@@ -1,0 +1,85 @@
+"""Build a static, standalone BandBuddy separator from public site resources."""
+import argparse
+import hashlib
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+SITE = ROOT / "site"
+WEIGHT = "separate/models/perceptual-fp16.safetensors"
+SHA256 = "c0ac06e4a16ce7e765ea6622b7d58bfa58957a03cab0fc42b15387a399c6c177"
+ASSETS = (
+    "app.js", "audio.js", "demo.mp3", "dsp.js", "fft.js", "index.html",
+    "kernels.js", "model.js", "network.js", "offline.js", "player.js",
+    "style.css", "license.txt", "worker.js",
+)
+INDEX = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,">
+<meta http-equiv="refresh" content="0; url=./separate/"><title>BandBuddy</title>
+<a href="./separate/">打开音轨分离</a></html>"""
+
+
+def instructions(bundled):
+    port = 8768 if bundled else 8767
+    return f"""BandBuddy 网页分离
+
+解压后，在此目录打开终端并运行
+
+python -m http.server {port} --bind 127.0.0.1
+
+用 Chrome 或 Edge 打开 http://127.0.0.1:{port}/separate/
+操作说明见页面右上角的「使用帮助」。
+"""
+
+
+def package(bundled, toolbox=False):
+    if bundled:
+        with (SITE / WEIGHT).open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != SHA256:
+                raise ValueError("Invalid model. Run node scripts/prepare-web-separation.mjs first.")
+    name = "BandBuddy-Web-Offline.zip" if bundled else "BandBuddy-Web.zip"
+    if toolbox:
+        name = "BandBuddy-Toolbox.zip"
+    output = ROOT / "output" / name
+    output.parent.mkdir(exist_ok=True)
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        if toolbox:
+            archive.write(SITE / "toolbox/index.html", "index.html")
+            for path in ("toolbox/home.css", "toolbox/instruments.webp", "metronome/app.js",
+                         "metronome/pulse.js", "metronome/style.css"):
+                archive.write(SITE / path, path)
+            page = (SITE / "metronome/index.html").read_text(encoding="utf-8")
+            archive.writestr("metronome/index.html", page.replace('href="../toolbox/"', 'href="../"'))
+        else:
+            archive.writestr("index.html", INDEX)
+            archive.writestr("使用说明.txt", instructions(bundled).encode("utf-8-sig"))
+        archive.write(SITE / "toolbox/common.css", "toolbox/common.css")
+        archive.write(ROOT / "LICENSE", "LICENSE")
+        archive.write(SITE / "assets/icon.png", "assets/icon.png")
+        for filename in ASSETS:
+            path = "separate/" + filename
+            if filename == "index.html":
+                html = (SITE / path).read_text(encoding="utf-8")
+                if toolbox:
+                    html = html.replace('href="../toolbox/"', 'href="../"')
+                else:
+                    html = html.replace('<a class="back" href="../toolbox/">工具箱</a>', '')
+                    html = html.replace('href="https://bandbuddy.cn/"', 'href="../"')
+                if bundled:
+                    html = html.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-bundled>')
+                    if "data-bundled" not in html:
+                        raise ValueError("Check the offline packaging of separate/index.html")
+                archive.writestr(path, html)
+            else:
+                archive.write(SITE / path, path)
+        if bundled:
+            archive.write(SITE / WEIGHT, WEIGHT, compress_type=ZIP_STORED)
+    print(output, output.stat().st_size, "bytes")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bundled", action="store_true", help="Include verified weights and disable mirror requests")
+    mode.add_argument("--toolbox", action="store_true", help="Include toolbox, separator and metronome for HTTPS hosting")
+    args = parser.parse_args()
+    package(args.bundled, args.toolbox)

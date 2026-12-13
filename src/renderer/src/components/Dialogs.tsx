@@ -407,6 +407,15 @@ export function SettingsDrawer({
     ?? inputDevices.find((device) => device.defaultInput)
     ?? inputDevices[0]
   const inputChannelCount = selectedInput?.inputChannels ?? Math.max(1, ...inputDevices.map((device) => device.inputChannels))
+  const [cacheStatus, setCacheStatus] = useState('')
+  useEffect(() => {
+    if (!open || !window.bandbuddy?.settings?.playbackCacheUsage) return
+    let current = true
+    void window.bandbuddy.settings.playbackCacheUsage().then(bytes => {
+      if (current) setCacheStatus('已使用 ' + (bytes / 1048576).toFixed(1) + ' MiB')
+    }).catch(() => undefined)
+    return () => { current = false }
+  }, [open])
   const patchRecording = (patch: Partial<AppSettings['recordingAudio']>): void => setDraft({ ...draft, recordingAudio: { ...draft.recordingAudio, ...patch } })
   const patchNetwork = (patch: Partial<AppSettings['network']>): void => {
     setDraft((current) => ({ ...current, network: { ...current.network, ...patch } }))
@@ -525,6 +534,15 @@ export function SettingsDrawer({
     <section className="settings-section"><h3><SlidersHorizontal />音频播放</h3><div className="settings-grid"><label>音频输出<Select value={draft.audioOutputDeviceId} onChange={(event) => setDraft({ ...draft, audioOutputDeviceId: event.target.value })}><option value="">系统默认输出</option>{audioOutputs.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `音频输出 ${index + 1}`}</option>)}</Select></label><label>延迟模式<Select value={draft.latencyMode} onChange={(event) => setDraft({ ...draft, latencyMode: event.target.value as AppSettings['latencyMode'] })}><option value="interactive">低延迟</option><option value="balanced">平衡</option><option value="playback">稳定播放</option></Select></label></div></section>
     <section className="settings-section recording-device-settings"><h3><AudioLines />练习录音设备</h3>
       <label>练习室播放引擎<Select value={draft.recordingAudio.desktopEngine??'compatibility'} onChange={event=>patchRecording({desktopEngine:event.target.value as 'native'|'compatibility'})}><option value="native">原生引擎（预览 · 立体声）</option><option value="compatibility">兼容引擎（Web Audio）</option></Select><small>原生模式由下方声卡统一输出，重新打开歌曲后生效。排练房及多通道分流继续使用兼容引擎。</small></label>
+      <div className="settings-grid">
+        <label>原生播放缓存上限<Select value={String(draft.recordingAudio.playbackCacheMiB ?? 2048)} onChange={event => patchRecording({ playbackCacheMiB: Number(event.target.value) })}>
+          {[512, 1024, 2048, 4096, 8192, 16384].map(mb => <option value={String(mb)} key={mb}>{mb / 1024} GiB</option>)}
+        </Select></label>
+        <label>保留当前播放音源<button type="button" className="outline-button" onClick={() => {
+          setCacheStatus('正在清理…')
+          void window.bandbuddy.settings.clearPlaybackCache().then(bytes => setCacheStatus(`剩余 ${(bytes / 1048576).toFixed(1)} MiB`), () => setCacheStatus('清理失败'))
+        }}>清理闲置缓存</button><small role="status">{cacheStatus}</small></label>
+      </div>
       <p className="security-note">如需监听自己的输入，请使用声卡或调音台的硬件直通监听。</p>
       <div className="settings-grid">
         <label>音频后端<Select value={draft.recordingAudio.backend} onChange={(event) => patchRecording({ backend: event.target.value as AudioBackend, inputDeviceId: '', outputDeviceId: '', inputChannels: draft.recordingAudio.inputChannelMode === 'mono' ? [0] : [0, 1] })}><option value="auto">自动（系统默认）</option>{recordingDevices.some((device) => device.backend === 'asio') && <option value="asio">ASIO</option>}{recordingDevices.some((device) => device.backend === 'wasapi-shared') && <option value="wasapi-shared">WASAPI Shared</option>}{recordingDevices.some((device) => device.backend === 'wasapi-exclusive') && <option value="wasapi-exclusive">WASAPI Exclusive</option>}{recordingDevices.some((device) => device.backend === 'coreaudio') && <option value="coreaudio">CoreAudio</option>}</Select></label>
@@ -605,6 +623,13 @@ export function ExportDialog({ open, onOpenChange, song, practice, onBeforeStart
   const [includeHiddenAlternatives, setIncludeHiddenAlternatives] = useState(false)
   const [applyRate, setApplyRate] = useState(false)
   const [applyLoop, setApplyLoop] = useState(false)
+  const [pack, setPack] = useState(false)
+  const alignedPack = kind === 'stems' && pack
+  const renderFormat = alignedPack ? 'wav' : format
+  const renderRate = !alignedPack && applyRate ? practice.playbackRate : 1
+  const renderPitch = alignedPack ? 0 : practice.pitchSemitones
+  const loopOnly = kind === 'mix' && applyLoop && practice.loopStartMs !== null && practice.loopEndMs !== null
+  const durationMs = loopOnly ? practice.loopEndMs! - practice.loopStartMs! : song.durationMs
   const [selectedRecordings, setSelectedRecordings] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
@@ -616,6 +641,7 @@ export function ExportDialog({ open, onOpenChange, song, practice, onBeforeStart
     if (!open) return
     setSelected(available)
     setIncludeHiddenAlternatives(false)
+    setApplyLoop(false); setPack(false)
     setMessage('')
     setSelectedRecordings(activeRecordings.map(({ track }) => track.id))
     setApplyRate(activeRecordings.length > 0)
@@ -624,16 +650,16 @@ export function ExportDialog({ open, onOpenChange, song, practice, onBeforeStart
     setBusy(true); setMessage('')
     try {
       await onBeforeStart()
-      const outputPath = await window.bandbuddy.export.choosePath(kind, format, song.title)
+      const outputPath = await window.bandbuddy.export.choosePath(kind, renderFormat, song.title)
       if (!outputPath) return
       const requestedStems = kind === 'stems' && includeHiddenAlternatives
         ? [...selected, ...hiddenAlternatives.filter((type) => !selected.includes(type))]
         : selected.filter((type) => song.sourceFormat === 'existing-stems' || isStemVisible(type, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
       const result = await window.bandbuddy.export.start({
-        songId: song.id, kind, format, stemTypes: requestedStems, outputPath,
-        applyPlaybackRate: applyRate, playbackRate: practice.playbackRate,
-        applyPitchShift: practice.pitchSemitones !== 0, pitchSemitones: practice.pitchSemitones,
-        applyLoopRange: kind === 'mix' && applyLoop, loopStartMs: practice.loopStartMs, loopEndMs: practice.loopEndMs,
+        songId: song.id, kind, format: renderFormat, alignedPack, stemTypes: requestedStems, outputPath,
+        applyPlaybackRate: !alignedPack && applyRate, playbackRate: renderRate,
+        applyPitchShift: renderPitch !== 0, pitchSemitones: renderPitch,
+        applyLoopRange: loopOnly, loopStartMs: practice.loopStartMs, loopEndMs: practice.loopEndMs,
         overwriteMode: 'ask',
         includeActiveTake: selectedRecordings.length > 0, recordingTrackIds: selectedRecordings
       })
@@ -643,15 +669,19 @@ export function ExportDialog({ open, onOpenChange, song, practice, onBeforeStart
     } finally { setBusy(false) }
   }
   return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" data-dialog-open="true" /><Dialog.Content className="dialog-content export-dialog" data-dialog-open="true" aria-describedby={undefined}>
-    <Dialog.Title>导出音频</Dialog.Title><Dialog.Close className="dialog-close"><X /></Dialog.Close><p className="dialog-lead">导出会保留当前升降调；当前混音还会应用练习室的 Mute、Solo 与增益。</p>
+    <Dialog.Title>导出音频</Dialog.Title><Dialog.Close className="dialog-close"><X /></Dialog.Close><p className="dialog-lead">当前混音会应用练习室听法、静音、独奏与增益。歌曲 EQ、节拍器与预备拍仅供监听。排队后修改练习设置不会影响导出。</p>
     <div className="dialog-tabs"><button className={kind === 'mix' ? 'active' : ''} onClick={() => setKind('mix')}><SlidersHorizontal />导出当前混音</button><button className={kind === 'stems' ? 'active' : ''} onClick={() => setKind('stems')}><FileAudio />分别导出音轨</button></div>
     <fieldset><legend>选择音轨</legend><div className="export-stems">{available.map((type) => <label key={type} style={{ '--track': STEM_META[type].color } as React.CSSProperties}><input type="checkbox" checked={selected.includes(type)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, type] : current.filter((item) => item !== type))} /><i /><span>{song.stems.find((stem) => stem.type === type)?.name || STEM_META[type].shortLabel}<small>{STEM_META[type].label}</small></span></label>)}</div></fieldset>
     {activeRecordings.length > 0 && <fieldset><legend>录音轨</legend><div className="export-stems">{activeRecordings.map(({ track, take }) => <label key={track.id} style={{ '--track': '#b84f45' } as React.CSSProperties}><input type="checkbox" checked={selectedRecordings.includes(track.id)} onChange={event => setSelectedRecordings(current => event.target.checked ? [...current, track.id] : current.filter(id => id !== track.id))} /><i /><span>{track.name}<small>{take.name}</small></span></label>)}</div><small>导出所选轨道的当前 Take，保留时间位置、音色与轨道增益；分别导出时忽略 Mute 和 Solo。</small></fieldset>}
     {kind === 'stems' && hiddenAlternatives.length > 0 && <label className="check-line"><input type="checkbox" checked={includeHiddenAlternatives} onChange={(event) => setIncludeHiddenAlternatives(event.target.checked)} /><span>包含隐藏备选轨 <small>{hiddenAlternatives.map((type) => STEM_META[type].shortLabel).join(' / ')}</small></span></label>}
-    <fieldset><legend>输出格式</legend><div className="format-options">{(['wav', 'flac', 'mp3'] as const).map((item) => <button className={format === item ? 'active' : ''} onClick={() => setFormat(item)} key={item}><b>{item.toUpperCase()}</b><small>{item === 'mp3' ? '320 kbps' : '44.1 kHz · 24-bit'}</small></button>)}</div></fieldset>
-    <div className="export-pitch-note"><AudioLines size={17} /><span><b>{practice.pitchSemitones === 0 ? '按原调导出' : `导出当前 ${practice.pitchSemitones > 0 ? '+' : '−'}${Math.abs(practice.pitchSemitones)} 半音`}</b><small>Signalsmith 处理所有非鼓轨，鼓轨保持原音</small></span></div>
-    <label className="check-line"><input type="checkbox" checked={applyRate} onChange={event => setApplyRate(event.target.checked)} /><span>应用当前速度 <small>{practice.playbackRate.toFixed(2)}×，保持音高</small></span></label>
+    {kind === 'stems' && <label className="check-line"><input type="checkbox" checked={pack} onChange={e => setPack(e.target.checked)} /><span>对齐音频包 <small>全曲原速原调 · 等长 WAV · 附节拍与片段标记 JSON</small></span></label>}
+    <fieldset disabled={alignedPack}><legend>输出格式</legend><div className="format-options">{(['wav', 'flac', 'mp3'] as const).map((item) => <button className={renderFormat === item ? 'active' : ''} onClick={() => setFormat(item)} key={item}><b>{item.toUpperCase()}</b><small>{item === 'mp3' ? '320 kbps' : '44.1 kHz · 24-bit'}</small></button>)}</div></fieldset>
+    <div className="export-pitch-note"><AudioLines size={17} /><span><b>{renderPitch === 0 ? '按原调导出' : '导出当前 ' + (renderPitch > 0 ? '+' : '−') + Math.abs(renderPitch) + ' 半音'}</b><small>Signalsmith 处理所有非鼓轨，鼓轨保持原音</small></span></div>
+    <label className="check-line"><input type="checkbox" disabled={alignedPack} checked={!alignedPack && applyRate} onChange={event => setApplyRate(event.target.checked)} /><span>应用当前速度 <small>{practice.playbackRate.toFixed(2)}×，保持音高</small></span></label>
     {kind === 'mix' && <fieldset><legend>混音范围</legend><label className="check-line"><input type="checkbox" disabled={practice.loopStartMs === null || practice.loopEndMs === null} checked={applyLoop} onChange={event => setApplyLoop(event.target.checked)} /><span>仅导出当前 A–B <small>默认导出整首歌曲</small></span></label></fieldset>}
+    <p className="dialog-lead">{loopOnly ? 'A–B' : '全曲'} · {(durationMs / 1000).toFixed(1)} 秒 · {renderRate.toFixed(2)}× · 预计 {(durationMs / renderRate / 1000).toFixed(1)} 秒 · {renderFormat.toUpperCase()}
+      {kind === 'mix' && practice.listen && practice.listen !== 'mix' && practice.selectedStem && ' · ' + STEM_META[practice.selectedStem].label + ' ' + ({ solo: '只听', guide: '跟练 −9 dB', backing: '静音' })[practice.listen]}
+      {activeRecordings.filter(r => selectedRecordings.includes(r.track.id)).map(r => ' · ' + r.take.name).join('')}</p>
     {message && <p className="export-message"><Check />{message}</p>}<footer className="dialog-footer"><Dialog.Close className="outline-button">关闭</Dialog.Close><button className="primary-button" disabled={busy || (selected.length === 0 && selectedRecordings.length === 0 && !(kind === 'stems' && includeHiddenAlternatives && hiddenAlternatives.length))} onClick={() => void start()}>{busy ? <LoaderCircle className="spin" /> : <Upload />}选择位置并导出</button></footer>
   </Dialog.Content></Dialog.Portal></Dialog.Root>
 }

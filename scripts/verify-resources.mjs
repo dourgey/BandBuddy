@@ -11,10 +11,23 @@ const targetPlatform = process.env.BANDBUDDY_TOOL_PLATFORM ?? process.platform
 const targetArch = process.env.BANDBUDDY_TOOL_ARCH ?? process.arch
 const targetKey = `${targetPlatform}-${targetArch}`
 const realtimeLibrary = targetPlatform === 'win32' ? 'bandbuddy-realtime-audio.dll' : 'libbandbuddy-realtime-audio.dylib'
+const streamLibrary = targetPlatform === 'win32' ? 'bandbuddy-sprime.dll' : 'libbandbuddy-sprime.dylib'
+const audioRoot = path.join(root, 'resources', 'audio-host', targetKey)
+if (existsSync(path.join(audioRoot, streamLibrary)) || process.env.BANDBUDDY_SRF_SDK) {
+  for (const file of [streamLibrary, 'SRF-LICENSE.txt', 'ggml-LICENSE.txt']) {
+    if (!existsSync(path.join(audioRoot, file))) throw new Error('Missing streaming engine resource: ' + file)
+  }
+}
 if (['win32', 'darwin'].includes(targetPlatform) && !existsSync(path.join(root, 'resources', 'audio-host', targetKey, realtimeLibrary))) {
   throw new Error(`Realtime audio component missing for ${targetKey}; run pnpm native:audio on the target platform`)
 }
-if (!existsSync(path.join(root, 'python', 'worker', 'realtime_worker.py'))) throw new Error('Realtime inference worker missing')
+for (const file of [
+  'realtime_worker.py', 'realtime_model.py', 'realtime_sprime.py', 'subroformer/model.py', 'subroformer/LICENSE',
+  'subroformer/configs/sbroformer_base_4stem_silu.yaml', 'subroformer/frontend/subband/dsp3/LICENSE',
+  'subroformer/frontend/subband/dsp3/csrc/shift_frequency_mps.metal'
+]) {
+  if (!existsSync(path.join(root, 'python', 'worker', file))) throw new Error('Missing realtime model resource: ' + file)
+}
 const target = manifest.targets[targetKey]
 const bin = path.join(root, 'resources', 'bin')
 const failures = []

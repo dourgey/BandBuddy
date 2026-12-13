@@ -1,26 +1,98 @@
-"""Realtime six-stem worker. Native audio owns callbacks and bounded PCM rings."""
+"""Realtime four-stem worker. Native audio owns callbacks and bounded PCM rings."""
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, nullcontext
 import ctypes as ct
 import json
+import math
 import os
-from pathlib import Path
 import queue
 import subprocess
 import sys
 import threading
 import time
 
+# BLAS work on the realtime I/O path is single-threaded. PyTorch controls
+# model inference parallelism independently.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
 import numpy as np
 
-RATE = 44100
-PROFILES = {"smooth": (1200, 120, 100, 1000), "lowLatency": (420, 60, 20, 300)}
-STEMS = ("drums", "bass", "other", "vocals", "guitar", "piano")
+from realtime_model import RATE, STEMS, PROFILES, Separator
+from realtime_sprime import LIMITS as STREAM_LIMITS, StreamingSeparator
+
+_output_lock = threading.Lock()
+TEST_SECONDS = 10
+RENDER_TOLERANCE_SECONDS = .15
 
 
 def emit(kind, **data):
-    print(json.dumps({"type": kind, **data}, ensure_ascii=False, allow_nan=False), flush=True)
+    line = json.dumps({"type": kind, **data}, ensure_ascii=False, allow_nan=False)
+    with _output_lock:
+        print(line, flush=True)
+
+
+def report_levels(native, stopped):
+    # The render callback accumulates peaks while a model hop can take hundreds
+    # of milliseconds. Drain them on an independent clock, never on the callback.
+    while not stopped.wait(.05):
+        emit("levels", levels=native.levels())
+
+
+class FrameQueue:
+    """Fixed storage for contiguous model input and timestamp history."""
+    def __init__(self, capacity, dtype, *shape):
+        self.buffer = np.empty((capacity, *shape), dtype=dtype)
+        self.begin = self.end = 0
+
+    def __len__(self):
+        return self.end - self.begin
+
+    def __getitem__(self, index):
+        return self.buffer[self.begin:self.end][index]
+
+    def append(self, block):
+        n = len(block)
+        if len(self) + n > len(self.buffer):
+            return False
+        if self.end + n > len(self.buffer):
+            size = len(self)
+            self.buffer[:size] = self.buffer[self.begin:self.end]
+            self.begin, self.end = 0, size
+        self.buffer[self.end:self.end + n] = block
+        self.end += n
+        return True
+
+    def consume(self, n):
+        if not 0 <= n <= len(self):
+            raise ValueError("invalid frame count")
+        self.begin += n
+        if self.begin == self.end:
+            self.begin = self.end = 0
+
+
+class StreamingStemResampler:
+    """Publish complete 160:147 groups on the model clock at 44.1 kHz."""
+    def __init__(self):
+        self.buffer = np.empty((0, 8), np.float32)
+        self.history = 0
+
+    def resample_chunk(self, block):
+        import soxr
+        data = np.concatenate((self.buffer, block))
+        # Overlap the LQ filter on both sides of a boundary. Its valid
+        # output advances by 147 frames per 160 inputs, without varying
+        # internal FFT block sizes changing the depth of the playback ring.
+        groups = (len(data) - 64) // 160
+        if groups <= self.history:
+            self.buffer = data
+            return self.buffer[:0]
+        audio = soxr.resample(data, RATE, 44100, quality="LQ")
+        result = audio[self.history * 147:groups * 147]
+        self.buffer = data[(groups - 1) * 160:].copy()
+        self.history = 1
+        return result
 
 
 class Native:
@@ -31,8 +103,15 @@ class Native:
         self.lib.bb_open.argtypes = [ct.c_char_p]
         self.lib.bb_read.argtypes = [ct.POINTER(ct.c_float), ct.POINTER(ct.c_double), ct.c_uint]
         self.lib.bb_read.restype = ct.c_uint
-        self.lib.bb_write.argtypes = [ct.POINTER(ct.c_float), ct.c_uint, ct.c_double, ct.c_double]
-        self.lib.bb_write.restype = ct.c_uint
+        if not hasattr(self.lib, "bb_write_mix"):
+            raise RuntimeError("实时调音组件版本不匹配，请更新原生音频组件")
+        self.lib.bb_write_mix.argtypes = [ct.POINTER(ct.c_float), ct.POINTER(ct.c_float),
+                                          ct.POINTER(ct.c_double), ct.c_uint, ct.c_uint]
+        self.lib.bb_write_mix.restype = ct.c_uint
+        for name in ("bb_close", "bb_mix_levels", "bb_set_mix"):
+            getattr(self.lib, name).restype = None
+        self.lib.bb_mix_levels.argtypes = [ct.POINTER(ct.c_float)]
+        self.lib.bb_set_mix.argtypes = [ct.POINTER(ct.c_float), ct.c_float, ct.c_int]
         self.samples = np.empty((8192, 2), np.float32)
         self.times = np.empty(8192, np.float64)
 
@@ -54,23 +133,42 @@ class Native:
     def read(self):
         n = self.lib.bb_read(self.samples.ctypes.data_as(ct.POINTER(ct.c_float)),
                              self.times.ctypes.data_as(ct.POINTER(ct.c_double)), len(self.samples))
-        return self.samples[:n].copy(), self.times[:n].copy()
+        # Views are consumed before the next read on this thread.
+        return self.samples[:n], self.times[:n]
 
-    def write(self, samples, first_time, step):
+    def write(self, samples, original, times, count):
         samples = np.ascontiguousarray(samples, dtype=np.float32)
-        n = self.lib.bb_write(samples.ctypes.data_as(ct.POINTER(ct.c_float)), len(samples), first_time, step)
-        if n != len(samples):
-            raise RuntimeError("输出缓冲溢出，请重新测试")
+        original = np.ascontiguousarray(original, dtype=np.float32)
+        times = np.ascontiguousarray(times, dtype=np.float64)
+        n = len(samples)
+        if samples.shape != (n, 8) or original.shape != (n, 2) or times.shape != (n,) or count <= 0:
+            raise ValueError("分轨、原声与时间戳长度不匹配")
+        written = self.lib.bb_write_mix(samples.ctypes.data_as(ct.POINTER(ct.c_float)),
+                                        original.ctypes.data_as(ct.POINTER(ct.c_float)),
+                                        times.ctypes.data_as(ct.POINTER(ct.c_double)), n, count)
+        if written != count:
+            raise RuntimeError("输出缓冲溢出，请调整档位后重试")
+
+    def mix(self, channels, master=None, original=False):
+        solo = any(c["solo"] for c in channels.values())
+        targets = []
+        for name in STEMS:
+            c = channels[name]
+            gain = 0 if c["mute"] or (solo and not c["solo"]) else 10**(c["gain"]/20)
+            targets.extend([gain*(1-max(0,c["pan"])), gain*(1+min(0,c["pan"])),
+                            *(10**(c[key]/20) for key in ("low","mid","high"))])
+        master = master or {}
+        volume = 0.0 if master.get("mute") else 10**(master.get("gain", 0)/20)
+        self.lib.bb_set_mix((ct.c_float*20)(*targets), volume, int(original))
+
+    def levels(self):
+        levels = (ct.c_float*7)()
+        self.lib.bb_mix_levels(levels)
+        return {**dict(zip(STEMS, levels)), "left": levels[4], "right": levels[5],
+                "reductionDb": -20 * math.log10(max(1e-6, 1 - levels[6]))}
 
     def close(self):
         self.lib.bb_close()
-
-
-def combine(mix, estimates, sources, selected, mode):
-    if len(selected) == len(sources):
-        return np.zeros_like(mix) if mode == "remove" else mix.copy()
-    chosen = estimates[[sources.index(name) for name in selected]].sum(axis=0)
-    return mix - chosen if mode == "remove" else chosen
 
 
 class DriftController:
@@ -83,60 +181,17 @@ class DriftController:
         # A bounded 2000 ppm correction follows independent device clocks;
         # it is too small to conceal missed inference deadlines.
         limit = frames * .002
-        self.remainder += float(np.clip((queued - self.target) * .01, -limit, limit))
+        # Keep steady-state error below 30% of the reserve at 1000 ppm,
+        # even for longer output blocks with a short reserve.
+        response = max(.01, frames / (300 * self.target))
+        self.remainder += float(np.clip((queued - self.target) * response, -limit, limit))
         adjustment = -int(self.remainder)
         self.remainder += adjustment
         return adjustment
 
 
-class Separator:
-    def __init__(self, model_root, device, profile):
-        import torch
-        from demucs.pretrained import get_model
-        from worker import verified_bundle
-        self.torch = torch
-        torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))
-        self.model = get_model("htdemucs_6s", repo=verified_bundle(Path(model_root), ("six_stem",)))
-        if hasattr(self.model, "models"):
-            self.model = self.model.models[0]
-        self.model = self.model.eval().to(device)
-        self.model.use_train_segment = False
-        self.device = device
-        p, h, r, _ = PROFILES[profile]
-        self.past, self.hop, self.future = [round(n * RATE / 1000) for n in (p, h, r)]
-        self.window = np.zeros((self.past + self.hop + self.future, 2), np.float32)
-        self.fade = np.linspace(0, 1, RATE // 100, dtype=np.float32)[:, None]
-        self.previous = None
-        self.selection = None
-
-    def step(self, data, selected, mode):
-        self.window[:-self.hop] = self.window[self.hop:]
-        self.window[-self.hop:] = data
-        torch = self.torch
-        end = self.past + self.hop + len(self.fade)
-        with torch.inference_mode():
-            x = torch.from_numpy(self.window.T.copy()).to(self.device)
-            ref = x.mean(0)
-            mean, std = ref.mean(), ref.std().clamp_min(1e-5)
-            # Infer all six sources once, but transfer only the hop and fade
-            # that will be played, not the entire historical context.
-            estimates = (self.model(((x - mean) / std)[None])[0, :, :, self.past:end] * std + mean).cpu().numpy().transpose(0, 2, 1)
-        dry = self.window[self.past:end]
-        stems = estimates
-        output = combine(dry, stems, self.model.sources, selected, mode)
-        selection = (tuple(selected), mode)
-        if self.selection is not None and selection != self.selection:
-            old = combine(dry, stems, self.model.sources, *self.selection)
-            output[:len(self.fade)] = old[:len(self.fade)] * (1 - self.fade) + output[:len(self.fade)] * self.fade
-        elif self.previous is not None:
-            output[:len(self.fade)] = self.previous * (1 - self.fade) + output[:len(self.fade)] * self.fade
-        self.selection = selection
-        self.previous = output[self.hop:].copy()
-        return output[:self.hop]
-
-
 def probe_signal(rate):
-    n = (np.arange(rate, dtype=np.uint64) * RATE // rate).astype(np.uint32)
+    n = (np.arange(rate, dtype=np.uint64) * 44100 // rate).astype(np.uint32)
     x = n * np.uint32(747796405) + np.uint32(2891336453)
     x = ((x >> ((x >> 28) + 4)) ^ x) * np.uint32(277803737)
     x = (x >> 22) ^ x
@@ -157,52 +212,146 @@ def verify_probe(audio, rate):
     return float(np.max(dots / np.maximum(denom, 1e-12)))
 
 
-def evaluate(stats, baseline, durations, profile, verified):
-    _, hop, _, limit = PROFILES[profile]
-    p99 = float(np.percentile(durations, 99)) if durations else 1e6
-    maximum = float(max(durations, default=1e6))
-    counts = {k: max(0, stats.get(k, 0) - baseline.get(k, 0)) for k in ("inputDrops", "underruns", "overflows", "clockErrors")}
+def processing_limits(profile, model):
+    if model == "sprime-v2":
+        return STREAM_LIMITS[profile]
+    if model != "base":
+        raise ValueError("未知实时分轨模型")
+    return PROFILES[profile][1::2]
+
+
+def evaluate(stats, baseline, durations, profile, verified, model="base"):
+    hop, limit = processing_limits(profile, model)
+    p99 = float(np.percentile(durations, 99)) if durations else 0.0
+    maximum = float(max(durations, default=0.0))
+    counts = {k: max(0, stats.get(k, 0) - baseline.get(k, 0)) for k in ("inputDrops", "underruns", "overflows", "clockErrors", "lateFrames")}
     latency = stats.get("maxLatencyMs", 0)
     passed = verified and bool(durations) and not any(counts.values()) and p99 <= hop * .8 and maximum <= hop and 0 < latency <= limit
     return {"passed": bool(passed), "p99Ms": p99, "maxMs": maximum, "latencyMs": latency,
-            "signalVerified": bool(verified), **counts}
+            "currentLatencyMs": max(0, stats.get("latencyMs", 0)), "signalVerified": bool(verified), **counts}
+
+
+def open_audio(native, config, commands, test=False):
+    # Serialize open/close with control writes. The stdin reader can update
+    # native DSP while the inference thread is busy producing the next hop.
+    lock = getattr(commands, "controls_lock", threading.RLock())
+    with lock:
+        native.command("bb_open", {**config, "test": test, "excludePids": config.get("excludePids", []) + [os.getpid()]})
+        native.mix(**getattr(commands, "mix", {"channels": config["channels"], "master": config.get("master")}))
+        commands.opened = True
+    return lock
+
+
+def monitor_source(native, config, commands):
+    """Route the device stream to the master without a model or test tone."""
+    rate = config["rate"]
+    drift = DriftController(rate)
+    silence = np.zeros((len(native.samples), 8), np.float32)
+    lock = open_audio(native, {**config, "profile": "smooth"}, commands)
+    try:
+        last_signal = last_report = last_meter = 0
+        last_input = time.monotonic()
+        while commands.empty():
+            data, times = native.read()
+            now = time.monotonic()
+            if len(data):
+                last_input = now
+                if np.max(np.abs(data)) > 1e-4:
+                    last_signal = now
+                stats = native.command("bb_stats")
+                adjustment = drift.adjustment(stats["outputFrames"], len(data)) if stats["rendered"] > rate else 0
+                native.write(silence[:len(data)], data, times, len(data) + adjustment)
+            else:
+                time.sleep(.002)
+            if now - last_report >= .5:
+                stats = native.command("bb_stats")
+                if now - last_input > 5:
+                    raise RuntimeError("未收到音频，请检查来源路由、采集权限和设备状态")
+                if stats["inputDrops"] or stats["overflows"] or stats["clockErrors"] or stats["underruns"] >= 3:
+                    raise RuntimeError("试听中断，请检查设备连接与采样率")
+                if stats["rendered"]:
+                    message = "正在试听原声，已检测到来源信号" if last_signal and now - last_signal < 2 else "来源暂无信号，请播放音乐并检查播放器输出设备"
+                    emit("phase", phase="monitoring", message=message)
+                last_report = now
+            if now - last_meter >= .05:
+                emit("levels", levels=native.levels())
+                last_meter = now
+    finally:
+        with lock:
+            commands.opened = False
+            native.close()
 
 
 def run(args, native, config, commands):
+    profile = config["profile"]
+    model = config.get("model", "base")
+    processing_limits(profile, model)
+    if model == "sprime-v2":
+        engine = closing(StreamingSeparator(args.model_root, args.device, profile, args.native))
+    else:
+        engine = nullcontext(Separator(args.model_root, args.device, profile))
+    with engine as separator:
+        run_stream(args, native, config, commands, separator, model)
+
+
+def run_stream(args, native, config, commands, separator, model):
     import soxr
     profile = config["profile"]
-    separator = Separator(args.model_root, args.device, profile)
-    selected, mode = config["stems"], config["mode"]
     emit("phase", phase="warming", message="正在预热模型（至少 5 秒）")
+    # Smooth S′ may produce its partial first block ~30 ms faster than the
+    # following full step. Leave headroom for that transition and device jitter.
+    if model == "sprime-v2":
+        reserve = {"lowLatency": .020, "smooth": .070, "buffered": .240}[profile]
+    else:
+        reserve = .24 if profile == "buffered" else .04
+    first_count = 0
     start = time.monotonic()
     while time.monotonic() - start < 5:
         while not commands.empty():
             command = commands.get()
             if command["op"] == "stop":
                 return
-            if command["op"] == "mix":
-                selected, mode = command["stems"], command["mode"]
-        separator.step(np.zeros((separator.hop, 2), np.float32), selected, mode)
-    separator.window.fill(0)
-    separator.previous = None
+        block = separator.step(np.zeros((separator.hop, 2), np.float32))
+        if not first_count:
+            first_count = len(block)
+    if model == "sprime-v2":
+        if not first_count:
+            raise RuntimeError("S′ v2 预热期间没有输出，请更换档位或计算后端")
+        # A short first block must last until the next full production hop.
+        # Measure the shortfall before resetting the filters and K/V history.
+        config = {**config, "startupReserveSeconds": reserve + (separator.hop - first_count) / RATE}
+        separator.reset()
+    else:
+        separator.window.fill(0)
+        separator.previous = None
     rate = config["rate"]
-    native_config = {**config, "test": args.test, "excludePids": config.get("excludePids", []) + [os.getpid()]}
-    native.command("bb_open", native_config)
+    lock = open_audio(native, config, commands, args.test)
     probe_process = None
+    stop_levels = threading.Event()
+    meter_thread = None
     try:
         if args.test and config["source"] == "system-tap":
-            probe_config = {**native_config, "probeOnly": True, "source": "probe"}
+            probe_config = {**config, "probeOnly": True, "source": "probe"}
             probe_process = subprocess.Popen([sys.executable, __file__, "--native", args.native, "--probe", "--config", json.dumps(probe_config)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         down = soxr.ResampleStream(rate, RATE, 2, quality="LQ")
-        up = soxr.ResampleStream(RATE, rate, 2, quality="LQ")
-        pcm = np.empty((0, 2), np.float32)
-        input_times = np.empty(0, np.float64)
-        input_start = 0
-        output_position = 0
+        up = (StreamingStemResampler() if model == "sprime-v2" and rate == 44100
+              else soxr.ResampleStream(RATE, rate, 8, quality="LQ"))
+        pcm = FrameQueue(RATE * 2, np.float32, 2)
+        # The 44.1 -> 48 kHz filter holds a fractional millisecond of input.
+        # Pad on the model side so this doesn't cost another device packet.
+        # Remove exactly the same leading samples before converting back.
+        trim = RATE // 1000 if model == "sprime-v2" and rate != RATE else 0
+        if trim:
+            pcm.append(np.zeros((trim, 2), np.float32))
+        input_times = FrameQueue(rate * 4, np.float64)
+        original = FrameQueue(rate * 4, np.float32, 2)
         raw_probe = np.empty((0, 2), np.float32)
-        primed = False
+        next_probe_check = 0.0
+        primed = model == "sprime-v2"
         verified = not args.test
         durations = []
+        input_processing_ms = 0.0
+        startup_times = []
         baseline = None
         steady_start = None
         last_report = 0
@@ -210,65 +359,80 @@ def run(args, native, config, commands):
         last_input = audio_start
         events = []
         last_underruns = 0
-        high_latency_since = None
         drift = DriftController(rate)
-        emit("phase", phase="testing" if args.test else "starting", message="正在检查音频链路")
+        drift.target = rate * reserve
+        emit("phase", phase="testing" if args.test else "starting",
+             message="正在校验测试音，听到轻微沙沙声属于正常现象" if args.test else "正在检查音频链路")
         while True:
             while not commands.empty():
                 command = commands.get()
                 if command["op"] == "stop":
                     return
-                if command["op"] == "mix":
-                    selected, mode = command["stems"], command["mode"]
             now = time.monotonic()
             stats = native.command("bb_stats")
             if now - last_input > 5:
                 raise RuntimeError("未收到音频，请检查来源路由、采集权限和设备状态")
             data, times = native.read()
             if len(data):
+                input_start_time = time.perf_counter()
                 last_input = now
-                input_times = np.concatenate((input_times, times))
+                captured = input_times.append(times) and original.append(data)
                 if args.test and not verified:
                     raw_probe = np.concatenate((raw_probe, data))[-rate:]
-                    if len(raw_probe) >= rate // 2:
+                    if len(raw_probe) >= rate // 2 and now >= next_probe_check:
+                        next_probe_check = now + .25
                         verified = verify_probe(raw_probe, rate) >= .75
-                    if now - audio_start > 10 and not verified:
-                        raise RuntimeError("测试音未通过来源校验，请关闭来源直通并检查虚拟设备路由")
-                pcm = np.concatenate((pcm, down.resample_chunk(data)))
-                if len(pcm) > RATE * 2 or len(input_times) > rate * 4:
-                    raise RuntimeError("推理速度不足，输入缓冲已达到上限，请重新测试")
+                    if now - audio_start >= 10 and not verified:
+                        emit("result", result=evaluate(stats, {}, startup_times, profile, False, model),
+                             reason="未识别到测试音，请暂停其他播放并检查音频来源")
+                        return
+                samples_ok = pcm.append(down.resample_chunk(data))
+                input_processing_ms += (time.perf_counter() - input_start_time) * 1000
+                if not samples_ok or not captured:
+                    # Preserve the measurements that were possible, even when a
+                    # slow backend cannot finish the full qualification interval.
+                    measured = evaluate(stats, baseline or {}, durations or startup_times, profile, verified, model)
+                    measured["passed"] = False
+                    emit("metrics", metrics=measured)
+                    if args.test:
+                        emit("result", result=measured, reason="推理速度不足，输入缓冲已达到上限")
+                        return
+                    raise RuntimeError("推理速度不足，输入缓冲已达到上限，请调整档位后重试")
             if not primed and len(pcm) >= separator.future:
                 separator.window[-separator.future:] = pcm[:separator.future]
-                pcm = pcm[separator.future:]
+                pcm.consume(separator.future)
                 primed = True
             if primed and len(pcm) >= separator.hop:
                 before = time.perf_counter()
-                out = up.resample_chunk(separator.step(pcm[:separator.hop], selected, mode))
+                stems = separator.step(pcm[:separator.hop])
+                if trim and len(stems):
+                    skipped = min(trim, len(stems))
+                    stems = stems[skipped:]
+                    trim -= skipped
+                # A streaming filter can consume input before producing its first
+                # sample. Keep the original and timestamp queues at frame zero.
+                out = up.resample_chunk(stems) if len(stems) else stems
                 source_count = len(out)
-                pcm = pcm[separator.hop:]
+                pcm.consume(separator.hop)
                 # Measure after inference so compute time is not mistaken for
-                # device drift and the 40 ms jitter reserve remains intact.
-                if steady_start and len(out) > 2:
+                # device drift and the configured jitter reserve remains intact.
+                adjustment = 0
+                if steady_start and source_count > 2:
                     depth = native.command("bb_stats").get("outputFrames", 0)
-                    adjustment = drift.adjustment(depth, len(out))
-                    if adjustment:
-                        grid = np.linspace(0, len(out)-1, len(out)+adjustment)
-                        out = np.column_stack([np.interp(grid, np.arange(len(out)), out[:, c]) for c in range(2)]).astype(np.float32)
-                if len(out):
-                    # Retain capture timestamps until their corresponding audio
-                    # is rendered, so resampler buffering is included in latency.
-                    index = max(0, output_position - input_start)
-                    if index + source_count > len(input_times):
+                    adjustment = drift.adjustment(depth, source_count)
+                if source_count:
+                    # Drain at the device rate, including any resampler buffering.
+                    # Both paths advance by the uncorrected input frame count.
+                    if source_count > len(input_times):
                         raise RuntimeError("采集与输出时间戳失去对应关系")
-                    first = float(input_times[index])
-                    step = float((input_times[index+source_count-1] - first) / max(1, len(out)-1))
-                    native.write(out, first, step)
-                    output_position += source_count
-                    trim = max(0, output_position - input_start - rate)
-                    input_times = input_times[trim:]
-                    input_start += trim
-                duration = (time.perf_counter() - before) * 1000
-                if baseline is not None:
+                    native.write(out, original[:source_count], input_times[:source_count], source_count + adjustment)
+                    original.consume(source_count)
+                    input_times.consume(source_count)
+                duration = (time.perf_counter() - before) * 1000 + input_processing_ms
+                input_processing_ms = 0.0
+                if baseline is None:
+                    startup_times.append(duration)
+                else:
                     durations.append(duration)
                     if len(durations) > 2000:
                         durations = durations[-2000:]
@@ -279,26 +443,44 @@ def run(args, native, config, commands):
                 last_underruns = stats["underruns"]
                 steady_start = now
                 emit("phase", phase="testing" if args.test else "running", message="正在测试完整链路" if args.test else "实时分轨运行中")
+                native.levels()  # Discard peaks accumulated during startup.
+                meter_thread = threading.Thread(target=report_levels, args=(native, stop_levels), daemon=True)
+                meter_thread.start()
             if now - audio_start > 30 and baseline is None:
                 raise RuntimeError("音频链路未能进入稳定播放状态")
             if baseline is not None:
                 if stats["underruns"] > last_underruns:
-                    events.extend([now] * (stats["underruns"] - last_underruns))
+                    events.extend([now] * min(3, stats["underruns"] - last_underruns))
                     last_underruns = stats["underruns"]
                 events = [t for t in events if now - t <= 10]
-                high = stats.get("latencyMs", 0) > PROFILES[profile][3]
-                high_latency_since = (high_latency_since or now) if high else None
-                if not args.test and (len(events) >= 3 or stats["overflows"] > baseline["overflows"] or stats["inputDrops"] > baseline["inputDrops"] or stats["clockErrors"] > baseline["clockErrors"] or (high_latency_since and now - high_latency_since >= 2)):
-                    raise RuntimeError("运行负载超过实时播放条件，已停止，请重新性能测试")
+                if not args.test:
+                    faults = [label for key, label in (("overflows", "缓冲溢出"), ("inputDrops", "输入丢包"), ("clockErrors", "设备时间戳异常"))
+                              if stats[key] > baseline[key]]
+                    if len(events) >= 3:
+                        faults.append("10 秒内发生三次以上输出欠载")
+                    if faults:
+                        emit("metrics", progress=1, metrics=evaluate(stats, baseline, durations, profile, verified, model))
+                        raise RuntimeError("、".join(faults) + "，已停止，请检查设备或调整档位后重试")
                 elapsed = now - steady_start
                 if now - last_report >= .5:
-                    emit("metrics", progress=min(1, elapsed / 60) if args.test else 1,
-                         metrics=evaluate(stats, baseline, durations, profile, verified))
+                    emit("metrics", progress=min(1, elapsed / TEST_SECONDS) if args.test else 1,
+                         metrics=evaluate(stats, baseline, durations, profile, verified, model))
                     last_report = now
-                if args.test and elapsed >= 60:
-                    emit("result", result=evaluate(stats, baseline, durations, profile, verified))
+                if args.test and elapsed >= TEST_SECONDS:
+                    # Match the monotonic test interval to the hardware output
+                    # cursor to within one device callback and clock drift.
+                    rendered_seconds = (stats["rendered"] - baseline["rendered"]) / rate
+                    result = evaluate(stats, baseline, durations, profile, verified, model)
+                    if rendered_seconds < TEST_SECONDS - RENDER_TOLERANCE_SECONDS:
+                        result["passed"] = False
+                        emit("result", result=result, reason="播放设备未连续输出完整的测试音频")
+                    else:
+                        emit("result", result=result)
                     return
     finally:
+        if meter_thread is not None:
+            stop_levels.set()
+            meter_thread.join()
         if probe_process:
             probe_process.stdin.close()
             try:
@@ -306,24 +488,32 @@ def run(args, native, config, commands):
             except subprocess.TimeoutExpired:
                 probe_process.kill()
                 probe_process.wait()
-        native.close()
+        with lock:
+            commands.opened = False
+            native.close()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--native", required=True)
     parser.add_argument("--model-root")
-    parser.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cpu")
+    parser.add_argument("--device", choices=("cuda", "mps", "cpu", "vulkan", "metal"), default="cpu")
     parser.add_argument("--config")
     parser.add_argument("--devices", action="store_true")
-    parser.add_argument("--test", action="store_true")
-    parser.add_argument("--probe", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", action="store_true")
+    mode.add_argument("--probe", action="store_true")
+    mode.add_argument("--monitor", action="store_true")
     args = parser.parse_args()
+    config = {} if args.devices else json.loads(args.config)
+    if not args.devices and not args.probe and not args.monitor and config.get("model") != "sprime-v2":
+        # Load SciPy before WASAPI and the blocking stdin reader. Some Windows
+        # BLAS builds initialize threading from their DLL entry point.
+        import scipy.signal
     native = Native(args.native)
     if args.devices:
         emit("devices", devices=native.command("bb_devices"))
         return
-    config = json.loads(args.config)
     if args.probe:
         native.command("bb_open", config)
         finished = threading.Event()
@@ -337,19 +527,32 @@ def main():
                 time.sleep(.1)
         finally:
             native.close()
+        return
     commands = queue.Queue(maxsize=32)
+    commands.controls_lock = threading.RLock()
+    commands.mix = {"channels": config["channels"], "master": config.get("master"), "original": args.monitor}
+    commands.opened = False
     def read_commands():
         try:
             for line in sys.stdin:
                 value = json.loads(line)
-                commands.put(value, timeout=1)
+                if value.get("op") == "mix":
+                    with commands.controls_lock:
+                        commands.mix = {"channels": value["channels"], "master": value.get("master"),
+                                        "original": args.monitor or value.get("original", False)}
+                        if commands.opened:
+                            native.mix(**commands.mix)
+                    continue
                 if value.get("op") == "stop":
                     return
         finally:
             commands.put({"op": "stop"})
     threading.Thread(target=read_commands, daemon=True).start()
     try:
-        run(args, native, config, commands)
+        if args.monitor:
+            monitor_source(native, config, commands)
+        else:
+            run(args, native, config, commands)
     finally:
         native.close()
 

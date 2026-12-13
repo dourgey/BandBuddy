@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, rename, rm, stat } from 'node:fs/promises'
+import { mkdir, rename, rm, stat, utimes } from 'node:fs/promises'
 import path from 'node:path'
 import { dbToGain, type PracticeState, type SongDetail } from '@shared/domain.js'
 import { practiceMix } from '@shared/practice-mix.js'
@@ -11,12 +11,16 @@ import type { AppPaths } from './paths.js'
 import type { BandBuddyDatabase } from './database.js'
 import type { MediaService } from './media.js'
 import type { ArsenalService } from './arsenal.js'
+import { DEFAULT_PLAYBACK_CACHE_MIB, playbackCacheUsage, trimPlaybackCache } from './playback-cache.js'
 import { buildAtempoChain } from './export-filter.js'
 import { runSignalsmithPitchShift } from './pitch-shift.js'
 import { runProcess } from './process.js'
 import { RecordingPlaybackService, type RecordingPlaybackSource } from './recording-playback.js'
 
 export class NativeAudioService {
+  private pinned = new Set<string>()
+  private retiredFiles: Array<{ files: Set<string>; revision: number }> = []
+  private replacingRate = false
   private song: SongDetail | null = null
   private practice: PracticeState | null = null
   private sampleRate = 48000
@@ -53,6 +57,10 @@ export class NativeAudioService {
     })
   }
   private releaseRetired(revision = Infinity): void {
+    if (this.retiredFiles.length) {
+      this.retiredFiles = this.retiredFiles.filter(entry => entry.revision > revision)
+    }
+    if (!this.retiredNodes.length) return
     const ready = this.retiredNodes.filter(node => node.revision <= revision)
     this.retiredNodes = this.retiredNodes.filter(node => node.revision > revision)
     void Promise.allSettled(ready.map(node => node.source.dispose()))
@@ -97,7 +105,7 @@ export class NativeAudioService {
       return [track.id, take?.id, take?.previewMediaUrl.replace(/([?&])effects=[^&]*/g, '$1'), take?.playbackRate, take?.pitchSemitones, track.effects?.enabled ? track.effects.chain : null]
     })])
   }
-  private async loadNow(attach = false): Promise<void> {
+  private async loadNow(attach = false, replaceRate = false): Promise<void> {
     if (!this.song || !this.practice) return
     const song = this.song, practice = this.practice, sourceKey = this.sourceKey(song)
     if (this.host.activeSampleRate() && !this.host.isTestSession()) throw new Error('录音会话正在使用音频设备，请结束录音后再加载练习播放')
@@ -106,14 +114,14 @@ export class NativeAudioService {
     const nextNodes = new Map<string, { key: string; source: RecordingPlaybackSource }>()
     let committed = false
     try {
-      const settings = this.database.getSettings().recordingAudio
+      const { recordingAudio: settings, libraryRoot } = this.database.getSettings()
       this.sampleRate = this.host.activeSampleRate() ?? (settings.sampleRate || 48000)
       const root = path.join(this.paths.cacheRoot, 'native-playback'); await mkdir(root, { recursive: true })
       if (this.practice.tracks.some(t => (t.outputChannelPair ?? 1) !== 1)) throw new Error('原生引擎当前使用立体声输出；多通道分流请在设置中选择兼容引擎')
       const sources: Array<{ id: string; source: string; rate: number; pitch: number }> = []
-      for (const file of this.database.getActiveStemFiles(song.id)) sources.push({ id: file.type, source: this.paths.resolveLibraryPath(this.database.getSettings().libraryRoot, file.relPath), rate: practice.playbackRate, pitch: file.type === 'drums' ? 0 : practice.pitchSemitones ?? 0 })
+      for (const file of this.database.getActiveStemFiles(song.id)) sources.push({ id: file.type, source: this.paths.resolveLibraryPath(libraryRoot, file.relPath), rate: practice.playbackRate, pitch: file.type === 'drums' ? 0 : practice.pitchSemitones ?? 0 })
       const playback = new RecordingPlaybackService(this.paths, this.database, this.media, this.arsenal, this.host)
-      const recordingTracks: Array<{ id: string; recording: Record<string, unknown>; gain: number }> = []
+      const recordingTracks: Array<{ id: string; recording: Record<string, unknown> }> = []
       for (const track of song.recordingTracks) {
         const take = song.recordingTakes.find(t => t.id === track.activeTakeId)
         if (!take) continue
@@ -122,10 +130,12 @@ export class NativeAudioService {
         const existing = this.recordingNodes.get(track.id)
         const node = existing?.key === key ? existing : { key, source: await playback.open(take, song.durationMs, practice, track.effects, this.sampleRate) }
         nextNodes.set(track.id, node)
-        recordingTracks.push({ id: track.id, recording: node.source.config, gain: this.trackGain(track.id) })
+        recordingTracks.push({ id: track.id, recording: node.source.config })
       }
-      const tracks = []
-      for (const source of sources) {
+      const tracks: Array<{ id: string; path: string }> = []
+      // Decode two independent stems at a time, preserving graph order. Wait
+      // for both children to exit before cleanup, including on cancellation.
+      const decode = async (source: typeof sources[number]) => {
         abort.signal.throwIfAborted(); const info = await stat(source.source)
         const key = createHash('sha256').update(JSON.stringify([source, info.size, info.mtimeMs, this.sampleRate, 'native-v1'])).digest('hex')
         const target = path.join(root, `${key}.wav`)
@@ -139,19 +149,41 @@ export class NativeAudioService {
             if (source.pitch) await runSignalsmithPitchShift(this.paths, temp, pitched, source.pitch, abort.signal)
             await rename(source.pitch ? pitched : temp, target)
           } finally { await Promise.all([temp, pitched].map(file => rm(file, { force: true }))) }
+        } else {
+          const now = new Date()
+          await utimes(target, now, now).catch(() => undefined)
         }
-        tracks.push({ id: source.id, path: target, gain: this.trackGain(source.id) })
+        return { id: source.id, path: target }
       }
+      let index = 0
+      const work = async () => {
+        while (index < sources.length) {
+          const next = index++
+          tracks[next] = await decode(sources[next]!)
+        }
+      }
+      const workers = [work(), work()]
+      try { await Promise.all(workers) }
+      catch (error) { abort.abort(); await Promise.allSettled(workers); throw error }
       abort.signal.throwIfAborted()
       // A newer source selection supersedes this render. Never attach an old
       // take/tone after the UI and mixer have already moved to the new one.
       if (!this.song || this.sourceKey(this.song) !== sourceKey) return
       if (!this.host.activeSampleRate()) await this.host.startTest({ outputOnly: true, backend: settings.backend === 'auto' ? process.platform === 'darwin' ? 'coreaudio' : 'wasapi-shared' : settings.backend, outputDeviceId: settings.outputDeviceId, sampleRate: this.sampleRate, bufferFrames: settings.bufferFrames })
       if (!this.song || this.sourceKey(this.song) !== sourceKey) return
-      const finalTracks = [...tracks, ...recordingTracks].map(track => ({ ...track, gain: this.trackGain(track.id) }))
+      const gains = practiceMix(this.song, this.practice).gains
+      const finalTracks = [...tracks, ...recordingTracks].map(track => ({ ...track, gain: gains.get(track.id) ?? 0 }))
       const attached = attach && this.host.hasActiveTimeline()
+      abort.signal.throwIfAborted()
+      if (replaceRate) {
+        // Keep the old timeline audible until the replacement is decoded.
+        const paused = await this.host.timeline({ action: 'pause' })
+        this.practice = { ...this.practice, positionMs: paused?.positionMs ?? this.lastState?.positionMs ?? practice.positionMs }
+      }
       const state = attached ? await this.host.timeline({ action: 'attach', replace: true, tracks: finalTracks, state: this.controls() })
         : await this.host.timeline({ action: 'load', graph: { ...this.controls(), sampleRate: this.sampleRate, playbackRate: this.practice.playbackRate, positionMs: this.practice.positionMs, tracks: finalTracks } })
+      if (attached) this.retiredFiles.push({ files: this.pinned, revision: state?.requestedSourceRevision ?? Infinity })
+      this.pinned = new Set(tracks.map(track => track.path))
       this.loadedSourcesKey = sourceKey
       const retired = [...this.recordingNodes].filter(([id, node]) => nextNodes.get(id) !== node).map(([, node]) => node)
       this.recordingNodes = nextNodes; committed = true
@@ -161,17 +193,24 @@ export class NativeAudioService {
       this.releaseRetired(attached ? state?.sourceRevision ?? -1 : Infinity)
     } finally {
       if (!committed) await Promise.allSettled([...nextNodes].filter(([id, node]) => this.recordingNodes.get(id) !== node).map(([, node]) => node.source.dispose()))
+      // Serialize eviction with loads and never evict a graph still in use.
+      await this.trimCache()
       this.preparingSources = false; if (this.preparation === abort) this.preparation = null
     }
   }
-  private trackGain(id: string): number {
-    if (!this.practice || !this.song) return 0
-    return practiceMix(this.song, this.practice).gains.get(id) ?? 0
+  private async trimCache(clear = false): Promise<number> {
+    const budget = clear ? 0 : (this.database.getSettings().recordingAudio.playbackCacheMiB ?? DEFAULT_PLAYBACK_CACHE_MIB) * 1048576
+    const protectedFiles = new Set(this.pinned)
+    for (const entry of this.retiredFiles) for (const file of entry.files) protectedFiles.add(file)
+    return trimPlaybackCache(path.join(this.paths.cacheRoot, 'native-playback'), protectedFiles, budget)
   }
+  cacheUsage(): Promise<number> { return playbackCacheUsage(path.join(this.paths.cacheRoot, 'native-playback')) }
+  clearCache(): Promise<number> { return this.enqueue(() => this.trimCache(true)) }
   private controls(): Record<string, unknown> {
     const p = this.practice!, loop = activeLoopRange(p)
+    const gains = practiceMix(this.song!, p).gains
     return {
-      tracks: [...p.tracks.map(t => t.stemType), ...(this.song?.recordingTracks.map(t => t.id) ?? [])].map(id => ({ id, gain: this.trackGain(id) })),
+      tracks: [...p.tracks.map(t => t.stemType), ...(this.song?.recordingTracks.map(t => t.id) ?? [])].map(id => ({ id, gain: gains.get(id) ?? 0 })),
       masterGain: dbToGain(p.masterGainDb),
       bpm: p.metronomeBpm,
       beatOffsetMs: p.metronomeOffsetMs,
@@ -184,7 +223,10 @@ export class NativeAudioService {
   }
   update(practice: PracticeState): Promise<void> {
     void this.arsenal.refreshMonitorMix(practice).catch(() => undefined)
-    if (this.preparingSources && this.practice && practice.playbackRate === this.practice.playbackRate && practice.pitchSemitones === this.practice.pitchSemitones) {
+    if (this.replacingRate && this.practice && (practice.playbackRate !== this.practice.playbackRate || practice.pitchSemitones !== this.practice.pitchSemitones)) {
+      this.preparation?.abort(new Error('RENDER_SUPERSEDED'))
+    }
+    if (this.preparingSources && !this.preparation?.signal.aborted && this.practice && practice.playbackRate === this.practice.playbackRate && practice.pitchSemitones === this.practice.pitchSemitones) {
       // M/S, master and EQ remain live while the replacement source is built.
       this.practice = practice
       return this.host.hasActiveTimeline() ? this.host.timeline({ action: 'update', state: this.controls() }).then(() => undefined) : Promise.resolve()
@@ -195,13 +237,28 @@ export class NativeAudioService {
       if (this.pendingUpdate === pending) this.pendingUpdate = null
       const practice = pending.practice
       if (!this.song || !this.practice) return
-      const previous = this.controls()
+      const previous = this.controls(), old = this.practice
       const rebuild = practice.playbackRate !== this.practice.playbackRate || practice.pitchSemitones !== this.practice.pitchSemitones
       this.practice = practice
       if (!this.host.hasActiveTimeline()) return
-      if (rebuild) { const playing = this.lastState?.playing; await this.host.timeline({ action: 'pause' }); this.practice = { ...practice, positionMs: this.lastState?.positionMs ?? practice.positionMs }; await this.loadNow(); if (playing) await this.host.timeline({ action: 'play' }) }
-      else {
+      if (rebuild) {
+        const playing = this.lastState?.playing
+        this.replacingRate = true
+        try {
+          await this.loadNow(false, true)
+          if (playing) await this.host.timeline({ action: 'play' })
+        } catch (error) {
+          this.practice = old
+          if (this.pendingUpdate) return
+          throw error
+        } finally { this.replacingRate = false }
+      } else {
         const changes = Object.fromEntries(Object.entries(this.controls()).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(previous[key])))
+        if ('loopStartMs' in changes || 'loopEndMs' in changes) {
+          const loop = activeLoopRange(practice)
+          changes.loopStartMs = loop?.startMs ?? 0
+          changes.loopEndMs = loop?.endMs ?? 0
+        }
         if (Object.keys(changes).length) await this.host.timeline({ action: 'update', state: changes })
       }
     })
@@ -233,6 +290,10 @@ export class NativeAudioService {
         this.song = null; this.practice = null; this.host.clearTimeline(); if (this.host.isPlaybackOnly()) await this.host.stopTest()
         await Promise.allSettled([...this.recordingNodes.values()].map(node => node.source.dispose())); this.recordingNodes.clear()
         this.releaseRetired()
+        if (this.pinned.size) {
+          this.pinned.clear()
+          await this.trimCache()
+        }
       }
     })
   }

@@ -42,6 +42,8 @@ extraResources:
     to: worker
     filter:
       - "*.py"
+      - "subroformer/**/*"
+      - "!**/__pycache__/**"
       - "muscriptor/**/*.py"
       - "muscriptor/LICENSE"
       - "muscriptor/PROVENANCE.json"

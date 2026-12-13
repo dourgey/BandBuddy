@@ -454,8 +454,9 @@ export class MediaService {
     const analysis = await this.bpmPredictor(ffmpeg, inputs)
     // Do not recreate a song deleted while inference was running.
     if (!this.database.getSong(songId)) throw new Error('SONG_NOT_FOUND')
-    this.database.updateSong(songId, { bpm: analysis.bpm, beatOffsetMs: analysis.beatOffsetMs })
-    this.logger.info('Beat This tempo and beat grid detected and saved', { songId, ...analysis, input: source && existsSync(source) ? 'source' : 'stem-mix' })
+    if (analysis.grid) this.database.saveBeatGrid(songId, analysis.grid)
+    else this.database.updateSong(songId, { bpm: analysis.bpm, beatOffsetMs: analysis.beatOffsetMs })
+    this.logger.info('Beat This tempo and beat grid detected and saved', { songId, bpm: analysis.bpm, confidence: analysis.confidence, beatCount: analysis.grid?.beatsMs.length, input: source && existsSync(source) ? 'source' : 'stem-mix' })
     return { ...analysis, analyzedStem: 'mix', model: 'beat-this-final0' }
   }
 

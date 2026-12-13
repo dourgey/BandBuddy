@@ -16,7 +16,7 @@ const events = vi.hoisted(() => ({
   practicePlay: vi.fn(async () => true), practicePause: vi.fn(), practiceDestroy: vi.fn()
 }))
 vi.mock('../src/renderer/src/audio-engine.js', () => ({ MultiTrackAudioEngine: class {
-  onTime() {} onEnded() {} onError() {} applyPractice() {} setOutputDevice = async () => undefined
+  onTime() {} onLoop() {} onEnded() {} onError() {} applyPractice() {} setOutputDevice = async () => undefined
   destroy = events.practiceDestroy; play = events.practicePlay; pause = events.practicePause
 } }))
 vi.mock('../src/renderer/src/pages/LibraryPage.js', () => ({ LibraryPage: () => <p>测试曲库</p> }))

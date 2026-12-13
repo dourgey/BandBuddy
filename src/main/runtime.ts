@@ -11,7 +11,8 @@ import { matchRuntimeSourcePreset, RUNTIME_SOURCE_PRESETS, resolvePytorchSourceU
 import type { BandBuddyDatabase } from './database.js'
 import type { Logger } from './logger.js'
 import { isManagedPath, type AppPaths } from './paths.js'
-import { processFailure, runProcess, spawnSafe } from './process.js'
+import { StemBatch } from './stem-batch.js'
+import { processFailure, runProcess, spawnSafe, type RunProcessOptions } from './process.js'
 import { DiagnosticError, errorEvidence, evidenceText, registerDiagnosticRoots } from './diagnostic-errors.js'
 import { diagnostics } from './diagnostics.js'
 import { hardwareSnapshot } from './hardware-diagnostics.js'
@@ -82,6 +83,8 @@ interface WorkerMessage {
 }
 
 export class RuntimeManager {
+  private readonly batch = new StemBatch()
+  releaseIdleWorker(): void { if (this.batch.warm) this.batch.stop() }
   private retrySystemInstaller = false
   allowSystemInstallerRetry(): void { this.retrySystemInstaller = true }
   recoveryKey(): string {
@@ -189,6 +192,7 @@ export class RuntimeManager {
   isInstalling(): boolean { return this.installationTask !== null || this.installation !== null }
 
   async shutdown(): Promise<void> {
+    this.batch.stop()
     this.cancelInstall()
     await Promise.allSettled([this.installationTask, this.detectionTask])
     this.network.close()
@@ -848,18 +852,26 @@ export class RuntimeManager {
     const forwardAbort = (): void => controller.abort(signal?.reason)
     signal?.addEventListener('abort', forwardAbort, { once: true })
     let timer: NodeJS.Timeout | undefined
+    let stalled = false
+    // A long song may run for hours. Only expire inference after a sustained
+    // absence of progress, leaving explicit probe deadlines unchanged.
+    if (!timeoutMs && args[0]?.startsWith('separate')) {
+      timer = setTimeout(() => { stalled = true; controller.abort() }, 30 * 60 * 1000)
+      timer.unref()
+    }
     let lastResult: Record<string, unknown> = {}
     let structuredError: WorkerMessage | null = null
     try {
       const env = args[0] === 'ensure-model'
         ? await this.network.environment(this.environment(), this.database.getSettings().network, 'https://modelscope.cn/') : this.environment()
-      const result = await runProcess(python, [this.workerScript(), ...args], {
+      const workerOptions: RunProcessOptions = {
         env: { ...env, BANDBUDDY_HEALTH_FINGERPRINT: createHash('sha256').update(JSON.stringify([this.info.hardware?.devices, this.info.hardware?.cpu, this.info.gpu, this.database.getSettings().preferredDevice, this.configurationKey(), RUNTIME_VERSIONS, app?.getVersion?.() ?? 'development'])).digest('hex') },
         signal: controller.signal,
         timeoutMs, component: 'dependencies', stage: `worker:${args[0]}`,
         onStdoutLine: (line) => {
           try {
             const message = JSON.parse(line) as WorkerMessage
+            if (message.type === 'progress') timer?.refresh()
             onMessage?.(message)
             if (message.type === 'result') lastResult = message as Record<string, unknown>
             if (message.type === 'error') structuredError = message
@@ -868,7 +880,14 @@ export class RuntimeManager {
           }
         },
         onStderrLine: (line) => this.logger.info('worker stderr', line)
-      })
+      }
+      const cpu = args[0] === 'separate-demucs' && args[args.indexOf('--device') + 1] === 'cpu' && !environmentDirectory
+      const queued = cpu && this.database.nextQueuedJob?.()?.type === 'separate'
+      if (!cpu) this.releaseIdleWorker()
+      const result = cpu && (queued || this.batch.warm)
+        ? await this.batch.run(python, this.workerScript(), args, workerOptions, queued)
+        : await runProcess(python, [this.workerScript(), ...args], workerOptions)
+      if (stalled) result.termination = 'timeout'
       const workerError = structuredError as WorkerMessage | null
       if (result.code !== 0 || result.termination === 'timeout' || workerError) {
         const failure = workerError ? new DiagnosticError(String(workerError.code ?? 'WORKER_ERROR'), String(workerError.message ?? '工作进程失败'), { ...workerError, exitCode: result.code, termination: result.termination, elapsedMs: result.elapsedMs, command: args[0] }) : processFailure(result, 'WORKER_PROCESS_FAILED', { command: args[0] })

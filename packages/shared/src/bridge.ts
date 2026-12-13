@@ -71,6 +71,9 @@ export interface BandBuddyApi {
     update(input: { id: string; patch: { title?: string; artist?: string; favorite?: boolean; bpm?: number | null; beatOffsetMs?: number; musicalKey?: string | null; musicalKeySource?: MusicalKeySource | null; timeSignature?: string | null } }): Promise<SongDetail>
     delete(songId: string): Promise<void>
     openLocation(songId: string): Promise<void>
+    versions(songId: string): Promise<import('./domain.js').SeparationVersion[]>
+    selectVersion(songId: string, version: string): Promise<void>
+    refine(songId: string, group: 'vocals' | 'guitar', quality: 'fast' | 'high'): Promise<string>
     reSeparate(songId: string): Promise<string>
     requestGuitarSplit(songId: string): Promise<string | null>
     requestVocalSplit(songId: string): Promise<string | null>
@@ -102,6 +105,8 @@ export interface BandBuddyApi {
   }
   settings: {
     reconcileAudio(input: ReconcileAudioRequest): Promise<AppSettings>
+    playbackCacheUsage(): Promise<number>
+    clearPlaybackCache(): Promise<number>
     storageUsage(): Promise<import('./storage.js').StorageUsage>
     get(): Promise<AppSettings>
     chooseDataRoot(currentLibraryRoot?: string): Promise<StoragePaths | null>

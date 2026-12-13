@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d0d0d">
+  <meta name="description" content="分离人声、鼓、贝斯和其他乐器，试听并导出 WAV。">
+  <title>音轨分离 · BandBuddy</title>
+  <link rel="icon" href="../assets/icon.png">
+  <link rel="canonical" href="https://tool.bandbuddy.cn/separate/">
+  <link rel="stylesheet" href="../toolbox/common.css">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="icons" aria-hidden="true">
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9 9a3.1 3.1 0 1 1 5.3 2.2C13 12.3 12 12 12 14m0 3h.01"/></symbol>
+    <symbol id="music" viewBox="0 0 80 94"><g stroke-width="4"><path d="M50 3H12a9 9 0 0 0-9 9v70a9 9 0 0 0 9 9h56a9 9 0 0 0 9-9V29L50 3Z"/><path d="M51 4v19a5 5 0 0 0 5 5h20"/></g><path fill="currentColor" stroke="none" d="M34 44q0-2 2-2l17-3q2-.3 2 2v24c0 6-10 8-11 3-1-4 4-7 9-6V47l-17 3v19c0 6-10 8-11 3-1-4 4-7 9-6Z"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M4 3.5h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2ZM2 9h20"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5"/><path fill="currentColor" stroke="none" d="M9.6 7.7q0-.5.5-.2l6.7 4.2q.5.3 0 .6l-6.7 4.2q-.5.3-.5-.2Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5"/><path stroke-width="2.5" d="M9.5 8.5v7m5-7v7"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></symbol>
+  </svg>
+  <header>
+    <div class="nav-brand">
+      <a class="brand" href="https://bandbuddy.cn/" aria-label="BandBuddy 首页"><img src="../assets/icon.png" alt=""><span>Band<b>Buddy</b></span></a>
+      <a class="back" href="../toolbox/">工具箱</a>
+    </div>
+    <button id="instructions" aria-label="使用帮助"><svg aria-hidden="true"><use href="#help"/></svg><span>使用帮助</span></button>
+  </header>
+  <main>
+    <div class="heading">
+      <h1>音轨分离</h1>
+      <button id="demo" class="text-action"><svg aria-hidden="true"><use href="#play"/></svg>试用示例</button>
+    </div>
+    <input hidden type="file" id="audio-file" accept="audio/*,.m4a,.wav,.mp3,.flac,.ogg">
+    <section id="drop" class="panel" aria-label="导入音频">
+      <svg class="outline" aria-hidden="true"><rect x="1" y="1"/></svg>
+      <canvas id="wave" aria-hidden="true"></canvas>
+      <div class="pick">
+        <svg class="music-icon" aria-hidden="true"><use href="#music"/></svg>
+        <h2>拖入音频</h2>
+        <button id="choose" class="primary"><svg aria-hidden="true"><use href="#folder"/></svg>选择文件</button>
+      </div>
+    </section>
+    <section id="workspace" class="panel" aria-label="音轨工作区" hidden>
+      <div id="track-header">
+        <div class="file"><h2 id="name"></h2><p id="meta"></p></div>
+        <button id="reset" class="text-action">换一首</button>
+      </div>
+      <div id="players"></div>
+      <div id="ready" hidden>
+        <button id="start" class="primary">开始分离</button>
+      </div>
+      <div id="running" hidden>
+        <div class="progress-label"><strong role="status" id="stage"></strong><span id="percentage"></span></div>
+        <progress id="progress" max="100" aria-label="处理进度"></progress>
+        <button class="secondary" id="cancel">取消</button>
+      </div>
+    </section>
+    <p id="error" role="alert"></p>
+  </main>
+
+  <template id="row">
+    <div class="track">
+      <button class="listen"><svg aria-hidden="true"><use href="#play"/></svg><span></span></button>
+      <label class="timeline"><canvas aria-hidden="true"></canvas><input type="range" min="0" step="0.01" value="0"></label>
+      <span class="time"></span>
+      <a class="download" hidden><svg aria-hidden="true"><use href="#download"/></svg>WAV</a>
+    </div>
+  </template>
+
+  <dialog id="help-dialog" aria-labelledby="help-heading">
+    <button class="close" aria-label="关闭"><svg aria-hidden="true"><use href="#close"/></svg></button>
+    <h2 id="help-heading">使用帮助</h2>
+    <h3>分离</h3>
+    <p>拖入音频，点「开始分离」即可得到人声、鼓、贝斯和其他乐器。支持 MP3、WAV、FLAC、M4A 和 OGG。</p>
+    <h3>试听与保存</h3>
+    <p>点击音轨切换试听，拖动波形定位。换歌或关闭前，点 WAV 保存所需音轨。</p>
+    <h3>首次使用</h3>
+    <p>请用桌面版 Chrome 或 Edge 并开启图形加速。首次加载约 198 MiB，缓存后可离线使用。音频仅在本机处理。</p>
+    <details id="cache-options">
+      <summary id="manage">离线缓存</summary>
+      <p id="cache-detail" role="status"></p>
+      <progress id="cache-progress" max="100" aria-label="缓存进度" hidden></progress>
+      <input id="model-file" type="file" accept=".safetensors" hidden>
+      <div class="dialog-actions">
+        <button id="download-model" class="primary">立即缓存</button>
+        <button id="import-model" class="secondary">从文件导入</button>
+        <button id="clear-model" class="secondary" hidden>清除缓存</button>
+        <button id="cancel-model" class="secondary" hidden>取消</button>
+      </div>
+      <p id="cache-error" role="alert"></p>
+    </details>
+    <a class="text-action" href="./license.txt" target="_blank" rel="noopener">第三方许可</a>
+  </dialog>
+</body>
+</html>

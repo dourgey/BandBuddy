@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { normalizeSongEq } from '@shared/equalizer.js'
-import { createDefaultPracticeState, isStemVisible, normalizePitchSemitones, normalizeSelectedStemForGuitarMode, normalizeSelectedStemForVocalMode, normalizeTrackStates, type RecordingMeter, type PracticeState, type SongDetail, type StemType, type TrackState } from '@shared/domain.js'
+import { createDefaultPracticeState, GUITAR_SPLIT_STEMS, VOCAL_SPLIT_STEMS, isStemVisible, normalizePitchSemitones, normalizeSelectedStemForGuitarMode, normalizeSelectedStemForVocalMode, normalizeTrackStates, type RecordingMeter, type PracticeState, type SongDetail, type StemType, type TrackState } from '@shared/domain.js'
 
 export function patchTrackStates(
   tracks: readonly TrackState[],
@@ -40,6 +40,18 @@ interface PlayerStore {
   setSelectedStem(stemType: StemType): void
 }
 
+function refreshedSong(state: PlayerStore, song: SongDetail): Partial<PlayerStore> {
+  const previous = state.practice ?? song.practice
+  if (song.sourceFormat === 'existing-stems') return { song: { ...song, practice: previous } }
+  const guitar = previous.guitarSplitEnabled && GUITAR_SPLIT_STEMS.every(type => song.stems.some(stem => stem.type === type))
+  const vocals = previous.vocalSplitEnabled && VOCAL_SPLIT_STEMS.every(type => song.stems.some(stem => stem.type === type))
+  const selectedStem = normalizeSelectedStemForVocalMode(normalizeSelectedStemForGuitarMode(state.selectedStem, guitar), vocals) ?? 'vocals'
+  const practice = guitar === previous.guitarSplitEnabled && vocals === previous.vocalSplitEnabled ? previous : {
+    ...previous, selectedStem, guitarSplitEnabled: guitar, vocalSplitEnabled: vocals, listen: 'mix' as const
+  }
+  return { song: { ...song, practice }, practice, selectedStem }
+}
+
 export const usePlayerStore = create<PlayerStore>((set) => ({
   song: null,
   practice: null,
@@ -75,7 +87,7 @@ export const usePlayerStore = create<PlayerStore>((set) => ({
     }
   }),
   updateSongDetails: (song) => set((state) => state.song?.id === song.id
-    ? { song: { ...song, practice: state.practice ?? song.practice } }
+    ? refreshedSong(state, song)
     : state),
   unload: () => set({ song: null, practice: null, currentMs: 0, playing: false }),
   setPlaying: (playing) => set((state) => state.playing === playing ? state : { playing }),
@@ -94,6 +106,7 @@ export const usePlayerStore = create<PlayerStore>((set) => ({
       selectedStem,
       practice: {
         ...state.practice,
+        ...(patch.tracks ? { listen: 'mix' as const } : {}),
         ...patch,
         eq: patch.eq ? normalizeSongEq(patch.eq) : state.practice.eq,
         guitarSplitEnabled,
@@ -106,6 +119,7 @@ export const usePlayerStore = create<PlayerStore>((set) => ({
   patchTrack: (stemType, patch) => set((state) => state.practice ? {
     practice: {
       ...state.practice,
+      listen: 'mix',
       tracks: patchTrackStates(state.practice.tracks, stemType, patch, state.practice.guitarSplitEnabled, state.song?.sourceFormat === 'existing-stems', state.practice.vocalSplitEnabled)
     }
   } : state),

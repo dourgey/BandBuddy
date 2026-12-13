@@ -10,7 +10,7 @@ import { usePlayerStore } from '../src/renderer/src/player-store.js'
 
 const audio = vi.hoisted(() => ({
   play: vi.fn(async () => true), pause: vi.fn(), seek: vi.fn(), applyPractice: vi.fn(),
-  load: vi.fn(async () => undefined), destroy: vi.fn(), onTime: vi.fn(), onEnded: vi.fn(), onError: vi.fn(),
+  load: vi.fn(async () => undefined), destroy: vi.fn(), onTime: vi.fn(), onLoop: vi.fn(), onEnded: vi.fn(), onError: vi.fn(),
   setOutputDevice: vi.fn(async () => undefined), outputLatencySeconds: 0, availableOutputChannelPairs: 1
 }))
 vi.mock('../src/renderer/src/audio-engine.js', () => ({ MultiTrackAudioEngine: class { constructor() { return audio } } }))

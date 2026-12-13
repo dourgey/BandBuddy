@@ -1,7 +1,9 @@
+import { listeningTracks } from '@shared/practice-mix.js'
 import type { ArsenalService } from './arsenal.js'
 import type { RecordingPlaybackService } from './recording-playback.js'
-import { existsSync, mkdirSync } from 'node:fs'
-import { access, mkdtemp, rename, rm } from 'node:fs/promises'
+import { constants, existsSync, lstatSync, mkdirSync } from 'node:fs'
+import { copyFile, writeFile, link, mkdtemp, rename, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { dialog } from 'electron'
 import {
@@ -37,7 +39,7 @@ export function exportedStemPitchSemitones(request: Pick<ExportRequest, 'applyPi
   return request.applyPitchShift && stemType !== 'drums' ? request.pitchSemitones : 0
 }
 
-export function exportRecordings(song: SongDetail, request: ExportRequest) {
+export function exportRecordings(song: Pick<SongDetail, 'recordingTracks' | 'recordingTakes'>, request: ExportRequest) {
   const ids = request.recordingTrackIds ?? (request.includeActiveTake ? song.recordingTracks.filter(track => track.activeTakeId).map(track => track.id) : [])
   return ids.map(id => {
     const track = song.recordingTracks.find(track => track.id === id)
@@ -45,6 +47,39 @@ export function exportRecordings(song: SongDetail, request: ExportRequest) {
     if (!track || !take) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
     return { track, take }
   })
+}
+
+export type RenderRequest = ExportRequest & {
+  snapshot?: {
+    song: Pick<SongDetail, 'practice' | 'recordingTracks' | 'recordingTakes' | 'sourceFormat' | 'durationMs' | 'stems'>
+    files: ReturnType<BandBuddyDatabase['getActiveStemFiles']>
+    replacements: Record<string, string>
+  }
+}
+
+const pathKey = (file: string): string => process.platform === 'linux' ? path.resolve(file) : path.resolve(file).normalize('NFC').toLowerCase()
+function identity(file: string): string {
+  const s = lstatSync(file, { bigint: true })
+  if (!s.isFile()) throw new Error('请选择普通音频文件')
+  return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('/')
+}
+function scratch(output: string): string {
+  return path.join(path.dirname(output), '.bb-' + randomUUID() + path.extname(output))
+}
+async function publish(temporary: string, output: string, request: RenderRequest): Promise<void> {
+  const replace = request.snapshot?.replacements[output]
+  if (replace) {
+    if (identity(output) !== replace) throw new Error('目标文件已变化，请重新选择导出位置')
+    await rename(temporary, output)
+    return
+  }
+  try { await link(temporary, output) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('目标文件已存在，请重新选择导出位置')
+    // FAT/exFAT may not support hard links. The exclusive copy still rejects a late collision.
+    await copyFile(temporary, output, constants.COPYFILE_EXCL)
+  }
+  await rm(temporary, { force: true }).catch(() => undefined)
 }
 
 export class ExportService {
@@ -73,8 +108,12 @@ export class ExportService {
   }
 
   async start(request: ExportRequest): Promise<ExportResult> {
-    const song = this.database.getSong(request.songId)
-    if (!song) throw new Error('SONG_NOT_FOUND')
+    const current = this.database.getSong(request.songId)
+    if (!current) throw new Error('SONG_NOT_FOUND')
+    const song = request.kind === 'mix' && current.practice.listen && current.practice.listen !== 'mix' ? {
+      ...current, practice: { ...current.practice, tracks: listeningTracks(current.practice), listen: 'mix' as const },
+      recordingTracks: current.recordingTracks.map(track => ({ ...track, solo: false }))
+    } : current
     if (!request.outputPath) throw new Error('EXPORT_PATH_REQUIRED')
     const effectiveRequest: ExportRequest = request.kind === 'mix'
       ? {
@@ -107,16 +146,31 @@ export class ExportService {
       }
       if (!audibleStems && audibleRecordings.length === 0) throw new Error('NO_AUDIBLE_TRACKS')
     }
-    const outputPaths = await this.planOutputPaths(effectiveRequest, song.title)
-    const jobId = this.database.createJob('export', effectiveRequest.songId, 'queued', '等待导出', { request: effectiveRequest, outputPaths })
+    const { practice, sourceFormat, durationMs, stems } = song
+    const snapshot = {
+      song: { practice, sourceFormat, durationMs, stems,
+        recordingTracks: activeRecordings.map(r => r.track), recordingTakes: activeRecordings.map(r => r.take) },
+      files: this.database.getActiveStemFiles(song.id),
+      replacements: {} as Record<string, string>
+    }
+    const proposed = await this.planOutputPaths(effectiveRequest, song, snapshot.replacements)
+    // Recheck after the last asynchronous dialog. No await between claiming names
+    // and publishing the job into the persistent queue.
+    const claimed = new Set((this.database.pendingExportPaths?.() ?? []).map(pathKey))
+    const outputPaths = proposed.map(file => {
+      const output = claimed.has(pathKey(file)) ? this.numberedPath(file, claimed) : file
+      claimed.add(pathKey(output))
+      return output
+    })
+    const jobId = this.database.createJob('export', effectiveRequest.songId, 'queued', '等待导出', { request: { ...effectiveRequest, snapshot }, outputPaths })
     this.changed()
     this.kickJobs()
     return { jobId, outputPaths }
   }
 
-  private async planOutputPaths(request: ExportRequest, title: string): Promise<string[]> {
+  private async planOutputPaths(request: ExportRequest, song: SongDetail, replacements: Record<string, string>): Promise<string[]> {
     if (!request.outputPath) return []
-    const song = this.database.getSong(request.songId)!
+    const title = song.title
     const names = song.stems
     const proposed = request.kind === 'mix'
       ? [path.resolve(request.outputPath)]
@@ -126,36 +180,39 @@ export class ExportService {
           return path.join(path.resolve(request.outputPath!), `${safeName(title)} - ${label}.${request.format}`)
         }), ...exportRecordings(song, request).map(({ track }, index) =>
           path.join(path.resolve(request.outputPath!), `${safeName(title)} - REC ${String(index + 1).padStart(2, '0')} ${safeName(track.name)}.${request.format}`))]
+    if (request.alignedPack) proposed.push(path.join(path.resolve(request.outputPath!), safeName(title) + ' - session.json'))
     const outputs: string[] = []
     for (const file of proposed) {
       let output = file
       if (existsSync(output)) {
+        const previous = identity(output)
         if (request.overwriteMode === 'ask') {
           const answer = await dialog.showMessageBox({
             type: 'question', title: '文件已存在', message: path.basename(output),
             detail: '是否覆盖这个文件？', buttons: ['覆盖', '自动编号', '取消'], defaultId: 1, cancelId: 2
           })
           if (answer.response === 2) throw new Error('EXPORT_CANCELLED')
-          if (answer.response === 1) output = await this.numberedPath(output)
-        } else if (request.overwriteMode === 'rename') output = await this.numberedPath(output)
+          if (answer.response === 1) output = this.numberedPath(output)
+        } else if (request.overwriteMode === 'rename') output = this.numberedPath(output)
+        if (output === file) replacements[file] = previous
       }
       outputs.push(output)
     }
     return outputs
   }
 
-  private async numberedPath(file: string): Promise<string> {
+  private numberedPath(file: string, claimed = new Set<string>()): string {
     const extension = path.extname(file)
     const base = file.slice(0, -extension.length)
     for (let index = 2; index < 10_000; index += 1) {
       const candidate = `${base} (${index})${extension}`
-      try { await access(candidate) } catch { return candidate }
+      if (!claimed.has(pathKey(candidate)) && !existsSync(candidate)) return candidate
     }
     throw new Error('NO_AVAILABLE_EXPORT_NAME')
   }
 
   async run(
-    request: ExportRequest,
+    request: RenderRequest,
     outputPaths: string[],
     signal: AbortSignal,
     onProgress: (progress: number, phase: string) => void
@@ -163,9 +220,9 @@ export class ExportService {
     const ffmpeg = await this.media.tool('ffmpeg')
     if (!ffmpeg) throw new Error('FFMPEG_MISSING')
     const settings = this.database.getSettings()
-    const song = this.database.getSong(request.songId)
+    const song = request.snapshot?.song ?? this.database.getSong(request.songId)
     if (!song) throw new Error('SONG_NOT_FOUND')
-    const allFiles = this.database.getActiveStemFiles(request.songId)
+    const allFiles = request.snapshot?.files ?? this.database.getActiveStemFiles(request.songId)
     const requestedStemTypes = request.kind === 'mix'
       ? request.stemTypes.filter((type) => (song.sourceFormat === 'existing-stems' || isStemVisible(type, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled)))
       : request.stemTypes
@@ -176,6 +233,10 @@ export class ExportService {
 
     if (request.kind === 'stems') {
       const effectivePitch = request.applyPitchShift ? request.pitchSemitones : 0
+      const frames = allFiles.find(file => file.numFrames && Math.abs(file.numFrames / 44.1 - song.durationMs) < 1)?.numFrames
+        ?? Math.round(song.durationMs * 44.1)
+      const align = request.alignedPack ? [`aresample=44100`, `apad=whole_len=${frames}`, `atrim=end_sample=${frames}`] : []
+      const staged: Array<{ temporary: string; output: string }> = []
       let stemPitchRoot: string | null = null
       try {
         if (activeRecordings.length || (effectivePitch !== 0 && files.some((file) => file.type !== 'drums'))) {
@@ -185,7 +246,7 @@ export class ExportService {
           const file = files[index]!
           const output = outputPaths[index]!
           mkdirSync(path.dirname(output), { recursive: true })
-          const temporary = path.join(path.dirname(output), `${path.basename(output, path.extname(output))}.part${path.extname(output)}`)
+          const temporary = scratch(output)
           const source = this.paths.resolveLibraryPath(settings.libraryRoot, file.relPath)
           let input = source
           if (stemPitchRoot && exportedStemPitchSemitones(request, file.type) !== 0) {
@@ -207,16 +268,16 @@ export class ExportService {
           let completed = false
           try {
             const result = await runProcess(ffmpeg, [
-              '-y', '-v', 'error', '-i', input,
+              '-n', '-v', 'error', '-i', input,
               '-map_metadata', '-1', '-vn',
-              '-af', [`volume=${stemPlaybackGain(file)}`, ...(request.applyPlaybackRate ? buildAtempoChain(request.playbackRate) : [])].join(','),
+              '-af', [`volume=${stemPlaybackGain(file)}`, ...(request.applyPlaybackRate ? buildAtempoChain(request.playbackRate) : []), ...align].join(','),
               ...outputArgs(request.format), temporary
             ], { signal })
             if (signal.aborted) throw new Error('EXPORT_CANCELLED')
             if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
-            await rename(temporary, output)
+            staged.push({ temporary, output })
             completed = true
-            onProgress((index + 1) / (files.length + activeRecordings.length), `已导出 ${STEM_META[file.type].shortLabel}`)
+            onProgress((index + 1) / (files.length + activeRecordings.length), `已准备 ${STEM_META[file.type].shortLabel}`)
           } finally {
             if (!completed) await rm(temporary, { force: true }).catch(() => undefined)
           }
@@ -229,18 +290,42 @@ export class ExportService {
             track.effects, 44100, 0, song.durationMs, path.join(stemPitchRoot!, `${take.id}.wav`), signal)
           const output = outputPaths[files.length + index]!
           mkdirSync(path.dirname(output), { recursive: true })
-          const temporary = path.join(path.dirname(output), `${path.basename(output, path.extname(output))}.part${path.extname(output)}`)
+          const temporary = scratch(output)
           try {
-            const result = await runProcess(ffmpeg, ['-y', '-v', 'error', '-i', source, '-map_metadata', '-1', '-vn',
-              '-af', `volume=${track.gainDb}dB`, ...outputArgs(request.format), temporary], { signal })
+            const result = await runProcess(ffmpeg, ['-n', '-v', 'error', '-i', source, '-map_metadata', '-1', '-vn',
+              '-af', [`volume=${track.gainDb}dB`, ...align].join(','), ...outputArgs(request.format), temporary], { signal })
             if (signal.aborted) throw new Error('EXPORT_CANCELLED')
             if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
-            await rename(temporary, output)
-          } finally { await rm(temporary, { force: true }) }
-          onProgress((files.length + index + 1) / (files.length + activeRecordings.length), `已导出 ${track.name}`)
+            staged.push({ temporary, output })
+          } catch (error) { await rm(temporary, { force: true }); throw error }
+          onProgress((files.length + index + 1) / (files.length + activeRecordings.length), `已准备 ${track.name}`)
         }
+        if (request.alignedPack) {
+          const output = outputPaths[staged.length]!, temporary = scratch(output)
+          const p = song.practice
+          const manifest = {
+            version: 1, sampleRate: 44100, frames, channels: 2, bits: 24,
+            tempoBpm: p.metronomeBpm, beatOffsetMs: p.metronomeOffsetMs,
+            markers: (p.segments ?? []).map(({ name, startMs, endMs }) => ({ name, startMs, endMs })),
+            tracks: staged.map(({ output }, index) => ({
+              file: path.basename(output), startFrame: 0,
+              stem: files[index]?.type, take: activeRecordings[index - files.length]?.take.name
+            }))
+          }
+          await writeFile(temporary, JSON.stringify(manifest, null, 2), { flag: 'wx', encoding: 'utf8' })
+          staged.push({ temporary, output })
+        }
+        // Validate the complete batch before publishing any result. A cancelled
+        // render cannot expose a half-rendered set or overwrite an earlier mix.
+        for (const { output } of staged) {
+          const original = request.snapshot?.replacements[output]
+          if (original ? identity(output) !== original : existsSync(output)) throw new Error('导出目标已变化，请重新选择位置')
+        }
+        signal.throwIfAborted()
+        for (const { temporary, output } of staged) await publish(temporary, output, request)
         this.logger.info('stems exported', { songId: request.songId, count: files.length + activeRecordings.length, format: request.format, pitchSemitones: effectivePitch })
       } finally {
+        await Promise.allSettled(staged.map(({ temporary }) => rm(temporary, { force: true })))
         if (stemPitchRoot) await rm(stemPitchRoot, { recursive: true, force: true })
       }
       return
@@ -270,7 +355,7 @@ export class ExportService {
     if (!inputFiles.length && !audibleRecordings.length) throw new Error('NO_AUDIBLE_TRACKS')
     const output = outputPaths[0]!
     mkdirSync(path.dirname(output), { recursive: true })
-    const temporary = path.join(path.dirname(output), `${path.basename(output, path.extname(output))}.part${path.extname(output)}`)
+    const temporary = scratch(output)
     const expectedMs = request.applyLoopRange && request.loopStartMs !== null && request.loopEndMs !== null
       ? (request.loopEndMs - request.loopStartMs) / (request.applyPlaybackRate ? request.playbackRate : 1)
       : song.durationMs / (request.applyPlaybackRate ? request.playbackRate : 1)
@@ -359,7 +444,7 @@ export class ExportService {
       let completed = false
       try {
         const result = await runProcess(ffmpeg, [
-          '-y', '-v', 'error', ...inputs, '-filter_complex', filter, '-map', '[out]', '-map_metadata', '-1',
+          '-n', '-v', 'error', ...inputs, '-filter_complex', filter, '-map', '[out]', '-map_metadata', '-1',
           ...outputArgs(request.format), '-progress', 'pipe:1', '-nostats', temporary
         ], {
           signal,
@@ -370,7 +455,7 @@ export class ExportService {
         })
         if (signal.aborted) throw new Error('EXPORT_CANCELLED')
         if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
-        await rename(temporary, output)
+        await publish(temporary, output, request)
         completed = true
         onProgress(1, '导出完成')
         this.logger.info('mix exported', { songId: request.songId, output, format: request.format, pitchSemitones: effectivePitch })

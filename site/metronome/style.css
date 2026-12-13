@@ -1,0 +1,95 @@
+main { max-width: min(1120px, max(910px, 130svh)); margin-top: clamp(28px, 4.8svh, 60px); }
+.panel {
+  --space: clamp(30px, 4vw, 51px);
+  display: grid;
+  grid-template-columns: 54% 46%;
+  border: 1px solid #595853;
+  padding: clamp(24px, 3.1vh, 36px) 0;
+  user-select: none;
+}
+.transport {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: .2em var(--space) .5em;
+  border-right: 1px solid #454442;
+}
+.face { width: 100%; position: relative; container-type: inline-size; }
+#dial { width: 100%; height: auto; display: block; stroke: #777370; touch-action: none; cursor: grab; }
+#dial:active { cursor: grabbing; }
+#arc, #ticks .reached { stroke: var(--gold); }
+#handle { fill: #ffda91; stroke: none; filter: drop-shadow(0 0 7px #edb75560); }
+.bpm, .unit { display: flex; position: absolute; left: 50%; transform: translateX(-50%); align-items: center; }
+.bpm { top: 41%; gap: 3cqw; }
+.bpm button { padding: 0; width: 12cqw; height: max(42px,12cqw); color: #ffdd9f; touch-action: none; }
+.bpm button:hover { color: #fff1c5; }
+.bpm svg { width: 10.5cqw; height: auto; }
+#speed {
+  background: transparent; border: 0; color: var(--text); text-align: center; padding: 0;
+  width: 41cqw; height: 25cqw; font: 700 22cqw/1 "Segoe UI", Arial, sans-serif;
+  letter-spacing: -.035em; font-variant-numeric: tabular-nums; user-select: text;
+}
+.unit { top: 82%; font-size: 6cqw; letter-spacing: .035em; font-weight: 600; color: var(--gold); pointer-events: none; }
+#beats { display: flex; align-items: center; justify-content: center; gap: clamp(2px, .52vw, 7px); width: 100%; margin: -.2em 0 1.1em; }
+#beats button { height: 42px; flex: 1; max-width: 48px; }
+#beats button::after { content: ""; width: 91%; height: 9px; border-radius: 16px; background: #464648; transition: transform .1s, background .1s; }
+#beats [aria-pressed=true]::after { background: var(--gold); }
+#beats button.lit::after { background: var(--text); transform: scaleY(1.5); box-shadow: 0 0 14px #f2bc695c; }
+#beats button.lit[aria-pressed=true]::after { background: #ffcf7b; box-shadow: 0 0 18px #ffbd519c; }
+#toggle { font-size: clamp(23px, 2.7vw, 32px); width: 100%; padding-block: .47em; gap: .6em; }
+#toggle svg { fill: currentColor; stroke: none; width: 1.15em; height: 1.15em; }
+#toggle[aria-pressed=false] .stop, #toggle[aria-pressed=true] .play { display: none; }
+.controls { padding: 0 var(--space) .4em; display: grid; grid-template-rows: repeat(3, 1fr) auto; font-size: clamp(19px, 2.27vw, 24px); font-weight: 550; }
+.controls label { display: grid; grid-template-columns: 32% 68%; align-items: center; min-height: 78px; border-bottom: 1px solid #42413f; }
+.select { position: relative; display: flex; align-items: center; }
+select, #tap { font: inherit; color: var(--text); border: 1px solid #74726e; border-radius: .49em; background: transparent; }
+select { appearance: none; width: 100%; padding: .38em 2.1em .38em .84em; cursor: pointer; }
+option { background: #1a1a1b; color: var(--text); }
+.select svg { position: absolute; right: .75em; width: .96em; pointer-events: none; }
+#volume { width: 100%; cursor: pointer; margin: 0; appearance: none; height: 36px; background: transparent; accent-color: var(--gold); }
+#volume::-webkit-slider-runnable-track { height: 6px; background: linear-gradient(to right, var(--gold) var(--level,65%), #414144 var(--level,65%)); border-radius: 9px; }
+#volume::-webkit-slider-thumb { appearance: none; width: 23px; height: 23px; background: #f8cc82; border-radius: 50%; margin-top: -8.5px; }
+#tap { margin-top: 1.45em; padding: .82em; border-color: #9f9c98; gap: .95em; touch-action: manipulation; }
+#tap svg { color: var(--gold); height: 1.65em; width: 1.5em; }
+#tap:hover, select:hover { border-color: var(--gold); }
+#tap.flash { color: var(--gold); background: #31281b; border-color: var(--gold); }
+#error { text-align: center; margin-top: 1em; color: #ffb59e; font-size: var(--small); }
+@media (max-width: 720px) {
+  main { max-width: 490px; margin-top: 22px; }
+  .heading { margin-bottom: 18px; }
+  .panel { display: block; padding: clamp(16px, 2.4vh, 25px) 6% 20px; }
+  .transport { padding: 0; border-right: 0; }
+  .face { max-width: min(345px, 39svh); }
+  .bpm button { width: max(38px,12cqw); }
+  .bpm svg { width: max(30px, 10.5cqw); }
+  #beats { margin: -.15em 0 .38em; }
+  #beats button { max-width: 36px; height: 35px; }
+  #beats button::after { height: 7px; }
+  #toggle { font-size: 20px; padding-block: .55em; }
+  .controls { padding: 10px 0 0; font-size: 17px; }
+  .controls label { min-height: clamp(53px, 7.7svh, 68px); }
+  select { min-height: 39px; }
+  #tap { margin-top: 16px; padding: 10px; }
+}
+@media (max-height: 680px) and (min-width: 721px) {
+  main { max-width: 830px; margin-top: 18px; }
+  .heading { margin-bottom: 16px; }
+  .panel { padding-block: 14px; }
+  #beats { margin-bottom: .35em; }
+  #tap { margin-top: .8em; }
+}
+@media (max-height: 670px) and (max-width: 720px) {
+  header { height: 54px; }
+  main { margin: 12px auto; }
+  h1 { font-size: 29px; }
+  .heading { margin-bottom: 10px; }
+  .panel { padding-block: 10px 13px; }
+  .face { max-width: 33svh; }
+  .bpm { gap: 1.5cqw; }
+  .bpm button { width: 16cqw; }
+  .bpm svg { width: 13cqw; }
+  .controls { padding-top: 3px; }
+  .controls label { min-height: 48px; }
+  #tap { margin-top: 9px; padding: 6px; }
+}

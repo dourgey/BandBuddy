@@ -6,14 +6,19 @@
 #include <mach/mach_time.h>
 #include <thread>
 #include <chrono>
+#include <cstring>
 #include <unistd.h>
 #include <libproc.h>
 #include <memory>
 #include <vector>
 
 namespace bb::realtime {
-double clockSeconds() { mach_timebase_info_data_t t; mach_timebase_info(&t); return double(mach_absolute_time()) * t.numer / t.denom / 1e9; }
-double hostSeconds(uint64_t value) { mach_timebase_info_data_t t; mach_timebase_info(&t); return double(value) * t.numer / t.denom / 1e9; }
+double hostTimeScale() {
+  mach_timebase_info_data_t t;
+  mach_timebase_info(&t);
+  return double(t.numer) / t.denom / 1e9;
+}
+double clockSeconds() { return double(mach_absolute_time()) * hostTimeScale(); }
 void check(OSStatus status) { if (status) throw std::runtime_error("COREAUDIO_ERROR_" + std::to_string(status)); }
 template<class T> T property(AudioObjectID object, AudioObjectPropertySelector key, AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
   T value{}; UInt32 size = sizeof(value); AudioObjectPropertyAddress a{key, scope, kAudioObjectPropertyElementMain};
@@ -62,7 +67,10 @@ struct Tap {
       std::vector<AudioObjectID> processes(processBytes / sizeof(AudioObjectID));
       check(AudioObjectGetPropertyData(kAudioObjectSystemObject, &processList, 0, nullptr, &processBytes, processes.data()));
       for (const auto object : processes) {
-        const auto pid = property<pid_t>(object, kAudioProcessPropertyPID);
+        // Processes can exit between the object list and the PID lookup.
+        pid_t pid = 0; UInt32 size = sizeof(pid);
+        AudioObjectPropertyAddress address{kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        if (AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &pid)) continue;
         auto ancestor = pid;
         for (unsigned depth = 0; ancestor > 1 && depth < 32; ++depth) {
           if (std::find(pids.begin(), pids.end(), ancestor) != pids.end()) { [excluded addObject:@(object)]; break; }
@@ -87,13 +95,16 @@ struct Tap {
   }
 };
 struct Stream {
-  Engine& engine; AudioDeviceID device; bool input, generator; AudioDeviceIOProcID proc = nullptr; bool active = false; double delay = 0;
+  Engine& engine; AudioDeviceID device; bool input, generator; AudioDeviceIOProcID proc = nullptr; bool active = false;
+  const double hostScale = hostTimeScale();
+  double nextDeviceFrame = 0;
+  bool haveDeviceFrame = false;
   Stream(Engine& e, AudioDeviceID id, bool capture, bool generate = false) : engine(e), device(id), input(capture), generator(generate) {
     const auto scope = input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
     auto format = property<AudioStreamBasicDescription>(device, kAudioDevicePropertyStreamFormat, scope);
-    if (std::abs(format.mSampleRate - engine.rate) > 1 || !(format.mFormatFlags & kAudioFormatFlagIsFloat) || format.mBitsPerChannel != 32)
+    if (std::abs(format.mSampleRate - engine.rate) > 1 || format.mFormatID != kAudioFormatLinearPCM ||
+        !(format.mFormatFlags & kAudioFormatFlagIsFloat) || format.mBitsPerChannel != 32)
       throw std::runtime_error("DEVICE_FORMAT_MUST_MATCH_RATE_FLOAT32");
-    delay = (property<UInt32>(device, kAudioDevicePropertyLatency, scope) + property<UInt32>(device, kAudioDevicePropertySafetyOffset, scope)) / double(engine.rate);
     check(AudioDeviceCreateIOProcID(device, callback, this, &proc));
   }
   static OSStatus callback(AudioDeviceID, const AudioTimeStamp*, const AudioBufferList* in, const AudioTimeStamp* inTime, AudioBufferList* out, const AudioTimeStamp* outTime, void* context) {
@@ -102,14 +113,42 @@ struct Stream {
     if (!list || !list->mNumberBuffers || !list->mBuffers[0].mNumberChannels) return noErr;
     const unsigned frames = list->mBuffers[0].mDataByteSize / (sizeof(float) * list->mBuffers[0].mNumberChannels);
     const auto* stamp = s.input ? inTime : outTime;
-    if (!stamp || !(stamp->mFlags & kAudioTimeStampHostTimeValid)) { ++e.clockErrors; return noErr; }
-    const double time = hostSeconds(stamp->mHostTime) + (s.input ? -s.delay : s.delay);
+    if (!stamp || !(stamp->mFlags & kAudioTimeStampHostTimeValid)) {
+      ++e.clockErrors;
+      if (!s.input) {
+        for (unsigned b = 0; b < list->mNumberBuffers; ++b) {
+          const auto& buffer = list->mBuffers[b];
+          if (buffer.mData) std::memset(buffer.mData, 0, buffer.mDataByteSize);
+        }
+      }
+      return noErr;
+    }
+    // AudioDeviceIOProc timestamps identify the first hardware input/output
+    // frame. Adding the scheduling safety offset would count it twice.
+    const double time = stamp->mHostTime * s.hostScale;
+    if (!s.generator && (stamp->mFlags & kAudioTimeStampSampleTimeValid)) {
+      // A missing device callback is invisible to the PCM ring. Check the
+      // hardware sample cursor as well as the application queue.
+      if (s.haveDeviceFrame && std::abs(stamp->mSampleTime - s.nextDeviceFrame) > 1) {
+        if (s.input) ++e.drops;
+        else if (e.started) ++e.underruns;
+      }
+      s.nextDeviceFrame = stamp->mSampleTime + frames;
+      s.haveDeviceFrame = true;
+    }
+    const bool mixing = !s.input && !s.generator;
+    if (mixing) e.mixer.beginBlock();
     for (unsigned f = 0; f < frames; ++f) {
       Frame value;
       if (!s.input) { if (s.generator) value.left = value.right = probe(e.generated++, e.rate); else value = e.render(time + f / double(e.rate)); }
       unsigned channel = 0;
       for (unsigned b = 0; b < list->mNumberBuffers; ++b) {
-        const auto& buffer = list->mBuffers[b]; auto* data = static_cast<float*>(buffer.mData); if (!data) continue;
+        const auto& buffer = list->mBuffers[b]; auto* data = static_cast<float*>(buffer.mData);
+        const auto channels = buffer.mNumberChannels;
+        if (!data || !channels || f >= buffer.mDataByteSize / (sizeof(float) * channels)) {
+          channel += channels;
+          continue;
+        }
         for (unsigned c = 0; c < buffer.mNumberChannels; ++c, ++channel) {
           const auto index = f * buffer.mNumberChannels + c;
           if (s.input) { if (channel == 0) value.left = data[index]; if (channel == 1) value.right = data[index]; }
@@ -118,6 +157,7 @@ struct Stream {
       }
       if (s.input) e.capture(value.left, value.right, time + f / double(e.rate));
     }
+    if (mixing) e.mixer.endBlock();
     return noErr;
   }
   void start() { check(AudioDeviceStart(device, proc)); active = true; }

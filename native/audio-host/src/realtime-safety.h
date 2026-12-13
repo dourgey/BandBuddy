@@ -8,6 +8,19 @@
 #include <nlohmann/json.hpp>
 
 namespace bb {
+// Both output paths use the same linked peak ceiling. Keep the release
+// coefficient outside the sample loop and recover to exact unity at silence.
+constexpr float outputCeiling = .98f;
+inline float releaseCoefficient(unsigned rate) {
+  return 1.f - std::exp(-1.f / std::max(1.f, rate * .05f));
+}
+inline float linkedPeakGain(float peak, float gain, float release) {
+  const float target = peak > outputCeiling ? outputCeiling / peak : 1.f;
+  if (target < gain) return target;
+  const float next = gain + release * (target - gain);
+  return next == gain ? target : next;
+}
+
 // One instance per output stream. No allocation, locks or logging in finish().
 class OutputSafety {
  public:
@@ -23,7 +36,7 @@ class OutputSafety {
     std::uint64_t invalid = 0, limited = 0;
     // Stereo-linked instantaneous attack and 50 ms release; independent pairs
     // retain their hardware routing. The last clamp is a finite hard ceiling.
-    const float release = 1.f - std::exp(-1.f / std::max(1.f, rate * .05f));
+    const float release = releaseCoefficient(rate);
     if (samples) for (unsigned f = 0; f < frames; ++f) {
       for (unsigned c = 0; c < channels; c += 2) {
         const unsigned pair = std::min<unsigned>(c / 2, gains_.size() - 1);
@@ -33,14 +46,13 @@ class OutputSafety {
           if (!std::isfinite(v)) { v = 0; ++invalid; }
           p = std::max(p, std::abs(v));
         }
-        const float target = p > .98f ? .98f / p : 1.f;
         auto& gain = gains_[pair];
-        gain = target < gain ? target : gain + release * (target - gain);
+        gain = linkedPeakGain(p, gain, release);
         minGain = std::min(minGain, double(gain));
-        if (target < 1) ++limited;
+        if (p > outputCeiling) ++limited;
         for (unsigned j = c; j < std::min(c + 2, channels); ++j) {
           auto& v = samples[f * channels + j];
-          v = std::clamp(v * gain, -.98f, .98f);
+          v = std::clamp(v * gain, -outputCeiling, outputCeiling);
           blockPeak = std::max(blockPeak, double(std::abs(v)));
         }
       }

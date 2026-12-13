@@ -48,6 +48,7 @@ interface SessionMetadata {
   playbackRate: number
   pitchSemitones?: number
   plannedEnd: boolean
+  segment?: import('@shared/domain.js').RecordingDeviceSnapshot['segment']
   device: ResolvedDeviceConfiguration
   host: AudioHostStartResult | null
   createdAt: string
@@ -181,12 +182,57 @@ export class RecordingService {
   getState(): RecordingState { return this.state }
   isActive(): boolean { return !['idle', 'failed'].includes(this.state.phase) }
 
-  async recoverInterruptedSessions(): Promise<void> {
+  private recoveryQueue = Promise.resolve()
+  private recovered = new Set<string>()
+  private idleTimer?: NodeJS.Timeout
+  private idleClosing = false
+  private recoveryRoot = ''
+
+  // Process at most one library entry per idle slice. Opening a particular
+  // song can get ahead of the remaining entries, and never waits for a scan.
+  scheduleRecovery(available: () => boolean): void {
+    if (this.idleTimer || this.idleClosing) return
+    let ids: string[] | undefined
+    const tick = async (): Promise<void> => {
+      if (this.idleClosing) return
+      let delay = 2000
+      try {
+        if (!this.isActive() && available()) {
+          ids ??= this.database.recoveryTargets().map(song => song.id)
+          const id = ids.pop()
+          if (!id) return
+          await this.recoverSong(id)
+          delay = 100
+        }
+      } catch (error) {
+        this.logger.warn('background recording recovery deferred', String(error))
+      }
+      if (!this.idleClosing) this.idleTimer = setTimeout(tick, delay).unref()
+    }
+    this.idleTimer = setTimeout(tick, 8000).unref()
+  }
+
+  recoverSong(songId: string): Promise<void> {
+    const task = this.recoveryQueue.then(async () => {
+      const root = this.database.getSettings().libraryRoot
+      if (this.recoveryRoot !== root) { this.recoveryRoot = root; this.recovered.clear() }
+      if (this.recovered.has(songId) || this.active || this.recovering || this.idleClosing) return
+      await this.recoverInterruptedSessions(songId)
+      this.recovered.add(songId)
+    })
+    this.recoveryQueue = task.catch(() => undefined)
+    return task
+  }
+
+  async recoverInterruptedSessions(only?: string): Promise<void> {
     if (this.recovering || this.active) return
     this.recovering = true
     try {
       const settings = this.database.getSettings()
-      for (const song of this.database.listSongs('', 'all')) {
+      const row = only ? this.database.getSongRow(only) : null
+      const songs = only ? (row ? [{ id: only, durationMs: row.duration_ms ?? 0 }] : [])
+        : this.database.recoveryTargets?.() ?? this.database.listSongs('', 'all')
+      for (const song of songs) {
         const recordingsRoot = path.join(this.paths.songDirectory(settings.libraryRoot, song.id), 'recordings')
         for (const entry of await readdir(recordingsRoot).catch(() => [] as string[])) {
           const match = /^\.deleted-([0-9a-f-]{36})-[0-9a-f-]{36}$/i.exec(entry)
@@ -197,7 +243,7 @@ export class RecordingService {
             if (!existsSync(original)) await rename(trash, original).catch(error => this.logger.warn('recording deletion rollback failed', { trash, error }))
           } else await rm(trash, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined)
         }
-        for (const take of this.database.getSong(song.id)?.recordingTakes ?? []) {
+        for (const take of this.database.getRecordingTakes?.(song.id) ?? this.database.getSong(song.id)?.recordingTakes ?? []) {
           if (take.deviceSnapshot.compactRecording && !take.peaksUrl) {
             const file = this.database.getRecordingTakeFile(take.id)
             if (file) this.queueWaveform(take, this.paths.resolveLibraryPath(settings.libraryRoot, file.sourceRelPath), song.durationMs)
@@ -308,6 +354,7 @@ export class RecordingService {
     if (!recordingTrack || recordingTrack.songId !== song.id) throw new Error('RECORDING_TRACK_NOT_FOUND')
     const range = resolveRecordingRange(song.durationMs, request.positionMs, request.practice)
     const { startPositionMs, endPositionMs } = range
+    const selected = request.practice.segments?.find(s => s.id === request.practice.selectedSegmentId)
     if (endPositionMs - startPositionMs < 50) throw new Error('RECORDING_RANGE_TOO_SHORT')
     const id = randomUUID()
     this.preparingId = id
@@ -342,6 +389,7 @@ export class RecordingService {
         playbackRate: request.practice.playbackRate,
         pitchSemitones: request.practice.pitchSemitones ?? 0,
         plannedEnd: range.plannedEnd,
+        segment: selected && range.plannedEnd ? { id: selected.id, name: selected.name, stem: request.practice.selectedStem ?? selected.stem, startMs: startPositionMs, endMs: endPositionMs } : undefined,
         device,
         host: null,
         createdAt: new Date().toISOString()
@@ -566,6 +614,9 @@ export class RecordingService {
   }
 
   async shutdown(save = true): Promise<void> {
+    this.idleClosing = true
+    clearTimeout(this.idleTimer)
+    await this.recoveryQueue
     if (this.startingTest || this.state.phase === 'testing') {
       await this.stopTest()
     } else if (this.preparingId) {
@@ -774,6 +825,8 @@ export class RecordingService {
         inputDeviceName: session.device.input.name,
         inputChannels: session.device.settings.inputChannels,
         deviceSnapshot: {
+          initialAlignmentOffsetMs: alignmentOffsetMs,
+          segment: session.segment,
           backend: session.device.backend,
           inputDeviceId: session.device.input.id,
           inputDeviceName: session.device.input.name,
@@ -891,6 +944,7 @@ function sessionMetadata(session: ActiveSession): SessionMetadata {
     playbackRate: session.playbackRate,
     pitchSemitones: session.pitchSemitones ?? 0,
     plannedEnd: session.plannedEnd,
+    segment: session.segment,
     device: session.device,
     host: session.host,
     createdAt: session.createdAt

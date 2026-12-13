@@ -1037,6 +1037,9 @@ export function RehearsalRoom({
   }
 
   const activeItemId = position.segment?.itemId ?? null
+  const cue = position.segment?.kind === 'song' && position.segment.songId
+    ? songDetails.get(position.segment.songId)?.practice.segments?.find(s => position.songSourceMs >= s.startMs && position.songSourceMs < s.endMs)
+    : undefined
   const activeLabel = position.segment
     ? position.segment.kind === 'transition'
       ? '空白衔接'
@@ -1156,7 +1159,7 @@ export function RehearsalRoom({
           <section className="rehearsal-overview">
             <header>
               <span><b>整场时间线</b><small>只显示项目分段，不显示音轨或波形</small></span>
-              <em>{activeLabel}</em>
+              <em title={cue?.note}>{activeLabel}{cue && ' · ' + cue.name + (cue.note ? ' · ' + cue.note : '')}</em>
             </header>
             <div className="rehearsal-overview-bar" aria-label="整场分段总览">
               {timeline.segments.map((segment) => <button

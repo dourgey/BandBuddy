@@ -252,7 +252,7 @@ describe('persisted AI conversations with a real loopback HTTP provider', () => 
     restored.send({ conversationId: conversation.id, text: '更改参数后', images: [] }); await finished(restored, conversation.id)
     expect(internal.requests).toHaveLength(3)
   })
-  it('falls back after a checked custom service fails before output and does not retry it on later turns', async () => {
+  it('keeps the selected service on a transient failure and sends nothing elsewhere', async () => {
     let failed = false
     const custom = await endpoint((_request, response) => {
       if (!failed) { jsonReply(response, 'OK'); return }
@@ -264,11 +264,11 @@ describe('persisted AI conversations with a real loopback HTTP provider', () => 
     failed = true
     const conversation = ai.create()
     ai.send({ conversationId: conversation.id, text: '第一轮', images: [] })
-    expect((await finished(ai, conversation.id)).messages.at(-1)).toMatchObject({ status: 'complete', text: '继续回复', model: null, error: null })
-    expect(ai.getSettings().verified).toBe(false)
+    expect((await finished(ai, conversation.id)).messages.at(-1)).toMatchObject({ status: 'error', text: '', model: null })
+    expect(ai.getSettings().verified).toBe(true)
     ai.send({ conversationId: conversation.id, text: '第二轮', images: [] }); await finished(ai, conversation.id)
-    expect(custom.requests).toHaveLength(2)
-    expect(internal.requests).toHaveLength(2)
+    expect(custom.requests).toHaveLength(3)
+    expect(internal.requests).toHaveLength(0)
     expect(JSON.stringify(events)).not.toContain('hidden-token')
   })
   it('cannot activate an obsolete configuration when a connection test finishes late', async () => {
@@ -283,7 +283,7 @@ describe('persisted AI conversations with a real loopback HTTP provider', () => 
     await pending
     expect(ai.getSettings()).toMatchObject({ settings: { model: 'new-model' }, verified: false })
   })
-  it('keeps a failed partial reply and uses the built-in service when retrying it', async () => {
+  it('keeps a failed partial reply and retries it only on the chosen service', async () => {
     const custom = await endpoint((_request, response, body) => {
       if (!body.stream) { jsonReply(response, 'OK'); return }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -294,13 +294,14 @@ describe('persisted AI conversations with a real loopback HTTP provider', () => 
     await ai.testSettings({ settings: { ...DEFAULT_AI_SETTINGS, baseUrl: custom.url, model: 'custom-model' }, token: 'custom-test-token' })
     const conversation = ai.create(); ai.send({ conversationId: conversation.id, text: '测试', images: [] })
     expect((await finished(ai, conversation.id)).messages.at(-1)).toMatchObject({ status: 'error', text: '部分内容' })
-    expect(ai.getSettings().verified).toBe(false)
+    expect(ai.getSettings().verified).toBe(true)
     expect(internal.requests).toHaveLength(0)
     ai.retry(conversation.id)
     const result = await finished(ai, conversation.id)
     expect(result.messages).toHaveLength(2)
-    expect(result.messages.at(-1)).toMatchObject({ status: 'complete', text: '完整回复', model: null })
-    expect(internal.requests[0]?.body.messages).toEqual([{ role: 'system', content: BANGBANG_PERSONA }, { role: 'user', content: '测试' }])
+    expect(result.messages.at(-1)).toMatchObject({ status: 'error', text: '部分内容' })
+    expect(internal.requests).toHaveLength(0)
+    expect(custom.requests.at(-1)?.body.messages.at(-1)).toEqual({ role: 'user', content: '测试' })
   })
   it('does not send a fallback request after the user stops a checked service before any output', async () => {
     const custom = await endpoint((_request, response, body) => {
@@ -317,15 +318,16 @@ describe('persisted AI conversations with a real loopback HTTP provider', () => 
     expect(internal.requests).toHaveLength(0)
     expect(ai.getSettings().verified).toBe(true)
   })
-  it('uses the built-in service if a checked user token can no longer be decrypted', async () => {
+  it('stops before sending if a checked user token can no longer be decrypted', async () => {
     const custom = await endpoint((_request, response) => jsonReply(response, 'OK'))
     const internal = await endpoint((_request, response) => jsonReply(response, '内置回复'))
     const { ai } = service(file(), fetch, { ...builtin, settings: { ...builtin.settings, baseUrl: internal.url } })
     await ai.testSettings({ settings: { ...DEFAULT_AI_SETTINGS, baseUrl: custom.url, model: 'custom-model' }, token: 'custom-test-token' })
     codec.decrypt.mockImplementation(() => { throw new Error('unavailable') })
-    const conversation = ai.create(); ai.send({ conversationId: conversation.id, text: '测试', images: [] })
-    expect((await finished(ai, conversation.id)).messages.at(-1)).toMatchObject({ status: 'complete', text: '内置回复', model: null })
-    expect(ai.getSettings().verified).toBe(false)
+    const conversation = ai.create()
+    expect(() => ai.send({ conversationId: conversation.id, text: '测试', images: [] })).toThrow('消息未发送')
+    expect(ai.getSettings().verified).toBe(true)
+    expect(internal.requests).toHaveLength(0)
     expect(custom.requests).toHaveLength(1)
   })
   it('redacts built-in credentials and provider identity from error messages', async () => {

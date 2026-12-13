@@ -175,7 +175,9 @@ describe.skipIf(!hasTools)('vocal task lifecycle with real FFmpeg and isolated l
     await vi.waitFor(() => expect(f.db.listJobs().some(job => job.type === 'vocalSplit' && job.id !== f.job)).toBe(true), { timeout: 15000, interval: 25 })
     const job = f.db.listJobs().find(job => job.type === 'vocalSplit' && job.id !== f.job)!
     await f.finish('completed', job.id)
-    expect(f.db.getSong(f.id)!.vocalSplitStatus).toBe('ready')
+    const pendingVersion = f.db.getJob(job.id)!.payload as { baseSeparationId: string }
+    expect(f.db.getSongRow(f.id)!.active_separation_id).not.toBe(pendingVersion.baseSeparationId)
+    expect(f.db.versionFiles(f.id, pendingVersion.baseSeparationId).map(stem => stem.type)).toEqual(expect.arrayContaining(['lead_vocals', 'backing_vocals']))
     expect(f.db.getSong(f.id)!.practice.vocalSplitEnabled).toBe(false)
   }, 20000)
 

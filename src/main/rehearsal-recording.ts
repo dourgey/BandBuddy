@@ -145,6 +145,12 @@ export class RehearsalRecordingService {
             if (metadata.version !== 1
                 || metadata.rehearsalId !== rehearsal.id
                 || !existsSync(metadata.capturePath)) continue
+            if (!/^[0-9a-f-]{36}$/i.test(metadata.id)) continue
+            const committed = this.database.getRehearsalRecordingTake(metadata.id)
+            if (committed?.rehearsalId === rehearsal.id && committed.recordingTrackId === metadata.recordingTrackId) {
+              await rm(sessionRoot, { recursive: true, force: true })
+              continue
+            }
             const track = this.database.getRehearsalRecordingTrack(metadata.recordingTrackId)
             const revision = this.database.getRehearsalRevision(metadata.revisionId)
             if (!track || track.rehearsalId !== rehearsal.id
@@ -758,7 +764,8 @@ export class RehearsalRecordingService {
       const settings = this.database.getSettings()
       const revision = this.database.getRehearsalRevision(session.revisionId)
       if (!revision) throw new Error('REHEARSAL_REVISION_NOT_FOUND')
-      const takeId = randomUUID()
+      // The capture session ID is also the immutable publication ID on every retry.
+      const takeId = session.id
       const rehearsalRoot = this.paths.rehearsalDirectory(settings.libraryRoot, session.rehearsalId)
       preparedRoot = path.join(rehearsalRoot, '.recording-finalize', takeId)
       const finalRoot = path.join(rehearsalRoot, 'recordings', takeId)
@@ -793,7 +800,12 @@ export class RehearsalRecordingService {
         alignmentOffsetMs
       )
       mkdirSync(path.dirname(finalRoot), { recursive: true })
-      await rename(preparedRoot, finalRoot)
+      if (existsSync(finalRoot)) {
+        // An interruption between rename and the SQLite commit left a complete directory.
+        if (!existsSync(path.join(finalRoot, 'source.flac')) || !existsSync(path.join(finalRoot, 'preview.flac')))
+          throw new Error('REHEARSAL_RECORDING_INCOMPLETE')
+        await rm(preparedRoot, { recursive: true, force: true })
+      } else await rename(preparedRoot, finalRoot)
       preparedRoot = null
       const take = this.database.createRehearsalRecordingTake({
         id: takeId,
@@ -830,7 +842,7 @@ export class RehearsalRecordingService {
         },
         interrupted
       })
-      await rm(session.sessionRoot, { recursive: true, force: true })
+      await rm(session.sessionRoot, { recursive: true, force: true }).catch(error => this.logger.warn('rehearsal cleanup deferred', { error }))
       this.active = null
       this.setState(idleState())
       this.changed()

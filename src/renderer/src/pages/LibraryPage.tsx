@@ -133,7 +133,7 @@ function SongCard({ song, onOpen, onPlay, onMenu }: { song: SongSummary; onOpen(
       <button className="card-more" aria-label="歌曲菜单" onClick={(event) => { event.stopPropagation(); onMenu() }}><MoreHorizontal size={20} /></button>
       <h3 className="card-metadata" title={song.title}>{song.title}</h3>
       <p className="card-metadata" title={artist}>{artist}</p>
-      <span className="duration"><Clock3 size={14} />{formatTime(song.durationMs)}</span>
+      <span className="duration" title={song.resumeLabel}><Clock3 size={14} />{song.resumeLabel ?? formatTime(song.durationMs)}</span>
       {processing ? <div className="card-progress">
         <b>{statusLabel(song.status)} <em>{Math.round(song.progress * 100)}%</em></b>
         <span><i style={{ width: `${song.progress * 100}%` }} /></span>

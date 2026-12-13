@@ -55,13 +55,18 @@ class WaveReader {
   std::uint64_t frames() const { return dataBytes_ / (channels_ * 4); }
   unsigned read(std::uint64_t position, float* output, unsigned frames) {
     const auto count = unsigned(std::min<std::uint64_t>(frames, position < this->frames() ? this->frames() - position : 0));
-    std::fill_n(output, frames * channels_, 0.f); if (!count) return 0;
-    file_.clear(); file_.seekg(dataOffset_ + position * channels_ * 4);
+    if (count < frames) std::fill_n(output + count * channels_, (frames - count) * channels_, 0.f);
+    if (!count) return 0;
+    if (nextFrame_ != position) {
+      file_.clear(); file_.seekg(dataOffset_ + position * channels_ * 4);
+    }
     file_.read(reinterpret_cast<char*>(output), count * channels_ * 4);
     if (file_.gcount() != count * channels_ * 4) throw std::runtime_error("WAVE_EARLY_EOF");
+    nextFrame_ = position + count;
     return count;
   }
  private:
+  std::uint64_t nextFrame_ = ~std::uint64_t{0};
   std::ifstream file_; unsigned rate_ = 0, channels_ = 0; std::uint64_t dataOffset_ = 0, dataBytes_ = 0;
 };
 }

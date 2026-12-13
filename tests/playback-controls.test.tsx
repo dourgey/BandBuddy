@@ -12,7 +12,7 @@ import { createDefaultRecordingTrackState, type JobRecord } from '../packages/sh
 
 const audio = vi.hoisted(() => ({
   play: vi.fn(async () => true), pause: vi.fn(), seek: vi.fn(), applyPractice: vi.fn(),
-  load: vi.fn(async () => undefined), destroy: vi.fn(), onTime: vi.fn(), onEnded: vi.fn(), onError: vi.fn(),
+  load: vi.fn(async () => undefined), destroy: vi.fn(), onTime: vi.fn(), onLoop: vi.fn(), onEnded: vi.fn(), onError: vi.fn(),
   updateStemSources: vi.fn(async (): Promise<void> => undefined),
   setOutputDevice: vi.fn(async () => undefined), outputLatencySeconds: 0, availableOutputChannelPairs: 1
 }))

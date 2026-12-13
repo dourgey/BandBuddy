@@ -11,7 +11,7 @@ import type { RecordingState, SongDetail } from '../packages/shared/src/domain.j
 import { createDefaultRecordingTrackState } from '../packages/shared/src/domain.js'
 const audio = vi.hoisted(() => ({ play: vi.fn(async () => true), pause: vi.fn(), seek: vi.fn(), load: vi.fn(async () => {}), refresh: vi.fn(async () => {}), mix: vi.fn(), destroy: vi.fn() }))
 vi.mock('../src/renderer/src/audio-engine.js', () => ({ MultiTrackAudioEngine: class {
-  onTime() {} onEnded() {} onError() {} applyPractice() {} setOutputDevice = async () => undefined
+  onTime() {} onLoop() {} onEnded() {} onError() {} applyPractice() {} setOutputDevice = async () => undefined
   play = audio.play; pause = audio.pause; load = audio.load; destroy = audio.destroy
   seek = audio.seek
   updateRecordingSources = audio.refresh

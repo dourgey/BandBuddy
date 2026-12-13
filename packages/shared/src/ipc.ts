@@ -25,6 +25,7 @@ export const exportFormatSchema = z.enum(['wav', 'flac', 'mp3'])
 export const audioBackendSchema = z.enum(['auto', 'asio', 'wasapi-exclusive', 'wasapi-shared', 'coreaudio'])
 
 export const recordingAudioSettingsSchema = z.object({
+  playbackCacheMiB: z.number().int().min(256).max(32768).optional(),
   desktopEngine: z.enum(['native', 'compatibility']).optional(),
   backend: audioBackendSchema,
   inputDeviceId: z.string().max(500),
@@ -94,7 +95,19 @@ export const songEqSchema = z.object({
   })).max(8)
 }).refine(value => new Set(value.nodes.map(node => node.id)).size === value.nodes.length, 'EQ 节点不能重复')
 
+const listenSchema = z.enum(['mix', 'solo', 'guide', 'backing'])
+const rateSchema = z.number().min(PLAYBACK_RATE_MIN).max(PLAYBACK_RATE_MAX)
+const segmentSchema = z.object({
+  id: z.string().uuid(), name: z.string().trim().min(1).max(60), note: z.string().max(400),
+  startMs: z.number().nonnegative(), endMs: z.number().positive(), playbackRate: rateSchema,
+  pitchSemitones: z.number().int().min(PITCH_SEMITONES_MIN).max(PITCH_SEMITONES_MAX),
+  stem: stemTypeSchema, guitarSplitEnabled: z.boolean(), vocalSplitEnabled: z.boolean(), listen: listenSchema
+}).refine(segment => segment.endMs > segment.startMs)
 export const practiceStateSchema = z.object({
+  segments: z.array(segmentSchema).max(128).optional(),
+  selectedSegmentId: z.string().uuid().nullable().optional(),
+  listen: listenSchema.optional(),
+  trainer: z.object({ repeats: z.number().int().min(1).max(20), step: z.number().int().min(1).max(25), target: rateSchema }).nullable().optional(),
   eq: songEqSchema.default(createDefaultSongEq),
   songId: z.string().uuid(),
   positionMs: z.number().nonnegative(),
@@ -129,6 +142,7 @@ export const practiceStateSchema = z.object({
 })
 
 export const exportRequestSchema = z.object({
+  alignedPack: z.boolean().optional(),
   songId: z.string().uuid(),
   kind: z.enum(['stems', 'mix']),
   format: exportFormatSchema,
@@ -145,6 +159,7 @@ export const exportRequestSchema = z.object({
   includeActiveTake: z.boolean().default(false),
   recordingTrackIds: z.array(z.string().uuid()).max(128).optional()
 }).refine((value) => new Set(value.stemTypes).size === value.stemTypes.length, '导出音轨不能重复')
+  .refine(value => !value.alignedPack || (value.kind === 'stems' && value.format === 'wav' && !value.applyPlaybackRate && !value.applyPitchShift && !value.applyLoopRange), '对齐音频包须使用全曲原速原调 WAV')
   .refine(value => !value.recordingTrackIds || new Set(value.recordingTrackIds).size === value.recordingTrackIds.length, '导出录音轨不能重复')
   .refine(value => value.stemTypes.length > 0 || (value.recordingTrackIds?.length ?? (value.includeActiveTake ? 1 : 0)) > 0, '请选择导出音轨')
   .refine((value) => !value.applyLoopRange || (value.loopStartMs !== null && value.loopEndMs !== null && value.loopEndMs > value.loopStartMs), 'A–B 导出范围无效')

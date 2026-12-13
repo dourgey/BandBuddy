@@ -134,12 +134,40 @@ describe('PracticeRoom output routing', () => {
     fireEvent.click(imported)
     expect(toggle).toHaveBeenCalledOnce()
   })
-  it('removes the vocal actions menu from all vocal tracks', () => {
+  it('saves, recalls and removes a named interval without rewriting mixer tracks', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    const props = practiceRoomProps(song)
+    const onPatch = vi.fn(), onSeek = vi.fn()
+    const practice = { ...song.practice, playbackRate: .7, loopStartMs: 1200, loopEndMs: 3600, loopEnabled: true }
+    const { rerender } = render(<PracticeRoom {...props} onPatch={onPatch} practice={practice} onSeek={onSeek} />)
+    fireEvent.click(screen.getByRole('button', { name: '片段练习' }))
+    fireEvent.change(screen.getByLabelText('片段名称'), { target: { value: '间奏' } })
+    fireEvent.click(screen.getByRole('button', { name: '存为新片段' }))
+    const change = onPatch.mock.lastCall![0]
+    expect(change.segments[0]).toMatchObject({ name: '间奏', startMs: 1200, endMs: 3600, playbackRate: .7 })
+    rerender(<PracticeRoom {...props} onPatch={onPatch} practice={{ ...practice, ...change }} onSeek={onSeek} />)
+    fireEvent.click(screen.getByRole('button', { name: /间奏 · .*70%/ }))
+    expect(onSeek).toHaveBeenLastCalledWith(1200)
+    expect(onPatch.mock.lastCall![0]).not.toHaveProperty('tracks')
+    fireEvent.click(screen.getByRole('button', { name: '跟练 −9 dB' }))
+    expect(onPatch.mock.lastCall![0]).toMatchObject({ listen: 'guide' })
+    fireEvent.click(screen.getByRole('button', { name: '移除片段 间奏' }))
+    expect(onPatch.mock.lastCall![0]).toEqual({ segments: [], selectedSegmentId: null })
+  })
+
+  it('offers both vocal shortcuts on the separated vocal tracks', () => {
     const song = fixtureDetail(fixtureSongs[0]!)
     song.vocalSplitStatus = 'ready'; song.practice.vocalSplitEnabled = true
-    render(<PracticeRoom {...practiceRoomProps(song)} />)
-    expect(screen.queryByLabelText('人声选项')).toBeNull()
-    expect(document.querySelector('.vocal-actions')).toBeNull()
+    const onVocalAction = vi.fn()
+    render(<PracticeRoom {...practiceRoomProps(song)} onVocalAction={onVocalAction} />)
+    const menus = screen.getAllByLabelText('人声选项')
+    expect(menus).toHaveLength(2)
+    for (const [index, action] of ['removeLead', 'soloBacking'].entries()) {
+      fireEvent.click(menus[index]!)
+      fireEvent.click(menus[index]!.parentElement!.querySelectorAll('button')[index]!)
+      expect(onVocalAction).toHaveBeenLastCalledWith(action)
+      expect(menus[index]!.parentElement!.hasAttribute('open')).toBe(false)
+    }
   })
 
   it('offers every detected stereo pair and persists a per-track selection', () => {
@@ -205,28 +233,53 @@ describe('PracticeRoom output routing', () => {
   })
 })
 
+function addTakes(song: ReturnType<typeof fixtureDetail>) {
+  song.recordingTracks = ['target', 'solo'].map((id) => ({
+    ...createDefaultRecordingTrackState(song.id, id), activeTakeId: `take-${id}`
+  }))
+  song.recordingTakes = song.recordingTracks.map((track): RecordingTake => ({
+    id: track.activeTakeId!, songId: song.id, recordingTrackId: track.id, name: 'Take 1',
+    durationMs: song.durationMs, startPositionMs: 0, endPositionMs: song.durationMs,
+    playbackRate: 1, pitchSemitones: 0, sampleRate: 48000, channels: 2, alignmentOffsetMs: 0,
+    backend: 'wasapi', inputDeviceName: 'Input', inputChannels: [0, 1],
+    deviceSnapshot: {
+      backend: 'wasapi', inputDeviceId: 'input', inputDeviceName: 'Input', outputDeviceId: 'output',
+      outputDeviceName: 'Output', inputChannels: [0, 1], sampleRate: 48000, bufferFrames: 256,
+      latencyMs: 0, splitDevices: false, softwareMonitoring: false
+    },
+    sourceMediaUrl: '/take.wav', previewMediaUrl: '/take.wav', peaksUrl: null,
+    interrupted: false, createdAt: '2026-10-11T00:00:00Z'
+  }))
+}
+
 describe('PracticeRoom mute restoration', () => {
+  it('shows the temporary solo without changing the original mix and restores the recorded offset', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    addTakes(song)
+    const take = song.recordingTakes[0]!
+    take.alignmentOffsetMs = 25
+    take.deviceSnapshot.initialAlignmentOffsetMs = -5.5
+    song.recordingTracks[0]!.solo = true
+    const vocals = song.practice.tracks.find(t => t.stemType === 'vocals')!
+    vocals.muted = true
+    const onUpdateTake = vi.fn()
+    render(<PracticeRoom {...practiceRoomProps(song)} onUpdateTake={onUpdateTake}
+      practice={{ ...song.practice, selectedStem: 'vocals', listen: 'solo' }} />)
+    const buttons = (id: string) => document.querySelectorAll(`[data-track-order-key="${id}"] .ms-buttons button`)
+    expect(buttons('stem:vocals')[0]!.className).toBe('')
+    expect(buttons('stem:vocals')[1]!.className).toBe('active')
+    expect(buttons('recording:target')[0]!.className).toBe('is-implied-muted')
+    expect(vocals.muted).toBe(true)
+    expect(song.recordingTracks[0]!.solo).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: '恢复录制时的偏移' }))
+    expect(onUpdateTake).toHaveBeenCalledWith(take.id, { alignmentOffsetMs: -5.5 })
+  })
   it.each([
     ['stem', false, -6], ['stem', true, -6], ['stem', true, -60],
     ['recording', false, -6], ['recording', true, -6], ['recording', true, -60]
   ] as const)('adds a %s track (muted=%s, gain=%s) to the audible group without releasing other mutes', (kind, muted, gainDb) => {
     const song = fixtureDetail(fixtureSongs[0]!)
-    song.recordingTracks = ['target', 'solo'].map((id) => ({
-      ...createDefaultRecordingTrackState(song.id, id), activeTakeId: `take-${id}`
-    }))
-    song.recordingTakes = song.recordingTracks.map((track): RecordingTake => ({
-      id: track.activeTakeId!, songId: song.id, recordingTrackId: track.id, name: 'Take 1',
-      durationMs: song.durationMs, startPositionMs: 0, endPositionMs: song.durationMs,
-      playbackRate: 1, pitchSemitones: 0, sampleRate: 48000, channels: 2, alignmentOffsetMs: 0,
-      backend: 'wasapi', inputDeviceName: 'Input', inputChannels: [0, 1],
-      deviceSnapshot: {
-        backend: 'wasapi', inputDeviceId: 'input', inputDeviceName: 'Input', outputDeviceId: 'output',
-        outputDeviceName: 'Output', inputChannels: [0, 1], sampleRate: 48000, bufferFrames: 256,
-        latencyMs: 0, splitDevices: false, softwareMonitoring: false
-      },
-      sourceMediaUrl: '/take.wav', previewMediaUrl: '/take.wav', peaksUrl: null,
-      interrupted: false, createdAt: '2026-10-11T00:00:00Z'
-    }))
+    addTakes(song)
     const vocals = song.practice.tracks.find((track) => track.stemType === 'vocals')!
     const drums = song.practice.tracks.find((track) => track.stemType === 'drums')!
     const bass = song.practice.tracks.find((track) => track.stemType === 'bass')!

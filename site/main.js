@@ -4,7 +4,7 @@
   function reflectTheme() {
     const dark = root.dataset.theme !== 'light';
     themeButtons.forEach(button => { button.setAttribute('aria-label', dark ? '切换到浅色模式' : '切换到深色模式'); button.title = button.getAttribute('aria-label'); });
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#0b1424' : '#f2f6fc');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
   }
   reflectTheme();
   themeButtons.forEach(button => button.addEventListener('click', () => {
@@ -21,8 +21,9 @@
   let toastTimer;
   function toast(text) { const target = document.querySelector('#toast'); if (!target) return; target.textContent = text; target.classList.add('visible'); clearTimeout(toastTimer); toastTimer = setTimeout(() => target.classList.remove('visible'), 3600); }
   document.querySelectorAll('[data-copy]').forEach(button => button.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(button.dataset.copy); toast('群号 398245265 已复制，用 QQ 搜索即可加入。'); }
-    catch { toast('群号：398245265，请长按或选中群号复制。'); }
+    const groupNumber = button.dataset.copy;
+    try { await navigator.clipboard.writeText(groupNumber); toast(`群号 ${groupNumber} 已复制，用 QQ 搜索即可加入。`); }
+    catch { toast(`群号 ${groupNumber}，请长按或选中群号复制。`); }
   }));
   if ('IntersectionObserver' in window) {
     const observer = new IntersectionObserver(entries => entries.forEach(entry => { if (entry.isIntersecting) { entry.target.classList.add('visible'); observer.unobserve(entry.target); } }), { threshold: .08 });
@@ -62,16 +63,16 @@
         const px = (x + (noise - .5) * step * .75) / size - .5;
         const py = (y + (Math.sin(seed) * .5) * step) / size - .5;
         const r = pixels[offset], g = pixels[offset + 1], b = pixels[offset + 2];
-        const luminance = (Math.max(r,g,b) + Math.min(r,g,b)) / 510;
-        const lavender = r > b + 30 && py > .04;
+        const luminance = Math.round((Math.max(r,g,b) + Math.min(r,g,b)) / 25.5) / 20;
+        const amber = r > b + 30 && py > .04;
         const particle = { x:px * 1.32 - .65,y:py * 1.32 + .08,seed:noise * Math.PI * 2,
-          dark: lavender ? `rgb(${150+luminance*65},${157+luminance*55},${211+luminance*40})` : `rgb(${104+luminance*95},${170+luminance*65},${211+luminance*42})`,
-          light: lavender ? '#596da5' : '#306c95',
+          dark: amber ? '#ffb552' : `rgb(255,${176+luminance*79},${80+luminance*110})`,
+          light: amber ? '#9c581e' : '#633809',
           radius:.65 + noise * .45, halo:points.length % 31 === 0, guitar:true };
         // Front, back and edge particles give the Y-axis turn actual depth.
         const thickness = py > .05 ? .026 : .012;
         points.push({ ...particle, depth:.22 + thickness, face:1 });
-        const back = { dark:px < 0 ? '#83bce2' : '#b0bbed', light:px < 0 ? '#35749a' : '#606d9f' };
+        const back = { dark:px < 0 ? '#ffb75e' : '#ffe79e', light:px < 0 ? '#9c581e' : '#633809' };
         points.push({ ...particle, ...back, depth:.22 - thickness, face:-1, halo:false });
         const edge = [[x-step,y],[x+step,y],[x,y-step],[x,y+step]].some(([nx,ny]) => nx < 0 || ny < 0 || nx >= size || ny >= size || pixels[(ny * size + nx) * 4 + 3] < 100);
         if (edge) for (const depth of [-thickness / 3,thickness / 3]) {
@@ -90,9 +91,9 @@
   function buildStage() {
     const density = compact ? .024 : .016;
     const colors = {
-      chrome:['#c8e5fa','#4b708d'], blue:['#7eb9e7','#346c99'],
-      violet:['#b8bdee','#64719f'], skin:['#9fbcd8','#526e8b'],
-      dark:['#4f779a','#8a9db7'], white:['#e0efff','#244e72'], floor:['#6a91b8','#8da6c5']
+      chrome:['#fff1bd','#522e12'], blue:['#ffba64','#724013'],
+      violet:['#ffda8a','#824c13'], skin:['#ffa744','#985013'],
+      dark:['#dc7f26','#bd7023'], white:['#fffbe7','#3f2608'], floor:['#ffb442','#a56c31']
     };
     function dot(x,y,z,tone='chrome',alpha=1) {
       const seed = Math.sin(x*129.8+y*743.2+z*231.4)*42318.5;
@@ -201,11 +202,17 @@
       const perspective = 6 / (6 - point.viewZ);
       const x = point.viewX * scale * perspective;
       const y = point.viewY * scale * perspective;
-      const radius = point.radius * Math.max(.64,scale / 340) * perspective;
+      const radius = point.radius * Math.max(.72,scale / 260) * perspective;
       ctx.fillStyle = light ? point.light : point.dark;
       const facing = point.face === 0 ? (point.alpha ?? .82) : .20 + .80 * Math.max(0,point.face * cosine);
       ctx.globalAlpha = (.80 + .20 * Math.sin(point.seed + phase * .35) ** 2) * facing;
-      ctx.beginPath(); ctx.arc(x,y,radius,0,Math.PI * 2); ctx.fill();
+      // Tiny dots cover only a few pixels. Avoid constructing 20k paths per frame.
+      if (radius < 1.35) {
+        const side = radius * 1.77;
+        ctx.fillRect(x - side / 2, y - side / 2, side, side);
+      } else {
+        ctx.beginPath(); ctx.arc(x,y,radius,0,Math.PI * 2); ctx.fill();
+      }
       // A sparse halo uses the same silhouette, with no spherical orbits behind it.
       if (point.halo) {
         ctx.globalAlpha = (light ? .19 : .32) * facing;

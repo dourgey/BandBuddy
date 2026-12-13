@@ -13,7 +13,10 @@ describe('existing stems import', () => {
     root = await mkdtemp(path.join(tmpdir(), 'stem-import-'))
     const files = [{ path: path.join(root, 'vocals.wav'), type: 'vocals' as const, name: '人声' }, { path: path.join(root, 'guitar.wav'), type: 'guitar' as const, name: '吉他 · 左声道' }]
     for (const file of files) await writeFile(file.path, 'audio')
-    const database = { getSettings: () => ({ libraryRoot: root }), createSong: vi.fn(), createJob: vi.fn(() => 'job'), deleteSongRecord: vi.fn() }
+    const database = {
+      sqlite: { transaction: vi.fn((commit: () => string) => commit) },
+      getSettings: () => ({ libraryRoot: root }), createSong: vi.fn(), createJob: vi.fn(() => 'job')
+    }
     const changed = vi.fn(); const kick = vi.fn()
     const service = new ImportService({ songDirectory: (_: string, id: string) => path.join(root, id), toLibraryRelative: (_: string, file: string) => path.relative(root, file) } as never,
       database as never, { ready: async () => {}, toolsReady: () => true, probe: vi.fn(async () => ({ durationMs: durations.shift() })) } as never, {} as never, {} as never, changed, kick)
@@ -35,11 +38,13 @@ describe('existing stems import', () => {
     expect(await service.importStems({ files })).toMatchObject({ songId: null, needsPadding: true, durationDifferenceMs: 1200 })
     expect(database.createSong).not.toHaveBeenCalled()
   })
-  it('rolls back copied files and song record after queue creation fails', async () => {
-    const { service, files, database } = await setup()
+  it('cleans copied files and does not notify the renderer or scheduler if queue creation fails', async () => {
+    const { service, files, database, changed, kick } = await setup()
     database.createJob.mockImplementation(() => { throw new Error('database full') })
     await expect(service.importStems({ files })).rejects.toThrow('database full')
-    expect(database.deleteSongRecord).toHaveBeenCalledOnce()
+    expect(database.sqlite.transaction).toHaveBeenCalledOnce()
+    expect(changed).not.toHaveBeenCalled()
+    expect(kick).not.toHaveBeenCalled()
     expect((await readdir(root)).sort()).toEqual(['guitar.wav', 'vocals.wav'])
   })
   it('rejects duplicate slots, blank names and fewer than two files at the IPC boundary', () => {

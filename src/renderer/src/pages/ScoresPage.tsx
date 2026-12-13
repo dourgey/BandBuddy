@@ -15,7 +15,10 @@ const activeJob = (p: ScoreProject): boolean => ['queued', 'blockedRuntime', 'pr
 const modelNames = { small: '轻量 · Small', medium: '均衡 · Medium', large: '高质量 · Large' }
 const defaultPractice: ScorePractice = { rate: 1, position: 0, loop: null, tracks: {} }
 
-export default function ScoresPage({ active, outputDeviceId = '', sourceSongId, onSourceHandled, onToast }: { active: boolean; outputDeviceId?: string; sourceSongId?: string | null; onSourceHandled(): void; onToast(message: string): void }): React.JSX.Element {
+export default function ScoresPage({ active, outputDeviceId = '', sourceSongId, range, onReturnRange, onSourceHandled, onToast }: {
+  range?: { songId: string; a: number; b: number; rate: number } | null
+  onReturnRange?(songId: string, a: number, b: number): Promise<void>
+  active: boolean; outputDeviceId?: string; sourceSongId?: string | null; onSourceHandled(): void; onToast(message: string): void }): React.JSX.Element {
   const client = useQueryClient(), audio = useRef<ScoreAudio | null>(null)
   if (!audio.current) audio.current = new ScoreAudio()
   useEffect(() => { if (!audio.current) audio.current = new ScoreAudio(); return () => { audio.current?.destroy(); audio.current = null } }, [])
@@ -46,6 +49,27 @@ export default function ScoresPage({ active, outputDeviceId = '', sourceSongId, 
     audio.current!.pause(); setPlaying(false); setPosition(project.practice.position); setPractice(project.practice)
     setSelected(project.data?.tracks.map(t => t.id) ?? []); setModel(project.model); setDevice(project.device); setBrowseBar(0)
   }, [project?.id, project?.activeRun])
+  useEffect(() => {
+    if (!active || !range || list.isPending) return
+    const linked = list.data?.find(p => p.sourceSongId === range.songId && p.activeRun)
+    if (!linked) {
+      setInitialSong(range.songId); setLibraryOpen(true)
+      onToast('还没有关联的成谱，请先选择声部转谱')
+      onSourceHandled()
+      return
+    }
+    if (id !== linked.id) { open(linked.id); return }
+    if (detail.error) { onSourceHandled(); return }
+    if (!project?.data || project.id !== id) return
+    const b = Math.min(project.data.duration, range.b, 1800)
+    if (b < range.a + .1) { onToast('练习片段超出乐谱范围'); onSourceHandled(); return }
+    const rate = Math.min(3, Math.max(.5, range.rate))
+    audio.current!.pause(); setPlaying(false); setPosition(range.a)
+    setFollow(true)
+    update({ ...project.practice, rate, position: range.a, loop: { a: range.a, b } })
+    if (rate !== range.rate) onToast('乐谱试听速度已限制在 0.5 至 3 倍')
+    onSourceHandled()
+  }, [active, range, list.data, list.isPending, id, detail.error, project?.data])
   useEffect(() => { void audio.current!.setOutput(outputDeviceId).catch(e => onToast(String(e))) }, [outputDeviceId])
   useEffect(() => { if (recording) { audio.current!.pause(); setPlaying(false) } }, [recording])
   useEffect(() => {
@@ -107,6 +131,10 @@ export default function ScoresPage({ active, outputDeviceId = '', sourceSongId, 
       <div className="score-convert-bar"><label>转谱模型 <select aria-label="转谱模型" disabled={activeJob(project)} value={model} onChange={e => setModel(e.target.value as ScoreModel)}>{Object.entries(modelNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label><label>计算设备 <select aria-label="转谱设备" value={device} disabled={activeJob(project)} onChange={e => setDevice(e.target.value as ScoreProject['device'])}><option value="auto">自动</option><option value="cpu">CPU</option><option value="cuda">CUDA</option><option value="mps">Apple MPS</option></select></label>
         <button className="primary-button" disabled={busy || activeJob(project)} onClick={() => void act(async () => { await window.bandbuddy.scores.transcribe(project.id, model, device); if (!runtime.data?.ready || !runtime.data.models[model]) setRuntimeOpen(true) })}><RefreshCw size={15} />{project.activeRun ? '重新转谱' : '开始转谱'}</button>
         {activeJob(project) && project.jobId && <button className="outline-button" onClick={() => void act(() => window.bandbuddy.tasks.cancel(project.jobId!))}>取消任务</button>}
+        {onReturnRange && project.sourceSongId && practice.loop && <button className="outline-button" disabled={!!recording} onClick={() => {
+          audio.current!.pause(); setPlaying(false)
+          void onReturnRange(project.sourceSongId!, practice.loop!.a, practice.loop!.b)
+        }}>回原曲练这段</button>}
         <span className="score-phase" role="status">{project.phase}{activeJob(project) && ` · ${Math.round(project.progress * 100)}%`}</span>
         <button className="quiet-button" title="删除乐谱" aria-label="删除乐谱" onClick={() => setDeleteConfirm(true)}><Trash2 size={17} /></button>
       </div>
@@ -123,7 +151,7 @@ export default function ScoresPage({ active, outputDeviceId = '', sourceSongId, 
           <div className="score-sheet-content">{view === 'tab' && <p className="score-notice">TAB 为推荐指法；缺失弦位的音符会标注“指法待确认”，完整音高保留在五线谱与卷帘中。</p>}{view === 'roll' ? <PianoRoll data={project.data} trackIds={trackIds} position={position} follow={follow} onSeek={seek} /> : <><div className="score-page-controls"><button aria-label="上一页乐谱" disabled={pageBar === 0} onClick={() => { setFollow(false); setBrowseBar(Math.max(0, pageBar - 8)) }}><ChevronLeft size={16} /></button><span>第 {pageBar + 1}–{Math.min(totalBars, pageBar + 8)} 小节 · 当前第 {currentBar + 1} 小节</span><button aria-label="下一页乐谱" disabled={pageBar + 8 >= totalBars} onClick={() => { setFollow(false); setBrowseBar(pageBar + 8) }}><ChevronRight size={16} /></button></div><ScoreNotation project={project} trackIds={trackIds} tab={view === 'tab'} bar={pageBar} position={position} onSeek={seek} /></>}</div>
           {project.data.warnings.length > 0 && <details className="score-warnings"><summary>转谱提示 · {project.data.warnings.length}</summary>{[...new Set(project.data.warnings)].map((w, i) => <p key={i}>{w}</p>)}</details>}
         </section></div>
-        <footer className="score-transport"><button className="score-play" aria-label={playing ? '暂停 MIDI' : '播放 MIDI'} disabled={busy || Boolean(recording)} onClick={() => void act(play)}>{playing ? <Pause size={23} /> : <Play size={23} />}</button><span className="score-time">{clock(position)} / {clock(project.data.duration)}</span><input className="score-seek" aria-label="播放位置" type="range" min={0} max={project.data.duration} step={.01} value={position} onChange={e => seek(Number(e.target.value))} /><label>速度 <select aria-label="MIDI 播放速度" value={practice.rate} onChange={e => update({ ...practice, rate: Number(e.target.value) })}>{[.5,.75,1,1.25,1.5,2,2.5,3].map(rate => <option key={rate} value={rate}>{rate}×</option>)}</select></label><button aria-label="设置 A 点" className={practice.loop ? 'active' : ''} onClick={() => changeLoop({ a: Math.min(position, project.data!.duration - .1), b: project.data!.duration })}>A</button><button aria-label="设置 B 点" disabled={!practice.loop || position <= practice.loop.a + .05} onClick={() => changeLoop({ a: practice.loop!.a, b: position })}>B</button><button aria-label="取消 AB 循环" disabled={!practice.loop} onClick={() => changeLoop(null)}>{practice.loop ? `${clock(practice.loop.a)}–${clock(practice.loop.b)} ×` : 'AB 循环'}</button></footer>
+        <footer className="score-transport"><button className="score-play" aria-label={playing ? '暂停 MIDI' : '播放 MIDI'} disabled={busy || Boolean(recording)} onClick={() => void act(play)}>{playing ? <Pause size={23} /> : <Play size={23} />}</button><span className="score-time">{clock(position)} / {clock(project.data.duration)}</span><input className="score-seek" aria-label="播放位置" type="range" min={0} max={project.data.duration} step={.01} value={position} onChange={e => seek(Number(e.target.value))} /><label>速度 <select aria-label="MIDI 播放速度" value={practice.rate} onChange={e => update({ ...practice, rate: Number(e.target.value) })}>{[...new Set([.5,.75,1,1.25,1.5,2,2.5,3, practice.rate])].sort((a, b) => a - b).map(rate => <option key={rate} value={rate}>{rate}×</option>)}</select></label><button aria-label="设置 A 点" className={practice.loop ? 'active' : ''} onClick={() => changeLoop({ a: Math.min(position, project.data!.duration - .1), b: project.data!.duration })}>A</button><button aria-label="设置 B 点" disabled={!practice.loop || position <= practice.loop.a + .05} onClick={() => changeLoop({ a: practice.loop!.a, b: position })}>B</button><button aria-label="取消 AB 循环" disabled={!practice.loop} onClick={() => changeLoop(null)}>{practice.loop ? `${clock(practice.loop.a)}–${clock(practice.loop.b)} ×` : 'AB 循环'}</button></footer>
       </> : <div className="score-awaiting"><BookOpen size={44} strokeWidth={1} /><h2>{activeJob(project) ? '音符正在归卷' : '素材已准备好'}</h2><p>{activeJob(project) ? project.phase : '选择模型，开始生成这首歌的分轨 MIDI 与乐谱。'}</p>{activeJob(project) && <progress aria-label="转谱进度" value={project.progress} max={1} />}{project.sources.map(s => <span key={s.id}>{s.name} · {clock(s.duration)}</span>)}</div>}
     </>}
     <LibraryPicker open={libraryOpen} initialSong={initialSong} onClose={() => setLibraryOpen(false)} onCreate={input => void act(async () => { const p = await window.bandbuddy.scores.create(input); if (p) { setLibraryOpen(false); open(p.id) } })} />

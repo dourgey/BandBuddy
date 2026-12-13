@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0b0c">
+  <meta name="description" content="在线节拍器，调整速度、拍号和重拍，跟随音乐点击测速。">
+  <title>节拍器 · BandBuddy</title>
+  <link rel="canonical" href="https://tool.bandbuddy.cn/metronome/">
+  <link rel="icon" href="../assets/icon.png">
+  <link rel="stylesheet" href="../toolbox/common.css">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <svg class="icons" aria-hidden="true">
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9 9a3.1 3.1 0 1 1 5.3 2.2C13 12.3 12 12 12 14m0 3h.01"/></symbol>
+    <symbol id="arrow" viewBox="0 0 20 20"><path fill="currentColor" stroke="none" d="M3 7h14l-7 8z"/></symbol>
+  </svg>
+  <header>
+    <div class="nav-brand">
+      <a class="brand" href="https://bandbuddy.cn/" aria-label="BandBuddy 首页"><img src="../assets/icon.png" alt=""><span>Band<b>Buddy</b></span></a>
+      <a class="back" href="../toolbox/">工具箱</a>
+    </div>
+    <button id="instructions" aria-label="使用帮助"><svg aria-hidden="true"><use href="#help"/></svg><span>使用帮助</span></button>
+  </header>
+  <main>
+    <div class="heading"><h1>节拍器</h1></div>
+    <section class="panel" aria-label="节拍器">
+      <div class="transport">
+        <div class="face">
+          <svg id="dial" viewBox="0 0 440 284" role="slider" aria-label="速度" aria-valuemin="30" aria-valuemax="300" aria-valuenow="120" tabindex="0">
+            <g id="ticks"></g>
+            <path id="arc" stroke-width="5"/>
+            <circle id="handle" r="8"/>
+          </svg>
+          <div class="bpm">
+            <button id="slower" aria-label="减速"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14"/><path d="M10 16h12"/></svg></button>
+            <input id="speed" type="text" inputmode="numeric" maxlength="3" value="120" autocomplete="off" aria-label="每分钟拍数">
+            <button id="faster" aria-label="加速"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14"/><path d="M10 16h12m-6-6v12"/></svg></button>
+          </div>
+          <span class="unit">BPM</span>
+        </div>
+        <div id="beats" role="group" aria-label="重拍"></div>
+        <button class="primary" id="toggle" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="play" d="M5 3.5Q5 2 6.6 2.8L21 11.1q1.5.9 0 1.8L6.6 21.2Q5 22 5 20.5Z"/>
+            <rect class="stop" x="3" y="3" width="18" height="18" rx="2"/>
+          </svg><span>开始</span>
+        </button>
+      </div>
+      <div class="controls">
+        <label>拍号<span class="select">
+          <select id="meter">
+            <option>1/4</option><option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option>
+            <option>3/8</option><option>6/8</option><option>7/8</option><option>9/8</option><option>12/8</option>
+          </select><svg aria-hidden="true"><use href="#arrow"/></svg></span>
+        </label>
+        <label>音色<span class="select">
+          <select id="sound">
+            <option value="wood">木鱼</option>
+            <option value="click">节拍棒</option>
+            <option value="beep">电子音</option>
+          </select><svg aria-hidden="true"><use href="#arrow"/></svg></span>
+        </label>
+        <label>音量<input type="range" min="0" max="100" value="65" id="volume"></label>
+        <button id="tap"><svg viewBox="0 0 32 36" aria-hidden="true">
+          <path d="M5 14A11 11 0 1 1 26 14M10 14a6.5 6.5 0 1 1 12 0"/>
+          <path d="M14 23V12a2 2 0 0 1 4 0v8-2a2 2 0 0 1 4 0v3-1a2 2 0 0 1 4 0v3a2 2 0 0 1 4 0v3q0 4-4 8H15L6 23q-.8-2 1-3t3 1l4 4"/>
+        </svg>点击测速</button>
+      </div>
+    </section>
+    <p id="error" role="alert"></p>
+  </main>
+  <dialog id="guide" aria-labelledby="help-title">
+    <button class="close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12m0-12L6 18"/></svg></button>
+    <h2 id="help-title">使用帮助</h2>
+    <h3>调整速度</h3>
+    <p>拖动刻度、直接输入数字或长按加减号。支持 30–300 BPM。按空格开始或停止。</p>
+    <h3>设置重拍</h3>
+    <p>每个短条代表一拍，点按切换重拍。以拍号下方的音符为一拍，例如 6/8 每小节响六下。</p>
+    <h3>点击测速</h3>
+    <p>跟着音乐连续点「点击测速」或按 T 键，节拍器会自动调整速度。</p>
+  </dialog>
+</body>
+</html>

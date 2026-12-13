@@ -4,72 +4,142 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BandBuddy · 把音乐拆开，把自己练进去</title>
   <meta name="description" content="BandBuddy 音乐练习伴侣：本地 AI 分轨、变速循环、系统学习、音色效果链与多轨录音。了解 3.0.0 更新，阅读 Wiki，下载 PC、Android 与 iOS 版。">
-  <meta name="theme-color" content="#0b1424"><meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0907"><meta name="color-scheme" content="dark light">
   <link rel="canonical" href="https://bandbuddy.cn/"><link rel="icon" href="assets/icon.png" type="image/png"><link rel="apple-touch-icon" href="assets/icon.png">
   <meta property="og:type" content="website"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="BandBuddy · 把音乐拆开，把自己练进去"><meta property="og:description" content="由 AI 分轨开始，走进你的练琴工作台。练习、学习、音色、录音，在这里接上。"><meta property="og:url" content="https://bandbuddy.cn/"><meta property="og:image" content="https://bandbuddy.cn/assets/practice-room.png">
-  <script src="theme.js"></script><link rel="stylesheet" href="styles.css"><script src="main.js" defer></script><script src="home.js" defer></script><script src="privacy.js" defer></script><link rel="stylesheet" href="home.css">
+  <link rel="preload" as="image" href="assets/stage.webp"><script src="theme.js"></script><link rel="stylesheet" href="styles.css"><script src="main.js" defer></script><script src="home.js" defer></script><script src="privacy.js" defer></script><link rel="stylesheet" href="home.css">
 </head>
-<body class="home-page" data-scene="intro">
+<body class="home-page">
   <a class="skip-link" href="#main">跳到主要内容</a>
   <header class="site-header"><div class="shell header-inner">
     <a class="brand" href="./" aria-label="BandBuddy 首页"><img class="brand-logo" src="assets/icon.png" width="40" height="40" alt=""><span>Band<b>Buddy</b></span></a>
-    <nav class="site-nav" aria-label="主要导航"><a href="#features">功能</a><a href="#updates">版本更新</a><a href="wiki.html">Wiki 说明书</a><a href="#downloads">社群与下载</a></nav>
-    <div class="header-controls"><button class="theme-toggle" aria-label="切换到浅色模式" title="切换明暗主题"><svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 9 4a8.5 8.5 0 1 0 11 11Z"/></svg></button><button class="menu-toggle" aria-label="打开导航" aria-expanded="false" aria-controls="mobile-nav"><span></span><span></span></button></div>
-  </div><nav id="mobile-nav" class="mobile-nav" aria-label="手机导航" hidden><a href="#features">功能</a><a href="#updates">版本更新</a><a href="wiki.html">Wiki 说明书</a><a href="#downloads">社群与下载</a></nav></header>
+    <nav class="site-nav" aria-label="主要导航"><a href="#features">功能</a><a href="https://tool.bandbuddy.cn/">工具箱</a><a href="#updates">版本更新</a><a href="wiki.html">Wiki 说明书</a><a href="#downloads">社群与下载</a></nav>
+    <div class="header-controls"><button class="theme-toggle" aria-label="切换到浅色模式" title="切换明暗主题"><svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 9 4a8.5 8.5 0 1 0 11 11Z"/></svg></button><a class="quick-download" href="#downloads"><svg aria-hidden="true"><use href="#download"/></svg>下载</a><button class="menu-toggle" aria-label="打开导航" aria-expanded="false" aria-controls="mobile-nav"><span></span><span></span></button></div>
+  </div><nav id="mobile-nav" class="mobile-nav" aria-label="手机导航" hidden><a href="#features">功能</a><a href="https://tool.bandbuddy.cn/">工具箱</a><a href="#updates">版本更新</a><a href="wiki.html">Wiki 说明书</a><a href="#downloads">社群与下载</a></nav></header>
 
-<main id="main" class="home-deck" aria-label="BandBuddy 功能介绍">
-  <section id="intro" class="home-panel" data-scene="intro" data-title="首页" aria-labelledby="hero-title">
-    <div class="panel-inner shell hero-panel">
-      <div class="panel-copy hero-copy"><h1 id="hero-title">把音乐拆开，<br>把自己练进去。</h1><p class="panel-lead">由 AI 分轨开始，走进你的练琴工作台。</p><p class="panel-description">听清一个声部，反复一个小节。<br>让喜欢的音乐，慢慢变成自己的演奏。</p><div class="actions"><a class="button primary" href="#downloads">下载 BandBuddy <span aria-hidden="true">↗</span></a><a class="button secondary" href="wiki.html">阅读说明书 <span aria-hidden="true">↗</span></a></div><p class="hero-edition">音乐练习伴侣 · 本地优先</p></div>
-      <div class="panel-art hero-art instrument-art" aria-hidden="true"><img hidden class="instrument-source" src="assets/crossed-instruments.webp" width="640" height="640" alt="" fetchpriority="high" decoding="async"><canvas id="instrument-particles"></canvas></div>
+<main id="main">
+  <section id="intro" aria-labelledby="hero-title">
+    <div class="opening shell">
+      <div class="pitch">
+        <h1 id="hero-title">把音乐拆开，<br><span>把自己练进去。</span></h1>
+        <p>用本地 AI 分离人声与乐器，放慢、循环，<br>跟着原曲练习，录下自己的演奏。</p>
+        <div class="actions">
+          <a class="button primary" href="#downloads"><svg aria-hidden="true"><use href="#download"/></svg>下载 BandBuddy</a>
+          <a class="button secondary" href="wiki.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6C9 3 5 3 1.5 4v15c4-1 7-1 10.5 1.5C15 18 19 18 22.5 19V4C19 3 15 3 12 6v14"/></svg>阅读说明书</a>
+        </div>
+      </div>
+      <div class="instrument-art" aria-hidden="true">
+        <img hidden class="instrument-source" src="assets/crossed-instruments.webp" width="640" height="640" alt="" fetchpriority="high" decoding="async">
+        <canvas id="instrument-particles"></canvas>
+      </div>
+    </div>
+    <div class="audition shell" role="region" aria-label="分轨试听，20 秒编曲示例">
+      <button class="play" aria-label="播放分轨示例">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="start" d="M6 4a1 1 0 0 1 1.5-.9l14 8a1 1 0 0 1 0 1.8l-14 8A1 1 0 0 1 6 20Z"/><path class="pause" d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>
+      </button>
+      <div class="track-info"><strong>分轨试听</strong><span><span id="elapsed">00:00</span> / 00:20</span></div>
+      <label class="timeline">
+        <span class="waveform" aria-hidden="true"></span>
+        <input type="range" min="0" max="20" step="0.1" value="0" aria-label="试听进度" aria-valuetext="0 秒，共 20 秒">
+      </label>
+      <div class="stems" role="group" aria-label="选择试听声部">
+        <button data-stem="mix" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="8" cy="17.5" rx="4.5" ry="3.5"/><path d="M12.5 17.5V2c1 4 7 3 7 9-2-3-5-2-7-4"/></svg>原曲</button>
+        <button data-stem="guitar" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 9 6-6 2-1 1 1-1 2-6 6c2 3 0 5-2 5a6 6 0 1 1-6-6c0-2 3-4 6-1Z"/><circle cx="10" cy="14" r="1.5"/></svg>吉他</button>
+        <button data-stem="bass" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 20 10-10-1-2 5-6c2-2 5 0 6 2 1 2-1 4-3 5-3 1-2 5-5 3L4 22Zm11-16-1-1m-2 4L9 6m10 4 1 1m-4 2 1 1"/><path d="m15.5 7 .5-.5m2.5-1 .5-.5"/></svg>贝斯</button>
+        <button data-stem="drums" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="9" rx="10" ry="3.5"/><path d="M2 9v8c0 5 20 5 20 0V9M7 12v8m10-8v8M12 9l9-8M2 3l7 5"/></svg>鼓组</button>
+      </div>
+      <span class="audio-error" role="status"></span>
     </div>
   </section>
-  <section id="features" class="home-panel" data-scene="practice" data-title="分轨练习" aria-labelledby="features-title">
-    <div class="panel-inner shell">
-      <div class="panel-copy"><h2 id="features-title">先听清，<br>再弹出自己的声音。</h2><p class="panel-lead">把一首歌，拆成你的练习伙伴。</p><p class="panel-description">在本机分离人声、鼓、贝斯、吉他、钢琴与其他声部，继续细分主唱与和声、木吉他与主音。独奏听清细节，静音后接过自己的声部。</p><p class="panel-description">变速、移调、A–B 循环，让每次练习只专注一个难点。</p><a class="text-link" href="wiki.html#practice">了解分轨与练习 <span aria-hidden="true">↗</span></a></div>
-      <figure class="panel-media"><img src="assets/practice-room.webp" width="1280" height="720" alt="练习室的六条同步波形、静音独奏与播放控制" loading="lazy" decoding="async"><figcaption>练习室 · 分轨、混音与循环练习</figcaption></figure>
+
+  <section class="shell band" id="features" aria-labelledby="features-title">
+    <h2 id="features-title">练习工作台</h2>
+    <div class="workbench">
+      <img src="assets/library.webp" alt="BandBuddy 曲库和最近练习的曲目" width="1280" height="720" loading="lazy">
+      <details name="tool" id="practice" open>
+        <summary>分轨练习</summary>
+        <p>单独听吉他，或把吉他静音，接着原曲弹。用变速、移调和 A–B 循环，练熟最难的几小节。</p>
+        <a class="guide" href="wiki.html#practice">查看练习指南<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <img src="assets/practice-room.webp" alt="练习室的分轨波形、静音独奏与循环播放控制" width="1280" height="720" loading="lazy">
+      </details>
+      <details name="tool" id="woodshed">
+        <summary>练功房</summary>
+        <p>跟着离线教材读懂五线谱和 TAB 谱，再打开指板实验室、节拍器和鼓机，练习音阶与节奏。</p>
+        <a class="guide" href="wiki.html#woodshed">走进练功房<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <img src="assets/woodshed.webp" alt="练功房中的系统学习和乐器课程" width="1600" height="1000" loading="lazy">
+      </details>
+      <details name="tool" id="arsenal">
+        <summary>军火库</summary>
+        <p>从 5 款原生箱头和 7 款箱体开始，也可以导入 NAM 和 IR。接上效果器，对比试听，保存自己的音色。</p>
+        <a class="guide" href="wiki.html#amp-models">认识箱头与箱体<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <img src="assets/arsenal.webp" alt="军火库的效果链与箱头、箱体面板" width="1280" height="720" loading="lazy">
+      </details>
+      <details name="tool" id="recording">
+        <summary>录音与排练</summary>
+        <p>在练习室添加录音轨，录几次再回听，挑出满意的 Take 混音导出。排好曲目和间隔，就能连练整场。</p>
+        <a class="guide" href="wiki.html#recording">了解录音与排练<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <img src="assets/practice-room.webp" alt="练习室上方的添加录音轨入口和下方的录音控制" width="1280" height="720" loading="lazy">
+      </details>
     </div>
   </section>
-  <section id="woodshed" class="home-panel" data-scene="woodshed" data-title="练功房" aria-labelledby="woodshed-title">
-    <div class="panel-inner shell">
-      <div class="panel-copy"><h2 id="woodshed-title">让每一天的练习，<br>有一条路可循。</h2><p class="panel-lead">练功房，把知识接到手上。</p><p class="panel-description">从离线教材与体系路线图开始，读懂谱例，再走进专项与合奏。指板实验室、节拍器、调音器和鼓机，陪你把一个问题练明白。</p><a class="text-link" href="wiki.html#woodshed">走进练功房 <span aria-hidden="true">↗</span></a></div>
-      <div class="learning-path"><div><span>读谱</span><p>五线谱、TAB、打击乐与钢琴大谱表，统一阅读。</p></div><div><span>专项</span><p>跟着体系路线图，找到当下要练的一个动作。</p></div><div><span>合奏</span><p>把节奏、音阶与乐句，放回真实的音乐关系里。</p></div></div>
+
+  <section id="updates" class="shell band" aria-labelledby="updates-title">
+    <div>
+      <h2 id="updates-title">版本更新</h2>
+      <p class="version">3.0.0</p>
+      <a class="guide" href="wiki.html#whats-new">阅读完整更新说明<svg aria-hidden="true"><use href="#arrow"/></svg></a>
     </div>
+    <dl>
+      <div><dt>人声细分</dt><dd>基础六轨就绪就能开练，主唱和和声还可以分开听。</dd></div>
+      <div><dt>练功房</dt><dd>跟着体系教材读谱，配合音乐工具箱做专项练习。</dd></div>
+      <div><dt>军火库</dt><dd>组合箱头、箱体和效果器，用快录循环对比音色。</dd></div>
+      <div><dt>播放与录音</dt><dd>支持流式回放和局域网练琴，改进录音与排练体验。</dd></div>
+      <div><dt>邦邦 AI</dt><dd>可以发谱例图片提问，也可以用文字讨论练习难点。</dd></div>
+    </dl>
   </section>
-  <section id="arsenal" class="home-panel" data-scene="arsenal" data-title="军火库" aria-labelledby="arsenal-title">
-    <div class="panel-inner shell">
-      <div class="panel-copy"><h2 id="arsenal-title">接上琴，<br>找到自己的声音。</h2><p class="panel-lead">军火库，从箱头到整条效果链。</p><p class="panel-description">5 款原生箱头、7 款物理箱体，搭配内置箱体 IR。也可以导入自己的 NAM 与 IR，连接单块、均衡、调制和空间效果，保存属于你的音色。</p><p class="panel-description">监听、A/B 对比与快录循环，让调整有据可听。</p><a class="text-link" href="wiki.html#amp-models">认识箱头与箱体 <span aria-hidden="true">↗</span></a></div>
-      <figure class="panel-media"><img src="assets/arsenal.webp" width="1280" height="720" alt="军火库效果链与箱头、箱体面板" loading="lazy" decoding="async"><figcaption>军火库 · 连接、塑形、保存</figcaption></figure>
+
+  <section id="downloads" class="shell band" aria-labelledby="downloads-title">
+    <div id="community">
+      <h2 id="downloads-title">下载 BandBuddy</h2>
+      <p>PC 与 Android 安装包在 QQ 二群内下载。</p>
+      <div class="group">
+        <strong>QQ 二群 1131633309</strong>
+        <button class="button primary" data-copy="1131633309">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="15" rx="2"/><path d="M8 6V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/></svg>复制群号
+        </button>
+      </div>
+      <a href="assets/community-qr.webp" target="_blank" rel="noopener" aria-label="查看已满的 QQ 一群二维码">QQ 一群 · 398245265（已满）</a>
     </div>
-  </section>
-  <section id="recording" class="home-panel" data-scene="recording" data-title="录音与排练" aria-labelledby="recording-title">
-    <div class="panel-inner shell">
-      <div class="panel-copy"><h2 id="recording-title">留住这一次，<br>听见下一次的进步。</h2><p class="panel-lead">多轨录音与整场排练。</p><p class="panel-description">把演奏录成多个 Take，回听节拍、音准和衔接。编排曲目与间隔，跟着整场歌单练习，再把启用的录音轨混入导出。</p><a class="text-link" href="wiki.html#recording">了解录音与排练 <span aria-hidden="true">↗</span></a></div>
-      <div class="recording-panel-art"><div class="recording-art" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div><div class="recording-steps"><span>录下演奏</span><span>比较 Take</span><span>带进排练</span></div></div>
-    </div>
-  </section>
-  <section id="updates" class="home-panel" data-scene="updates" data-title="版本更新" aria-labelledby="updates-title">
-    <div class="panel-inner shell update-panel">
-      <div class="panel-copy"><h2 id="updates-title">版本更新</h2><p class="release-number">3.0.0</p><p class="panel-lead">从分轨练歌，走向完整练琴工作台。</p><p class="panel-description">本次桌面端发布<br>对比上一公开版本 2.0.3</p><a class="text-link" href="wiki.html#whats-new">阅读完整更新说明 <span aria-hidden="true">↗</span></a></div>
-      <div class="screen-release-list"><div><h3>人声细分</h3><p>主唱与和声分开练，基础六轨就绪即可开始。</p></div><div><h3>练功房</h3><p>体系教材、读谱、专项练习与音乐工具箱。</p></div><div><h3>军火库</h3><p>原生箱头与箱体、NAM / IR、音色链和快录。</p></div><div><h3>播放与录音</h3><p>流式回放与局域网练琴，继续完善既有录音、排练。</p></div><div><h3>邦邦 AI 与环境准备</h3><p>图文对话、后台下载、校验恢复与已分轨数据导入。</p></div></div>
-    </div>
-  </section>
-  <section id="downloads" class="home-panel" data-scene="downloads" data-title="下载" aria-labelledby="downloads-title">
-    <div class="panel-inner shell">
-      <div class="panel-copy"><h2 id="downloads-title">让练习，<br>随手开始。</h2><p class="panel-lead">选择你的设备，把音乐带在身边。</p><p class="panel-description">PC 与 Android 安装包在 QQ 群内下载。iPhone 与 iPad 通过 App Store 获取。</p><p class="panel-description">各平台独立迭代，具体功能与版本可能不同。</p><a class="text-link" href="wiki.html#platforms">查看平台与安装说明 <span aria-hidden="true">↗</span></a></div>
-      <div class="screen-downloads"><a href="https://qm.qq.com/q/QLjkTrNNeg" target="_blank" rel="noopener noreferrer"><span>PC 桌面端<small>Windows / macOS · 进 QQ 群下载</small></span><span aria-hidden="true">↗</span></a><a href="https://qm.qq.com/q/QLjkTrNNeg" target="_blank" rel="noopener noreferrer"><span>Android<small>手机与平板 · 进 QQ 群下载</small></span><span aria-hidden="true">↗</span></a><a href="https://apps.apple.com/cn/app/bandbuddy/id6797524442" target="_blank" rel="noopener noreferrer"><span>iPhone / iPad<small>在 App Store 获取</small></span><span aria-hidden="true">↗</span></a><p>QQ 群号 <strong>398245265</strong> · <a href="#community">查看二维码</a></p></div>
-    </div>
-  </section>
-  <section id="community" class="home-panel" data-scene="community" data-title="社群" aria-labelledby="community-title">
-    <div class="panel-inner shell community-panel">
-      <div class="panel-copy"><h2 id="community-title">一起，把喜欢的<br>音乐练好。</h2><p class="panel-lead">分享一次练习，交换一个音色。</p><p class="panel-description">也把你的想法，带给下一个版本。</p><div class="actions"><a class="button primary" href="https://qm.qq.com/q/QLjkTrNNeg" target="_blank" rel="noopener noreferrer">一键加入 QQ 群 <span aria-hidden="true">↗</span></a><button class="button secondary copy-group" data-copy="398245265">复制群号</button></div><p class="group-number">QQ 398245265</p><div class="community-links"><a href="https://github.com/dourgey/BandBuddy" target="_blank" rel="noopener noreferrer">GitHub · PC ↗</a><a href="https://github.com/dourgey/BandBuddy-Android" target="_blank" rel="noopener noreferrer">GitHub · Android ↗</a></div></div>
-      <figure class="community-code"><a href="assets/community-qr.webp" target="_blank" aria-label="打开 QQ 加群二维码大图"><img src="assets/community-qr.webp" width="810" height="1440" alt="BandBuddy QQ 群加群二维码，群号 398245265" loading="lazy" decoding="async"></a><figcaption>用 QQ 扫码，和乐手们碰个面。<br>无法唤起 QQ 时，可复制群号搜索。</figcaption></figure>
-      <footer class="panel-footer"><span>© 2026 BandBuddy · 热爱音乐，也热爱练习。</span><button class="privacy-open">责任与隐私说明 ↗</button><button class="motion-toggle" aria-pressed="false">暂停背景动画</button></footer>
+    <div class="platforms">
+      <a href="wiki.html#platforms">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="3" width="21" height="15" rx="2"/><path d="M12 18v4m-5 0h10M2 15h20"/></svg>
+        <span>PC 桌面端<small>Windows / macOS</small></span><svg aria-hidden="true"><use href="#arrow"/></svg>
+      </a>
+      <a href="wiki.html#android-start">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9a7 6 0 0 1 14 0v9q0 1-1 1H6q-1 0-1-1ZM5 9h14M8 4 6 1m10 3 2-3M2 10v6m20-6v6M9 19v4m6-4v4M9 6h.2M15 6h.2"/></svg>
+        <span>Android<small>手机与平板</small></span><svg aria-hidden="true"><use href="#arrow"/></svg>
+      </a>
+      <a href="https://apps.apple.com/cn/app/bandbuddy/id6797524442" target="_blank" rel="noopener noreferrer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 1C14 1.2 12 3.2 12 5.6c2.6 0 4.4-2.4 4.5-4.6ZM20.6 8.5c-3.1-4-6.5-1.1-8.6-1.1-2 0-4.7-2.6-7.6.4C.1 12 5 23 8.4 23c1.5 0 2.2-.9 3.9-.9 1.8 0 2.2.9 4 .9 1.7 0 3.7-3.1 4.7-6.1-4.2-1.8-4.6-6.3-.4-8.4Z"/></svg>
+        <span>iPhone / iPad<small>App Store</small></span><svg aria-hidden="true"><use href="#arrow"/></svg>
+      </a>
+      <a class="guide" href="wiki.html#platforms">查看平台与安装说明<svg aria-hidden="true"><use href="#arrow"/></svg></a>
     </div>
   </section>
 </main>
-<nav class="screen-dots" aria-label="主页各屏导航"><a href="#intro" aria-label="第 1 屏：首页" aria-current="step"><span></span></a><a href="#features" aria-label="第 2 屏：分轨练习"><span></span></a><a href="#woodshed" aria-label="第 3 屏：练功房"><span></span></a><a href="#arsenal" aria-label="第 4 屏：军火库"><span></span></a><a href="#recording" aria-label="第 5 屏：录音与排练"><span></span></a><a href="#updates" aria-label="第 6 屏：版本更新"><span></span></a><a href="#downloads" aria-label="第 7 屏：下载"><span></span></a><a href="#community" aria-label="第 8 屏：社群"><span></span></a></nav>
-<div class="deck-controls"><p class="screen-progress" aria-live="polite"><span id="screen-number">01 / 08</span><span id="screen-title">首页</span></p><div class="screen-arrows"><button class="screen-prev" aria-label="上一屏" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button><button class="screen-next" aria-label="下一屏"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 10 6 6 6-6"/></svg></button></div></div>
+
+<footer class="shell credits">
+  <span>© 2026 BandBuddy</span>
+  <a href="https://github.com/dourgey/BandBuddy" target="_blank" rel="noopener noreferrer">GitHub · PC</a>
+  <a href="https://github.com/dourgey/BandBuddy-Android" target="_blank" rel="noopener noreferrer">GitHub · Android</a>
+  <a href="https://github.com/KianaMirayi" target="_blank" rel="noopener noreferrer">贡献者 · KianaMirayi</a>
+  <button class="privacy-open">责任与隐私说明</button>
+  <button class="motion-toggle" aria-pressed="false">暂停背景动画</button>
+</footer>
+<svg class="symbols" aria-hidden="true">
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+</svg>
 <p id="toast" class="toast" role="status" aria-live="polite"></p>
 </body>
 </html>

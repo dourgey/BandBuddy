@@ -215,6 +215,8 @@ function PracticeFooterControls({
     try {
       const result = await window.bandbuddy.media.detectBpm(songId)
       if (usePlayerStore.getState().song?.id !== songId) return
+      const current = usePlayerStore.getState()
+      if (current.song && result.grid) current.updateSongDetails({ ...current.song, beatGrid: result.grid, bpm: result.bpm, beatOffsetMs: result.beatOffsetMs })
       patchPractice({ metronomeBpm: result.bpm, metronomeOffsetMs: result.beatOffsetMs })
       setBpmMessage(`检测到 ${formatBpm(result.bpm)} BPM · Beat This · ${result.analyzedStem === 'mix' ? '整曲' : `${STEM_META[result.analyzedStem].label}轨`} · 拍点 ${result.beatOffsetMs >= 0 ? '+' : ''}${result.beatOffsetMs} ms · 已保存`)
     } catch (error) {

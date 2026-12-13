@@ -327,6 +327,10 @@ describe.skipIf(!hasTools)('real local video preprocessing and library lifecycle
     await vi.waitFor(() => expect(database.getJob(retryGuitarJob!.id)?.status).toBe('completed'), { timeout: 15_000, interval: 40 })
     expect(prepareSpy).not.toHaveBeenCalled()
     expect(database.getVideoRelative(song.id)).toBe(previousVideo)
+    expect(database.getActiveStemFiles(song.id).every(file => file.relPath.endsWith('.mp3'))).toBe(true)
+    const version = (database.getJob(retryGuitarJob!.id)!.payload as { baseSeparationId: string }).baseSeparationId
+    await vi.waitFor(() => expect(database.separationVersions(song.id).find(v => v.id === version)?.pending).toBe(false), { timeout: 15000 })
+    database.selectVersion(song.id, version)
     const flacFiles = database.getActiveStemFiles(song.id)
     expect(flacFiles).toHaveLength(9)
     expect(flacFiles.every((file) => file.relPath.endsWith('.flac'))).toBe(true)

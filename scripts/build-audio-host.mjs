@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 
@@ -38,7 +40,25 @@ function run(command, args) {
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
 
-if (process.env.BANDBUDDY_SKIP_AUDIO_HOST !== '1') {
+function buildSprime() {
+  const sdk = process.env.BANDBUDDY_SRF_SDK
+  if (!sdk) throw new Error('Set BANDBUDDY_SRF_SDK to the SRF SDK root before building the streaming engine')
+  const cmake = resolveCmakeExecutable()
+  // Vulkan shader generation uses deeply nested CMake projects on Windows.
+  const key = createHash('sha256').update(JSON.stringify([root, target, path.resolve(sdk)])).digest('hex').slice(0, 10)
+  const build = path.join(tmpdir(), 'bbs-' + key)
+  const args = ['-S', path.join(root, 'native', 'sprime'), '-B', build, '-DCMAKE_BUILD_TYPE=Release',
+    '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', `-DCMAKE_INSTALL_PREFIX=${outputRoot}`, `-DSRF_SDK=${path.resolve(sdk)}`]
+  if (process.platform === 'darwin') args.push('-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0', `-DCMAKE_OSX_ARCHITECTURES=${process.arch === 'x64' ? 'x86_64' : 'arm64'}`)
+  else args.push('-A', 'x64')
+  run(cmake, args)
+  run(cmake, ['--build', build, '--config', 'Release', '--parallel', '6', '--target', 'bandbuddy-sprime'])
+  run(cmake, ['--install', build, '--config', 'Release'])
+}
+
+if (process.argv.includes('--sprime-only')) {
+  buildSprime()
+} else if (process.env.BANDBUDDY_SKIP_AUDIO_HOST !== '1') {
   run(process.execPath, [path.join(root, 'scripts', 'build-system-helper.mjs')])
   run(process.execPath, [path.join(root, 'scripts', 'fetch-prerequisites.mjs')])
   const cmake = resolveCmakeExecutable()
@@ -69,6 +89,7 @@ if (process.env.BANDBUDDY_SKIP_AUDIO_HOST !== '1') {
   if (!existsSync(executable)) throw new Error(`Audio host was not installed at ${executable}`)
   const realtime = path.join(outputRoot, process.platform === 'win32' ? 'bandbuddy-realtime-audio.dll' : 'libbandbuddy-realtime-audio.dylib')
   if (!existsSync(realtime)) throw new Error(`Realtime audio backend was not installed at ${realtime}`)
+  if (process.env.BANDBUDDY_SRF_SDK) buildSprime()
   const pluginHost = path.join(outputRoot, process.platform === 'win32' ? 'bandbuddy-plugin-host.exe' : 'bandbuddy-plugin-host')
   if (!existsSync(pluginHost) || !existsSync(path.join(outputRoot, 'licenses', 'VST3-SDK-LICENSE.txt'))) throw new Error('Plugin host or its license was not installed')
   run(executable, ['--self-test'])

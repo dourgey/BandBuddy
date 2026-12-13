@@ -1,23 +1,25 @@
 # 官网部署
 
-官网为 `site/` 内的静态网站，无需构建桌面应用或安装前端依赖。
+官网与[工具箱](https://tool.bandbuddy.cn/)是独立发布的静态站点，共用仓库中的 `site/` 目录。工具箱的发布和验证见[工具箱部署](TOOLBOX.md)。
 
-## 当前生产环境（2026-10-28）
+## 当前生产环境（2026-12-13）
 
 - 主站：https://bandbuddy.cn/
 - www：https://www.bandbuddy.cn/，301 跳转到 HTTPS 主站；HTTP 同样跳转 HTTPS。
 - Wiki：https://bandbuddy.cn/wiki.html；兼容隐私页：`/privacy.html`。
 - 服务器：`ubuntu@47.80.22.102`；管理命令使用 `sudo`，不使用 Vercel。
-- GoDaddy：A `@` → `47.80.22.102`，TTL 600 秒；CNAME `www` → `bandbuddy.cn`。
+- GoDaddy：A `@` → `47.80.22.102`，`tool` 同样指向 `47.80.22.102`，两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
 - Nginx：复用现有 Docker 容器 `nginx`，保留其余站点。
 - 网站版本目录：`/home/admin/apps/nginx/bandbuddy/releases/<UTC 时间戳>/`。
-- 当前链接：`/home/admin/apps/nginx/bandbuddy/current` → `releases/20261028-015427`。
+- 当前链接：`/home/admin/apps/nginx/bandbuddy/current` → `releases/20261213T092018Z-tools-f7888c951cd7`。
 - 站点配置：`/home/admin/apps/nginx/conf.d/bandbuddy.cn.conf`；仓库模板：`deploy/website/bandbuddy.cn.conf`。
 - 容器网站目录：`/usr/share/nginx/html/bandbuddy/current`。
 - 主机 `/etc/letsencrypt` 挂载为容器 `/etc/nginx/ssl/host-letsencrypt`。不要使用旧主机的容器证书路径。
 - SSH 私钥仅保存在本机 SSH 目录，不写入仓库、网站或发布包。
 
 ## 更新静态网页
+
+主站导航的「工具箱」指向独立的 HTTPS 子域。只更新主站时，请保留子域的 Nginx 配置和版本目录。
 
 本地预览：
 
@@ -45,6 +47,7 @@ find "$site/releases/$release" -type d -exec chmod 755 {} +
 find "$site/releases/$release" -type f -exec chmod 644 {} +
 test -s "$site/releases/$release/home.css"
 test -s "$site/releases/$release/home.js"
+grep -Fq 'https://tool.bandbuddy.cn/' "$site/releases/$release/index.html"
 ln -s "releases/$release" "$site/current.next"
 mv -Tf "$site/current.next" "$site/current"
 if ! curl --fail --silent --show-error --resolve bandbuddy.cn:443:127.0.0.1 https://bandbuddy.cn/ -o /tmp/bandbuddy-live.html; then

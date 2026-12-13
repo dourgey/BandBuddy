@@ -150,7 +150,16 @@ try {
   }
   const meterEvent = nextEvent('meter')
   await rpc('startTest', base)
-  const meter = await meterEvent
+  // A newly opened stream may report the initial zero snapshot before
+  // callback #1. Never skip a snapshot that has actually processed audio.
+  async function firstCallback(pending) {
+    let snapshot = await pending
+    for (let attempt = 0; attempt < 5 && snapshot.diagnostics?.callbacks === 0; ++attempt) {
+      snapshot = await nextEvent('meter')
+    }
+    return snapshot
+  }
+  const meter = await firstCallback(meterEvent)
   if (!Array.isArray(meter.peak) || meter.peak[0] <= meter.peak[1] || meter.peak[1] <= 0) throw new Error('Simulated channel meter failed')
   await rpc('stopTest')
 
@@ -159,7 +168,7 @@ try {
   for (const split of [false, true, false]) {
     const asioMeterEvent = nextEvent('meter')
     await rpc('startTest', { ...base, backend: 'asio', outputDeviceId: split ? devices[1].id : device.id, monitorMode: 2 })
-    const asioMeter = await asioMeterEvent
+    const asioMeter = await firstCallback(asioMeterEvent)
     if (process.platform === 'win32' && asioMeter.callbackRealtimePriority !== true) {
       throw new Error('ASIO callback thread did not acquire MMCSS audio scheduling')
     }

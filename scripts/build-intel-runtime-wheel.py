@@ -204,7 +204,7 @@ def main():
              "--only-binary", ":all:", "--no-index", "--find-links", output, binary_lock], env=environment)
         smoke = """
 import importlib, tempfile, pathlib, numpy as np, torch, sphn
-for name in ['torchaudio','demucs','scipy','soundfile','librosa','yaml','einops','beartype','rotary_embedding_torch','packaging','onnxruntime','numba','llvmlite']:
+for name in ['torchaudio','demucs','scipy','soundfile','librosa','yaml','einops','beartype','rotary_embedding_torch','packaging','onnxruntime','numba','llvmlite','safetensors','soxr']:
     importlib.import_module(name)
 assert torch.mm(torch.eye(2), torch.eye(2)).sum().item() == 2
 with tempfile.TemporaryDirectory() as root:
