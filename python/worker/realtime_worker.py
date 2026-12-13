@@ -217,6 +217,8 @@ def processing_limits(profile, model):
         return STREAM_LIMITS[profile]
     if model != "base":
         raise ValueError("未知实时分轨模型")
+    if profile not in PROFILES:
+        raise ValueError("该性能档位不支持 Base 模型")
     return PROFILES[profile][1::2]
 
 
@@ -225,6 +227,8 @@ def evaluate(stats, baseline, durations, profile, verified, model="base"):
     p99 = float(np.percentile(durations, 99)) if durations else 0.0
     maximum = float(max(durations, default=0.0))
     counts = {k: max(0, stats.get(k, 0) - baseline.get(k, 0)) for k in ("inputDrops", "underruns", "overflows", "clockErrors", "lateFrames")}
+    if "deviceUnderruns" in stats:
+        counts["deviceUnderruns"] = max(0, stats["deviceUnderruns"] - baseline.get("deviceUnderruns", 0))
     latency = stats.get("maxLatencyMs", 0)
     passed = verified and bool(durations) and not any(counts.values()) and p99 <= hop * .8 and maximum <= hop and 0 < latency <= limit
     return {"passed": bool(passed), "p99Ms": p99, "maxMs": maximum, "latencyMs": latency,
@@ -267,7 +271,7 @@ def monitor_source(native, config, commands):
                 stats = native.command("bb_stats")
                 if now - last_input > 5:
                     raise RuntimeError("未收到音频，请检查来源路由、采集权限和设备状态")
-                if stats["inputDrops"] or stats["overflows"] or stats["clockErrors"] or stats["underruns"] >= 3:
+                if stats["inputDrops"] or stats["overflows"] or stats["clockErrors"]:
                     raise RuntimeError("试听中断，请检查设备连接与采样率")
                 if stats["rendered"]:
                     message = "正在试听原声，已检测到来源信号" if last_signal and now - last_signal < 2 else "来源暂无信号，请播放音乐并检查播放器输出设备"
@@ -294,16 +298,25 @@ def run(args, native, config, commands):
         run_stream(args, native, config, commands, separator, model)
 
 
+def streaming_reserve(profile, device, full_steps):
+    """Jitter allowance in seconds, separate from the model's fixed lookahead."""
+    # Balanced uses the same model step as low latency, with enough queued
+    # audio to cover an extra 80 ms hop when the GPU is busy.
+    reserve = {"lowLatency": .020, "balanced": .085, "smooth": .070, "buffered": .240}[profile]
+    if profile == "smooth" and device == "vulkan" and full_steps:
+        # Back-to-back warmup hides GPU contention between live hops. Use the
+        # typical full step to budget 140 ms for compute plus queueing, leaving
+        # ~93 ms of the 500 ms limit for device I/O after 267 ms of model delay.
+        # Never spend more than one extra 40 ms token on scheduling jitter.
+        reserve = min(.110, max(reserve, .140 - float(np.median(full_steps))))
+    return reserve
+
+
 def run_stream(args, native, config, commands, separator, model):
     import soxr
     profile = config["profile"]
     emit("phase", phase="warming", message="正在预热模型（至少 5 秒）")
-    # Smooth S′ may produce its partial first block ~30 ms faster than the
-    # following full step. Leave headroom for that transition and device jitter.
-    if model == "sprime-v2":
-        reserve = {"lowLatency": .020, "smooth": .070, "buffered": .240}[profile]
-    else:
-        reserve = .24 if profile == "buffered" else .04
+    full_steps = []
     first_count = 0
     start = time.monotonic()
     while time.monotonic() - start < 5:
@@ -311,7 +324,11 @@ def run_stream(args, native, config, commands, separator, model):
             command = commands.get()
             if command["op"] == "stop":
                 return
-        block = separator.step(np.zeros((separator.hop, 2), np.float32))
+        silence = np.zeros((separator.hop, 2), np.float32)
+        before = time.perf_counter()
+        block = separator.step(silence)
+        if model == "sprime-v2" and len(block) == separator.hop:
+            full_steps.append(time.perf_counter() - before)
         if not first_count:
             first_count = len(block)
     if model == "sprime-v2":
@@ -319,9 +336,11 @@ def run_stream(args, native, config, commands, separator, model):
             raise RuntimeError("S′ v2 预热期间没有输出，请更换档位或计算后端")
         # A short first block must last until the next full production hop.
         # Measure the shortfall before resetting the filters and K/V history.
+        reserve = streaming_reserve(profile, args.device, full_steps)
         config = {**config, "startupReserveSeconds": reserve + (separator.hop - first_count) / RATE}
         separator.reset()
     else:
+        reserve = .24 if profile == "buffered" else .04
         separator.window.fill(0)
         separator.previous = None
     rate = config["rate"]
@@ -356,9 +375,8 @@ def run_stream(args, native, config, commands, separator, model):
         steady_start = None
         last_report = 0
         audio_start = time.monotonic()
+        next_startup_report = audio_start
         last_input = audio_start
-        events = []
-        last_underruns = 0
         drift = DriftController(rate)
         drift.target = rate * reserve
         emit("phase", phase="testing" if args.test else "starting",
@@ -440,24 +458,31 @@ def run_stream(args, native, config, commands, separator, model):
                 time.sleep(.002)
             if baseline is None and stats.get("rendered", 0) > rate * 2 and verified:
                 baseline = stats
-                last_underruns = stats["underruns"]
                 steady_start = now
                 emit("phase", phase="testing" if args.test else "running", message="正在测试完整链路" if args.test else "实时分轨运行中")
                 native.levels()  # Discard peaks accumulated during startup.
                 meter_thread = threading.Thread(target=report_levels, args=(native, stop_levels), daemon=True)
                 meter_thread.start()
-            if now - audio_start > 30 and baseline is None:
-                raise RuntimeError("音频链路未能进入稳定播放状态")
+            if baseline is None:
+                if now - audio_start > 30:
+                    reason = "音频链路未能进入稳定播放状态"
+                    measured = evaluate(stats, {}, startup_times, profile, verified, model)
+                    measured["passed"] = False
+                    if args.test:
+                        emit("result", result=measured, reason=reason)
+                        return
+                    emit("metrics", metrics=measured)
+                    raise RuntimeError(reason)
+                # Report progress to the watchdog without starting the test countdown.
+                if now >= next_startup_report:
+                    emit("heartbeat")
+                    next_startup_report = now + .5
             if baseline is not None:
-                if stats["underruns"] > last_underruns:
-                    events.extend([now] * min(3, stats["underruns"] - last_underruns))
-                    last_underruns = stats["underruns"]
-                events = [t for t in events if now - t <= 10]
                 if not args.test:
+                    # The native renderer fades through underruns and skips late
+                    # frames. Keep feeding it even if the output starves repeatedly.
                     faults = [label for key, label in (("overflows", "缓冲溢出"), ("inputDrops", "输入丢包"), ("clockErrors", "设备时间戳异常"))
                               if stats[key] > baseline[key]]
-                    if len(events) >= 3:
-                        faults.append("10 秒内发生三次以上输出欠载")
                     if faults:
                         emit("metrics", progress=1, metrics=evaluate(stats, baseline, durations, profile, verified, model))
                         raise RuntimeError("、".join(faults) + "，已停止，请检查设备或调整档位后重试")
@@ -473,9 +498,10 @@ def run_stream(args, native, config, commands, separator, model):
                     result = evaluate(stats, baseline, durations, profile, verified, model)
                     if rendered_seconds < TEST_SECONDS - RENDER_TOLERANCE_SECONDS:
                         result["passed"] = False
-                        emit("result", result=result, reason="播放设备未连续输出完整的测试音频")
-                    else:
-                        emit("result", result=result)
+                        if not (result["underruns"] or result["lateFrames"]):
+                            emit("result", result=result, reason="有效输出未覆盖完整的测试时长")
+                            return
+                    emit("result", result=result)
                     return
     finally:
         if meter_thread is not None:

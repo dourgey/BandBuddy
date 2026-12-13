@@ -74,7 +74,7 @@ struct Engine {
   double reserveSeconds = .04;
   unsigned rate = 48000;
   std::atomic<bool> stop{false}, opened{false}, failed{false};
-  std::atomic<unsigned> drops{0}, underruns{0}, overflows{0}, clockErrors{0};
+  std::atomic<unsigned> drops{0}, underruns{0}, deviceUnderruns{0}, overflows{0}, clockErrors{0};
   std::atomic<uint64_t> captured{0}, rendered{0}, generated{0}, lateFrames{0};
   std::atomic<double> latency{0}, maxLatency{0};
   std::string error;

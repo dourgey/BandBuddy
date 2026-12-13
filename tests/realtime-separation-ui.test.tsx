@@ -12,7 +12,7 @@ const onToast = vi.fn()
 beforeEach(() => {
   state = { phase: 'idle', config: { ...DEFAULT_REALTIME_CONFIG, source: 'virtual', output: 'speaker' }, testStatus: 'untested', message: '可直接开始', progress: 0, metrics: null, lastTest: null }
   api = {
-    state: vi.fn(async () => state), capabilities: vi.fn(async () => ({ supported: true, platform: 'win32', ready: true, device: 'cuda', devices: [
+    state: vi.fn(async () => state), capabilities: vi.fn(async () => ({ supported: true, platform: 'win32', ready: true, baseReady: true, device: 'cuda', devices: [
       { id: 'virtual', name: 'Virtual', input: true, output: true, kind: 'loopback' }, { id: 'speaker', name: 'Speaker', input: false, output: true, kind: 'device' }
     ] })),
     configure: vi.fn(async config => (state = { ...state, config, testStatus: 'untested' })),
@@ -29,6 +29,21 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.clearAllMocks() })
 describe('realtime page', () => {
+  it('offers the balanced short-hop queue only on S′ and falls back to smooth on Base', async () => {
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    const model = screen.getByLabelText('分轨模型')
+    expect(screen.queryByText('均衡')).toBeNull()
+    fireEvent.change(model, { target: { value: 'sprime-v2' } })
+    const balanced = await screen.findByRole('button', { name: /均衡.*400 ms/ })
+    expect(balanced.title).toContain('每块 80 ms')
+    fireEvent.click(balanced)
+    await waitFor(() => expect(balanced.getAttribute('aria-pressed')).toBe('true'))
+    fireEvent.change(model, { target: { value: 'base' } })
+    await waitFor(() => expect(screen.queryByText('均衡')).toBeNull())
+    expect(state.config.profile).toBe('smooth')
+  })
+
   it('switches model budgets and backends and offers testing before an optional import', async () => {
     const base = await api.capabilities()
     vi.mocked(api.capabilities).mockResolvedValue({ ...base, sprime: { engine: true, weights: false } })
@@ -157,7 +172,7 @@ describe('realtime page', () => {
     expect(state.config.channels.drums.solo).toBe(true)
   })
   it('refreshes devices after environment preparation without stopping or resetting the mixer', async () => {
-    vi.mocked(api.capabilities).mockResolvedValueOnce({ supported: true, platform: 'win32', ready: false, device: 'cpu', devices: [], error: '正在准备' })
+    vi.mocked(api.capabilities).mockResolvedValueOnce({ supported: true, platform: 'win32', ready: false, baseReady: false, device: 'cpu', devices: [], error: '正在准备' })
     const view = render(<RealtimeSeparation recording={false} runtimeReady={false} onToast={onToast} />)
     await screen.findByText('正在准备')
     fireEvent.click(screen.getByRole('button', { name: '鼓静音' }))
@@ -166,6 +181,33 @@ describe('realtime page', () => {
     expect(api.capabilities).toHaveBeenCalledTimes(2)
     expect(api.stop).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: '鼓静音' }).getAttribute('aria-pressed')).toBe('true')
+  })
+  it('keeps routes, preview and S′ available before the Base environment is ready', async () => {
+    vi.mocked(api.capabilities).mockResolvedValue({ ...await api.capabilities(), baseReady: false, sprime: { engine: true, weights: true } })
+    render(<RealtimeSeparation recording={false} runtimeReady={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    expect(screen.getByDisplayValue('Speaker')).toBeTruthy()
+    const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement
+    expect(button('试听来源').disabled).toBe(false)
+    expect(button('开始实时分轨').disabled).toBe(true)
+    expect(screen.getByText(/Base 分轨环境尚未就绪/)).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('分轨模型'), { target: { value: 'sprime-v2' } })
+    await waitFor(() => expect(button('开始实时分轨').disabled).toBe(false))
+    expect(button('运行性能测试').disabled).toBe(false)
+    expect(screen.queryByText(/Base 分轨环境尚未就绪/)).toBeNull()
+  })
+  it('keeps playing and reports repeated output underruns without a stop countdown', async () => {
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    act(() => notify({ ...state, phase: 'running', metrics: {
+      passed: false, p99Ms: 80, maxMs: 90, latencyMs: 500, signalVerified: true,
+      inputDrops: 0, underruns: 12, deviceUnderruns: 6, overflows: 0, clockErrors: 0
+    } }))
+    expect(screen.getByText(/12 次输出欠载.*播放设备欠载 6 次.*播放继续/)).toBeTruthy()
+    expect(screen.queryByText(/会停止本次播放/)).toBeNull()
+    expect(api.stop).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '停止' }))
+    await waitFor(() => expect(api.stop).toHaveBeenCalledOnce())
   })
   it('shows live peak levels by stem and clears the meters when playback stops', async () => {
     render(<RealtimeSeparation recording={false} onToast={onToast} />)

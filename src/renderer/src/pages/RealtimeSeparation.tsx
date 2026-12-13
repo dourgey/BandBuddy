@@ -7,6 +7,7 @@ import './realtime-separation.css'
 
 const profiles = [
   { key: 'smooth', name: '流畅', detail: '平衡分轨处理与播放延迟' },
+  { key: 'balanced', name: '均衡', detail: '使用低延迟档的处理块，增加播放缓冲，减少显卡繁忙时的断音' },
   { key: 'lowLatency', name: '低延迟', detail: '更快听到输出，需要更高算力' },
   { key: 'buffered', name: '缓冲播放', detail: '开始前预缓冲，适合跟听或练习' }
 ] as const
@@ -112,7 +113,7 @@ export default function RealtimeSeparation({ recording, runtimeReady, onToast }:
   }
   const setup = (target: 'routing' | 'driver' | 'permission' | 'macDriver'): void => { void api.openSetup(target).catch(error => onToast(String(error))) }
   const streaming = config.model === 'sprime-v2'
-  const limits = profileLimits(config.model)
+  const limits = profileLimits(config)
   const lastTest = state.lastTest?.config.model === config.model ? state.lastTest : null
   const metrics = state.metrics ?? lastTest?.metrics
   const importSprime = async (): Promise<void> => {
@@ -129,9 +130,9 @@ export default function RealtimeSeparation({ recording, runtimeReady, onToast }:
   const hasSource = inputs.some(d => d.id === config.source)
   const hasOutput = outputs.some(d => d.id === config.output)
   const canOpen = !!caps?.ready && !caps.error && !recording && hasSource && hasOutput && !locked
-  const canSeparate = canOpen && (!streaming || caps.sprime?.engine)
+  const canSeparate = canOpen && (streaming ? caps.sprime?.engine : caps.baseReady)
   const notRecommended = state.testStatus === 'notRecommended'
-  const highLatency = state.phase === 'running' && (state.metrics?.currentLatencyMs ?? 0) > limits[config.profile].limit
+  const highLatency = state.phase === 'running' && (state.metrics?.currentLatencyMs ?? 0) > limits.limit
   const monitoring = state.phase === 'monitoring'
   const live = state.phase === 'running' || state.phase === 'testing' || monitoring
   const status = recording ? '录音进行中，请先停止录音再测试或开始实时分轨。'
@@ -147,7 +148,8 @@ export default function RealtimeSeparation({ recording, runtimeReady, onToast }:
       <h1><AudioLines size={24} />实时分轨</h1>
       <div className="realtime-model">
         <label>分轨模型<select aria-label="分轨模型" disabled={locked} value={config.model}
-          onChange={e => configure({ model: e.target.value as RealtimeConfig['model'], backend: 'auto' })}>
+          onChange={e => configure({ model: e.target.value as RealtimeConfig['model'], backend: 'auto',
+            profile: config.profile === 'balanced' ? 'smooth' : config.profile })}>
           <option value="base">SubRoFormer Base · 高音质</option>
           <option value="sprime-v2">SubRoFormer S′ v2 · 原生流式</option>
         </select></label>
@@ -162,10 +164,14 @@ export default function RealtimeSeparation({ recording, runtimeReady, onToast }:
       </div>
       <div className="realtime-toolbar">
         <div className="realtime-profiles" role="group" aria-label="性能档位">
-          {profiles.map(({ key, name, detail }) => <button key={key} title={detail + '，每块 ' + limits[key].hop + ' ms，设备链路延迟上限 ' + limits[key].limit + ' ms'}
-            aria-pressed={config.profile === key} disabled={locked} onClick={() => configure({ profile: key })}>
-            <strong>{name}</strong><span>≤ {limits[key].limit} ms</span>
-          </button>)}
+          {profiles.map(({ key, name, detail }) => {
+            if (!streaming && key === 'balanced') return null
+            const { hop, limit } = profileLimits({ model: config.model, profile: key })
+            return <button key={key} title={detail + '，每块 ' + hop + ' ms，设备链路延迟上限 ' + limit + ' ms'}
+              aria-pressed={config.profile === key} disabled={locked} onClick={() => configure({ profile: key })}>
+              <strong>{name}</strong><span>≤ {limit} ms</span>
+            </button>
+          })}
         </div>
         <div className="realtime-actions">
           {!active && <button disabled={!canOpen} title="直接监听所选来源，检查播放器路由，无需加载分轨模型" onClick={() => { mix?.flush(); void act(() => api.monitor()) }}><Headphones size={15} />试听来源</button>}
@@ -199,6 +205,9 @@ export default function RealtimeSeparation({ recording, runtimeReady, onToast }:
         </div>
       </div>
       {caps?.error && <p className="realtime-warning" role="alert"><CircleAlert size={16} />{caps.error}</p>}
+      {!streaming && caps?.ready && !caps.baseReady && !active && <p className="realtime-note">
+        Base 分轨环境尚未就绪，可先试听来源{caps.sprime?.engine ? '或切换到 S′ v2' : ''}。请在设置中检查运行环境。
+      </p>}
       {streaming && caps?.ready && !active && (!caps.sprime?.engine
         ? <p className="realtime-warning" role="alert"><CircleAlert size={16} />此版本未安装 S′ v2 原生组件，可切回 Base 或直接试听来源。</p>
         : !caps.sprime.weights && <div className="realtime-note realtime-weights">
@@ -220,7 +229,9 @@ export default function RealtimeSeparation({ recording, runtimeReady, onToast }:
       </dl>}
       {!state.metrics && lastTest && <p className="realtime-note">本模型上次测试于 {new Date(lastTest.at).toLocaleString()}，当前配置的通过状态以上方提示为准。</p>}
       {highLatency && <p className="realtime-warning">当前延迟超过本档建议值，跟练时声音可能滞后。</p>}
-      {state.phase === 'running' && !!metrics?.underruns && <p className="realtime-warning" role="alert">已出现 {metrics.underruns} 次输出欠载，已做短淡化。10 秒内累计 3 次会停止本次播放。</p>}
+      {state.phase === 'running' && !!metrics?.underruns && <p className="realtime-warning">
+        已出现 {metrics.underruns} 次输出欠载{metrics.deviceUnderruns !== undefined && `，其中播放设备欠载 ${metrics.deviceUnderruns} 次`}。播放继续，音频恢复后自动接回。
+      </p>}
       {!!metrics?.lateFrames && <p className="realtime-warning">已跳过 {metrics.lateFrames.toLocaleString()} 帧迟到的音频，保持播放进度。</p>}
       {state.phase === 'starting' && config.profile === 'buffered' && <p className="realtime-note">正在预缓冲。请在来源设备上开始播放，分轨输出将在缓冲就绪后开始。</p>}
       <p className="realtime-note">离开页面或音频设备断开时自动停止。</p>

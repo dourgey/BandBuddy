@@ -131,7 +131,7 @@ struct Stream {
       // hardware sample cursor as well as the application queue.
       if (s.haveDeviceFrame && std::abs(stamp->mSampleTime - s.nextDeviceFrame) > 1) {
         if (s.input) ++e.drops;
-        else if (e.started) ++e.underruns;
+        else if (e.started) ++e.deviceUnderruns;
       }
       s.nextDeviceFrame = stamp->mSampleTime + frames;
       s.haveDeviceFrame = true;

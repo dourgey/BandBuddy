@@ -336,7 +336,9 @@ export class RuntimeManager {
     signal.throwIfAborted()
     registerDiagnosticRoots([settings.runtimeRoot, settings.modelRoot])
     const hardware = await hardwareSnapshot()
-    this.update({ hardware: { ...hardware } })
+    // runWorker includes the GPU in the health fingerprint. Use this scan's
+    // inventory on the very first probe as well as on subsequent checks.
+    this.update({ hardware: { ...hardware }, gpu })
     diagnostics.record({ component: 'compute', stage: 'hardware-inventory', result: hardware.probeError ? 'unknown' : 'passed', details: hardware })
     const displayProblems = hardware.devices.filter(device => device.kind === 'display' && device.problemCode)
     if (displayProblems.length || (!gpu && hardware.devices.some(device => /nvidia/i.test(`${device.name} ${device.manufacturer}`)))) {
@@ -659,6 +661,9 @@ export class RuntimeManager {
     const [gpu, vcRuntime] = process.platform === 'win32'
       ? await Promise.all([this.detectNvidia(), detectWindowsVcRuntime(runProcess)])
       : [null, null]
+    const hardware = await hardwareSnapshot()
+    signal.throwIfAborted()
+    this.update({ gpu, hardware: { ...hardware } })
     const probe = await this.runWorker(['probe', '--model-root', settings.modelRoot, '--self-test', '--device', process.platform === 'darwin' && process.arch === 'x64' ? 'cpu' : settings.preferredDevice], signal, 600_000, undefined, candidate)
     if (probe.code !== 0) throw new DiagnosticError(probe.failure?.code ?? 'SELF_TEST_FAILED', probe.error ?? 'SELF_TEST_FAILED', { diagnosticId: probe.diagnosticId }, probe.failure)
     const data = probe.result

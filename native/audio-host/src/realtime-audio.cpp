@@ -131,7 +131,7 @@ void run(Engine& e, const Json& c) {
     const bool timestampValid = status == S_OK && qpc != 0;
     if (!timestampValid) ++e.clockErrors;
     const double playedFrames = double(position) * e.rate / output.clockFrequency;
-    if (timestampValid && outputClock.observe(playedFrames, padding, e.started)) ++e.underruns;
+    if (timestampValid && outputClock.observe(playedFrames, padding, e.started)) ++e.deviceUnderruns;
     if (available) {
       BYTE* bytes; check(output.render->GetBuffer(available, &bytes)); auto* out = reinterpret_cast<float*>(bytes);
       // GetPosition already timestamps the sample at the speakers. Add
@@ -201,9 +201,11 @@ BB_EXPORT void bb_mix_levels(float* peaks) {
 BB_EXPORT const char* bb_stats() {
   if (!engine) { response = "{}"; return response.c_str(); }
   auto& e = *engine;
+  const auto deviceUnderruns = e.deviceUnderruns.load();
   response = Json({{"opened", e.opened.load()}, {"error", e.failed.load(std::memory_order_acquire) ? e.error : ""},
     {"captured", e.captured.load()}, {"rendered", e.rendered.load()}, {"generated", e.generated.load()},
-    {"inputDrops", e.drops.load()}, {"underruns", e.underruns.load()}, {"lateFrames", e.lateFrames.load()},
+    {"inputDrops", e.drops.load()}, {"underruns", e.underruns.load() + deviceUnderruns},
+    {"deviceUnderruns", deviceUnderruns}, {"lateFrames", e.lateFrames.load()},
     {"overflows", e.overflows.load()}, {"clockErrors", e.clockErrors.load()},
     {"inputFrames", e.input.size()}, {"outputFrames", e.output.size()}, {"latencyMs", e.latency.load()}, {"maxLatencyMs", e.maxLatency.load()}}).dump();
   return response.c_str();

@@ -19,12 +19,14 @@ def main():
     parser.add_argument('--model-root', required=True)
     parser.add_argument('--source-name', required=True)
     parser.add_argument('--output-name', required=True)
-    parser.add_argument('--profile', choices=['smooth', 'lowLatency', 'buffered'], default='smooth')
+    parser.add_argument('--profile', choices=['smooth', 'lowLatency', 'balanced', 'buffered'], default='smooth')
     parser.add_argument('--model', choices=['base', 'sprime-v2'], default='base')
     parser.add_argument('--device')
     parser.add_argument('--rate', type=int, choices=[44100, 48000], default=48000)
     parser.add_argument('--endurance-seconds', type=int, default=0)
     args = parser.parse_args()
+    if args.profile == 'balanced' and args.model != 'sprime-v2':
+        parser.error('--profile balanced requires --model sprime-v2')
     if not args.device:
         args.device = (('metal' if sys.platform == 'darwin' else 'vulkan') if args.model == 'sprime-v2'
                        else ('mps' if sys.platform == 'darwin' else 'cuda'))
@@ -66,6 +68,8 @@ def main():
     try:
         for line in child.stdout:
             event = json.loads(line)
+            if event['type'] == 'heartbeat':
+                continue
             if event['type'] == 'levels':
                 last_meter = time.monotonic()
                 if first_meter is None:
@@ -87,7 +91,8 @@ def main():
         code = child.wait(timeout=10)
         meter_hz = (meter_reports - 1) / (last_meter - first_meter) if meter_reports > 1 and last_meter > first_meter else 0
         print(json.dumps({'exitCode': code, 'runningSeconds': time.monotonic()-started if started else 0,
-                          'meterReports': meter_reports, 'meterHz': round(meter_hz, 2), 'lastMetrics': last_metrics}), flush=True)
+                          'meterReports': meter_reports, 'meterHz': round(meter_hz, 2),
+                          'lastMetrics': result if result is not None else last_metrics}), flush=True)
         if code:
             return code
         if args.endurance_seconds:

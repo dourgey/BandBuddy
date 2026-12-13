@@ -10,11 +10,26 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from realtime_worker import FrameQueue, evaluate, probe_signal, verify_probe, STEMS, Separator, DriftController, report_levels, monitor_source, run
 from realtime_sprime import FILENAME, StreamingSeparator
-from realtime_worker import StreamingStemResampler
+from realtime_worker import StreamingStemResampler, streaming_reserve
 
 
 class RealtimeWorkerTests(unittest.TestCase):
-    def _run_with_device_clock(self, *, lag=0, silence=False, playback=False):
+    def test_vulkan_smooth_reserve_uses_full_step_budget_without_extending_other_modes(self):
+        def reserve(steps, profile="smooth", device="vulkan"):
+            return streaming_reserve(profile, device, steps)
+
+        self.assertAlmostEqual(reserve([.027] * 10), .110)
+        self.assertAlmostEqual(reserve([.04, .04, .24]), .100)
+        self.assertAlmostEqual(reserve([.080] * 10), .070)
+        self.assertAlmostEqual(reserve([]), .070)
+        self.assertAlmostEqual(reserve([.025], device="metal"), .070)
+        self.assertAlmostEqual(reserve([.025], device="cpu"), .070)
+        self.assertAlmostEqual(reserve([.025], profile="lowLatency"), .020)
+        self.assertAlmostEqual(reserve([.025], profile="balanced"), .085)
+        self.assertAlmostEqual(reserve([.025], profile="buffered"), .240)
+
+    def _run_with_device_clock(self, *, lag=0, late_frames=0, silence=False, playback=False, never_steady=False,
+                               underruns=0):
         # One snapshot per half second. The render cursor reaches steady state
         # after 2 s, independently of model warmup and source verification.
         rate, hop = 48000, 7680
@@ -22,8 +37,8 @@ class RealtimeWorkerTests(unittest.TestCase):
         model.step.return_value = np.zeros((hop, 8), np.float32)
         commands = queue.Queue()
         signal = np.zeros(rate, np.float32) if silence else probe_signal(rate)
-        data = np.tile(np.column_stack((signal, signal)), (4, 1))
-        clock = [0, 1, 6, 7] + [7 + i / 2 for i in range(25)]
+        data = np.tile(np.column_stack((signal, signal)), (10 if never_steady else 4, 1))
+        clock = [0, 1, 6, 7] + [7 + i / 2 for i in range(62 if never_steady else 25)]
 
         def read():
             index = native.read.call_count - 1
@@ -34,8 +49,11 @@ class RealtimeWorkerTests(unittest.TestCase):
 
         def stats(*args):
             index = native.read.call_count
-            rendered = (index + 1) * rate // 2 - (lag if index >= 24 else 0)
-            return dict(rendered=rendered, outputFrames=3200, underruns=0, overflows=0, inputDrops=0,
+            rendered = 0 if never_steady else (index + 1) * rate // 2 - (lag if index >= 24 else 0)
+            # Alternate device and producer underruns after startup, then recover.
+            gaps = min(underruns, max(0, index - 5))
+            return dict(rendered=rendered, outputFrames=3200, underruns=gaps + int(index >= 24 and late_frames > 0),
+                        deviceUnderruns=gaps // 2, lateFrames=late_frames if index >= 24 else 0, overflows=0, inputDrops=0,
                         clockErrors=0, latencyMs=600 if playback else 300, maxLatencyMs=600 if playback else 300)
 
         native.read.side_effect = read
@@ -55,7 +73,22 @@ class RealtimeWorkerTests(unittest.TestCase):
         self.assertTrue(result[0]["result"]["passed"])
         result, _ = self._run_with_device_clock(lag=9600)
         self.assertFalse(result[0]["result"]["passed"])
-        self.assertIn("未连续输出", result[0]["reason"])
+        self.assertIn("有效输出", result[0]["reason"])
+        result, _ = self._run_with_device_clock(lag=9600, late_frames=9600)
+        self.assertFalse(result[0]["result"]["passed"])
+        self.assertEqual(result[0]["result"]["lateFrames"], 9600)
+        self.assertEqual(result[0]["result"]["deviceUnderruns"], 0)
+        self.assertNotIn("reason", result[0])
+
+    def test_unstable_startup_returns_available_metrics_without_starting_countdown(self):
+        result, progress = self._run_with_device_clock(never_steady=True, late_frames=8000)
+        self.assertEqual(progress, [])
+        self.assertEqual(len(result), 1)
+        self.assertFalse(result[0]["result"]["passed"])
+        self.assertTrue(result[0]["result"]["signalVerified"])
+        self.assertGreater(result[0]["result"]["p99Ms"], 0)
+        self.assertEqual(result[0]["result"]["lateFrames"], 8000)
+        self.assertIn("未能进入稳定播放", result[0]["reason"])
 
     def test_unverified_probe_returns_negative_recommendation_without_measuring(self):
         result, progress = self._run_with_device_clock(silence=True)
@@ -68,6 +101,16 @@ class RealtimeWorkerTests(unittest.TestCase):
         result, progress = self._run_with_device_clock(silence=True, playback=True)
         self.assertEqual(result, [])
         self.assertEqual(len(progress), 21)
+
+    def test_repeated_output_underruns_allow_playback_but_fail_qualification(self):
+        result, progress = self._run_with_device_clock(playback=True, underruns=12)
+        self.assertEqual(result, [])
+        self.assertEqual(len(progress), 21)  # Playback continues to the explicit stop.
+        result, _ = self._run_with_device_clock(underruns=12)
+        metrics = result[0]["result"]
+        self.assertFalse(metrics["passed"])
+        self.assertEqual(metrics["underruns"], 12)
+        self.assertEqual(metrics["deviceUnderruns"], 6)
 
     def test_sprime_44100_blocks_follow_the_model_clock_without_seams(self):
         import soxr
@@ -130,7 +173,9 @@ class RealtimeWorkerTests(unittest.TestCase):
         np.testing.assert_array_equal(timestamps, times[:size])
 
     def test_sprime_deadlines_are_for_the_actual_inference_step(self):
-        for profile, hop, delay in (("lowLatency", 80, 300), ("smooth", 160, 500), ("buffered", 240, 850)):
+        with self.assertRaisesRegex(ValueError, "Base"):
+            evaluate({}, {}, [1], "balanced", True, "base")
+        for profile, hop, delay in (("lowLatency", 80, 300), ("balanced", 80, 400), ("smooth", 160, 500), ("buffered", 240, 850)):
             def passes(durations, latency=delay):
                 return evaluate(dict(maxLatencyMs=latency), {}, durations, profile, True, "sprime-v2")["passed"]
             self.assertTrue(passes([hop * .8] * 200 + [hop]))
@@ -140,7 +185,7 @@ class RealtimeWorkerTests(unittest.TestCase):
 
     def test_route_preview_keeps_device_samples_and_reports_input_even_with_master_muted(self):
         from unittest.mock import Mock
-        for rate in (44100, 48000):
+        for rate, underruns in ((44100, 0), (48000, 12)):
             native = Mock()
             native.samples = np.zeros((480, 2), np.float32)
             source = native.samples.copy()
@@ -148,7 +193,7 @@ class RealtimeWorkerTests(unittest.TestCase):
             stamps = np.arange(len(source)) / rate
             native.read.side_effect = [(native.samples, stamps), (source, stamps)]
             native.command.return_value = dict(outputFrames=0, rendered=500, inputDrops=0,
-                                               overflows=0, clockErrors=0, underruns=0)
+                                               overflows=0, clockErrors=0, underruns=underruns)
             commands = queue.Queue()
             commands.mix = dict(channels={}, master=dict(gain=0, mute=True), original=True)
             commands.empty = Mock(side_effect=[True, True, False])
@@ -200,7 +245,7 @@ class RealtimeWorkerTests(unittest.TestCase):
 
     def test_clock_drift_remains_bounded_for_fifteen_minutes(self):
         for rate in (44100, 48000):
-            for hop, reserve in ((.06, .04), (.32, .04), (.5, .24), (.08, .020), (.16, .070), (.24, .24)):
+            for hop, reserve in ((.06, .04), (.32, .04), (.5, .24), (.08, .020), (.08, .085), (.16, .070), (.16, .110), (.24, .24)):
                 frames = round(rate * hop)
                 for ppm in (-1000, 0, 1000):
                     controller = DriftController(rate)

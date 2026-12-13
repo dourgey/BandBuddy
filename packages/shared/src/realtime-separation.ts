@@ -18,11 +18,14 @@ const baseLimits = {
 } as const
 const streamingLimits = {
   lowLatency: { hop: 80, limit: 300 },
+  balanced: { hop: 80, limit: 400 },
   smooth: { hop: 160, limit: 500 },
   buffered: { hop: 240, limit: 850 }
 } as const
-export function profileLimits(model: RealtimeConfig['model']) {
-  return model === 'sprime-v2' ? streamingLimits : baseLimits
+export function profileLimits({ model, profile }: Pick<RealtimeConfig, 'model' | 'profile'>) {
+  if (model === 'sprime-v2') return streamingLimits[profile]
+  if (profile === 'balanced') throw new Error('均衡档仅适用于 S′ v2')
+  return baseLimits[profile]
 }
 
 const eq = z.number().min(-12).max(12)
@@ -53,10 +56,11 @@ export const realtimeConfigSchema = mixerSettings.extend({
   source: z.string().max(1024), output: z.string().max(1024),
   rate: z.union([z.literal(44100), z.literal(48000)]),
   model: z.enum(['base', 'sprime-v2']).default('base'),
-  profile: z.enum(['smooth', 'lowLatency', 'buffered']), backend: z.enum(['auto', 'cpu', 'cuda', 'mps', 'vulkan', 'metal'])
+  profile: z.enum(['smooth', 'lowLatency', 'balanced', 'buffered']), backend: z.enum(['auto', 'cpu', 'cuda', 'mps', 'vulkan', 'metal'])
 }).refine(({ model, backend }) => backend === 'auto' || backend === 'cpu' ||
   (model === 'sprime-v2' ? backend === 'vulkan' || backend === 'metal' : backend === 'cuda' || backend === 'mps'),
 { message: '计算后端与分轨模型不匹配' })
+  .refine(({ model, profile }) => model === 'sprime-v2' || profile !== 'balanced', { message: '均衡档仅适用于 S′ v2' })
 export type RealtimeConfig = z.infer<typeof realtimeConfigSchema>
 export type RealtimeMix = z.infer<typeof realtimeMixSchema>
 export interface RealtimeDevice { id: string; name: string; input: boolean; output: boolean; kind: 'loopback' | 'tap' | 'device'; rate?: number }
@@ -68,6 +72,7 @@ export const realtimeMetricsSchema = z.object({
   signalVerified: z.boolean(),
   lateFrames: z.number().int().nonnegative().optional(),
   inputDrops: z.number().int().nonnegative(), underruns: z.number().int().nonnegative(),
+  deviceUnderruns: z.number().int().nonnegative().optional(),
   overflows: z.number().int().nonnegative(), clockErrors: z.number().int().nonnegative()
 })
 export type RealtimeMetrics = z.infer<typeof realtimeMetricsSchema>
@@ -79,6 +84,7 @@ export interface RealtimeState {
 }
 export interface RealtimeCapabilities {
   supported: boolean; platform: string; ready: boolean; device: string; devices: RealtimeDevice[]; error?: string
+  baseReady: boolean
   sprime?: { engine: boolean; weights: boolean }
 }
 export interface RealtimeSeparationApi {
@@ -98,7 +104,7 @@ export interface RealtimeSeparationApi {
 export const DEFAULT_REALTIME_CONFIG: RealtimeConfig = { source: '', output: '', rate: 48000, model: 'base', profile: 'smooth', backend: 'auto', channels: defaultChannels, master: defaultMaster }
 
 export function realtimePassed(config: RealtimeConfig, metrics: RealtimeMetrics): boolean {
-  const { hop, limit } = profileLimits(config.model)[config.profile]
+  const { hop, limit } = profileLimits(config)
   return metrics.passed && metrics.signalVerified && metrics.p99Ms > 0 && metrics.p99Ms <= hop * .8 && metrics.maxMs >= metrics.p99Ms && metrics.maxMs <= hop
     && metrics.latencyMs > 0 && metrics.latencyMs <= limit
     && metrics.inputDrops === 0 && metrics.underruns === 0 && !metrics.lateFrames && metrics.overflows === 0 && metrics.clockErrors === 0

@@ -63,7 +63,7 @@ export function installFixtureBridge(): void {
   let realtime: RealtimeState = { phase: 'idle', config: DEFAULT_REALTIME_CONFIG, testStatus: 'untested', message: '浏览器预览，请在桌面软件中测试音频设备', progress: 0, metrics: null, lastTest: null }
   const api: BandBuddyApi = {
     realtimeSeparation: {
-      capabilities: async () => ({ supported: true, platform: 'win32', ready: false, device: 'cpu', devices: [], error: '请在桌面软件中配置音频设备' }),
+      capabilities: async () => ({ supported: true, platform: 'win32', ready: false, baseReady: false, device: 'cpu', devices: [], error: '请在桌面软件中配置音频设备' }),
       state: async () => realtime, configure: async config => (realtime = { ...realtime, config }),
       importSprime: async () => false,
       monitor: async () => { throw new Error('请使用桌面软件试听来源') },

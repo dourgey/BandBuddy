@@ -19,9 +19,9 @@ vi.mock('../src/main/artifact-download.js', () => ({ artifactValid: async (file:
 const devices = [{ id: 'source', name: 'virtual', kind: 'loopback', input: true, output: true }, { id: 'sink', name: 'speaker', kind: 'device', input: false, output: true }]
 const metrics: RealtimeMetrics = { passed: true, signalVerified: true, p99Ms: 50, maxMs: 70, latencyMs: 500, inputDrops: 0, underruns: 0, overflows: 0, clockErrors: 0 }
 let sqlite: DatabaseSync, service: RealtimeSeparationService, child: EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough }
-let busy = false, job = false
+let busy = false, job = false, baseReady = true
 beforeEach(() => {
-  busy = false; job = false; sqlite = new DatabaseSync(':memory:')
+  busy = false; job = false; baseReady = true; sqlite = new DatabaseSync(':memory:')
   mocks.run.mockResolvedValue({ code: 0, stdout: JSON.stringify({ type: 'devices', devices }) })
   mocks.spawn.mockImplementation((_command, _args, options) => {
     child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough() })
@@ -31,7 +31,7 @@ beforeEach(() => {
   })
   service = new RealtimeSeparationService({ audioHostExecutable: () => '/native/host' } as AppPaths,
     { sqlite, getSettings: () => ({ modelRoot: '/models' }) } as unknown as BandBuddyDatabase,
-    { getInfo: () => ({ status: 'ready', selectedDevice: 'cuda', torchVersion: 'test' }), onChange: vi.fn(), workerScript: () => '/worker/worker.py', pythonExecutable: () => '/python' } as unknown as RuntimeManager,
+    { getInfo: () => ({ status: baseReady ? 'ready' : 'missing', selectedDevice: 'cuda', torchVersion: baseReady ? 'test' : null }), onChange: vi.fn(), workerScript: () => '/worker/worker.py', pythonExecutable: () => '/python' } as unknown as RuntimeManager,
     onChanged, () => busy, () => job, vi.fn(), onLevels)
   service.configure({ ...DEFAULT_REALTIME_CONFIG, source: 'source', output: 'sink' })
 })
@@ -57,6 +57,23 @@ async function testSuccess(): Promise<void> {
   await vi.waitFor(() => expect(service.active).toBe(false))
 }
 describe('realtime recommendations and lifecycle', () => {
+  it('scans devices, previews and starts S′ while the offline self-test is missing', async () => {
+    baseReady = false
+    expect(await service.capabilities()).toMatchObject({ ready: true, baseReady: false, devices })
+    await service.begin(false)
+    await vi.waitFor(() => expect(service.active).toBe(false))
+    expect(service.state().message).toContain('Base 分轨环境尚未就绪')
+    expect(mocks.spawn).not.toHaveBeenCalled()
+    await service.monitor()
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce())
+    expect(mocks.spawn.mock.calls[0]![1]).toContain('--monitor')
+    await service.stop()
+    service.configure({ ...service.state().config, model: 'sprime-v2' })
+    await testSuccess()
+    baseReady = true
+    await service.capabilities()
+    expect(service.state().testStatus).toBe('passed')
+  })
   it('keeps legacy settings on Base and qualifies the native model independently of Torch', async () => {
     const { model, ...old } = service.state().config
     expect(realtimeConfigSchema.parse(old).model).toBe('base')
@@ -88,7 +105,8 @@ describe('realtime recommendations and lifecycle', () => {
     expect(mocks.download).toHaveBeenCalledTimes(2)
   })
   it('checks the S′ hop and latency budgets independently for each tier', () => {
-    for (const [profile, hop, limit] of [['lowLatency', 80, 300], ['smooth', 160, 500], ['buffered', 240, 850]] as const) {
+    expect(realtimeConfigSchema.safeParse({ ...DEFAULT_REALTIME_CONFIG, profile: 'balanced' }).success).toBe(false)
+    for (const [profile, hop, limit] of [['lowLatency', 80, 300], ['balanced', 80, 400], ['smooth', 160, 500], ['buffered', 240, 850]] as const) {
       const config = realtimeConfigSchema.parse({ ...DEFAULT_REALTIME_CONFIG, model: 'sprime-v2', profile })
       const boundary = { ...metrics, p99Ms: hop * .8, maxMs: hop, latencyMs: limit }
       expect(realtimePassed(config, boundary)).toBe(true)
@@ -136,6 +154,8 @@ describe('realtime recommendations and lifecycle', () => {
   })
   it.each([
     [{ ...metrics, passed: false, underruns: 1 }, '输出出现欠载'],
+    [{ ...metrics, passed: false, underruns: 1, deviceUnderruns: 0 }, '分轨音频未及时供给'],
+    [{ ...metrics, passed: false, underruns: 1, deviceUnderruns: 1 }, '播放设备输出缓冲欠载'],
     [{ ...metrics, passed: false, signalVerified: false }, '未识别到测试音'],
     [{ ...metrics, latencyMs: 1150 }, '设备链路延迟不达标']
   ] as const)('advises against a failed setup without blocking playback for %s', async (result, reason) => {

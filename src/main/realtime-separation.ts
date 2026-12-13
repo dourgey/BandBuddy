@@ -99,21 +99,29 @@ export class RealtimeSeparationService {
     ]
     const files = [this.runtime.pythonExecutable(), this.native(), this.script(), path.join(workerRoot, 'realtime_model.py'),
       path.join(workerRoot, 'realtime_sprime.py'), ...modelFiles]
-    return createHash('sha256').update(JSON.stringify([config, this.backend(), this.topology, this.runtime.getInfo().torchVersion,
+    const torchVersion = config.model === 'base' ? this.runtime.getInfo().torchVersion : null
+    return createHash('sha256').update(JSON.stringify([config, this.backend(), this.topology, torchVersion,
       files.map(file => { try { const s = statSync(file); return [file, s.size, s.mtimeMs] } catch { return [file, 'missing'] } })])).digest('hex')
   }
   async capabilities(preflight = false): Promise<RealtimeCapabilities> {
     const supported = process.platform === 'win32' || process.platform === 'darwin'
-    const ready = supported && this.runtime.getInfo().status === 'ready' && existsSync(this.native())
-    const result: RealtimeCapabilities = { supported, platform: process.platform, ready, device: this.runtime.getInfo().selectedDevice, devices: [],
+    // Device discovery, monitoring and the native S′ engine do not import
+    // Torch or use the offline model bundle checked by RuntimeManager.
+    const runtime = this.runtime.getInfo()
+    const python = this.runtime.pythonExecutable()
+    const result: RealtimeCapabilities = { supported, platform: process.platform, ready: false, baseReady: runtime.status === 'ready',
+      device: runtime.selectedDevice, devices: [],
       sprime: { engine: existsSync(this.streamLibrary()), weights: this.streamInstalled() } }
-    if (!ready) return { ...result, error: '请先在设置中准备分轨运行环境，并确认原生音频组件已安装' }
+    if (!supported) return { ...result, error: '当前系统不支持实时音频采集' }
+    if (!existsSync(python)) return { ...result, error: '未找到音频工作进程所需的 Python，请在设置中准备分轨运行环境' }
+    if (!existsSync(this.script()) || !existsSync(this.native())) return { ...result, error: '缺少实时音频组件，请检查应用安装是否完整' }
     try {
-      const probe = await runProcess(this.runtime.pythonExecutable(), [this.script(), '--native', this.native(), '--devices'], { env: this.environment(), signal: this.controller?.signal, timeoutMs: 15000, maxOutputChars: 64000 })
+      const probe = await runProcess(python, [this.script(), '--native', this.native(), '--devices'], { env: this.environment(), signal: this.controller?.signal, timeoutMs: 15000, maxOutputChars: 64000 })
       if (probe.code !== 0) throw new Error('音频设备查询失败')
       const event = probe.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)).find(value => value.type === 'devices')
       if (!event || !Array.isArray(event.devices)) throw new Error('音频设备查询没有返回结果')
       result.devices = event.devices as RealtimeDevice[]
+      result.ready = true
       const topology = JSON.stringify(result.devices)
       if (this.topology && topology !== this.topology && !preflight) await this.invalidate('音频设备已变化，请确认来源和输出设备')
       this.topology = topology
@@ -182,6 +190,7 @@ export class RealtimeSeparationService {
     const config = this.snapshot.config
     if (!caps.devices.some(d => d.id === config.source && d.input) || !caps.devices.some(d => d.id === config.output && d.output)) throw new Error('所选音频设备已断开')
     if (this.audioBusy()) throw new Error('录音或乐器监听正在使用音频设备')
+    if (!monitor && config.model === 'base' && !caps.baseReady) throw new Error('Base 分轨环境尚未就绪，请在设置中检查运行环境或切换到 S′ v2')
     if (!monitor && config.model === 'sprime-v2' && !caps.sprime?.engine) throw new Error('当前版本缺少 S′ v2 原生组件，请选择 Base')
     if (!monitor) {
       const { modelRoot, network } = this.db.getSettings()
@@ -226,11 +235,14 @@ export class RealtimeSeparationService {
           resultReceived = true
           const current = fingerprint === this.fingerprint()
           const passed = realtimePassed(config, metrics) && current
-          const { hop, limit } = profileLimits(config.model)[config.profile]
+          const { hop, limit } = profileLimits(config)
+          const queueStarved = metrics.underruns > (metrics.deviceUnderruns ?? 0)
           const reasons = !metrics.signalVerified ? (event.reason || '未识别到测试音') : [
             typeof event.reason === 'string' && event.reason,
             metrics.clockErrors > 0 && '音频时间戳异常',
-            metrics.inputDrops + metrics.overflows > 0 && '音频缓冲丢包', metrics.underruns > 0 && '输出出现欠载',
+            metrics.inputDrops + metrics.overflows > 0 && '音频缓冲丢包',
+            queueStarved && (metrics.deviceUnderruns === undefined ? '输出出现欠载' : '分轨音频未及时供给'),
+            !!metrics.deviceUnderruns && '播放设备输出缓冲欠载',
             !!metrics.lateFrames && '分轨结果迟到',
             metrics.p99Ms > hop * .8 && '处理余量不足', metrics.maxMs > hop && '单块处理超过时限',
             (metrics.latencyMs <= 0 || metrics.latencyMs > limit) && '设备链路延迟不达标'
