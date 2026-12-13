@@ -1,0 +1,27 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b0907;
+  --fg: #fff9ed;
+  --muted: #cec2ae;
+  --surface: #211c16;
+  --line: #51473b;
+  --accent: #ffd36a;
+  --accent-ink: #0b0907;
+  --sans: system-ui, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --serif: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fcf8ef;
+  --fg: #211b13;
+  --muted: #635748;
+  --surface: #f4ecdb;
+  --line: #d1c6b3;
+  --accent: #925606;
+  --accent-ink: #fff;
+}
+
+.theme-toggle .moon,
+[data-theme="light"] .theme-toggle .sun { display: none; }
+[data-theme="light"] .theme-toggle .moon { display: block; }

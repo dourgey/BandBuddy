@@ -1,6 +1,6 @@
 # 吉他模型
 
-网站直接加载 [lp.glb](../../site/tools/guitar/models/lp.glb) 与 [tele.glb](../../site/tools/guitar/models/tele.glb)。两个文件均内嵌材质和贴图，部署网站无需安装 Blender。
+网站直接加载 [lp.glb](../../site/guitar/models/lp.glb) 与 [tele.glb](../../site/guitar/models/tele.glb)。两个文件均内嵌材质和贴图，部署网站无需安装 Blender。
 
 | 模型 | 弦长 | 三角面 | 材质 | 造型 |
 | --- | ---: | ---: | ---: | --- |
@@ -46,5 +46,5 @@ python scripts/guitar-models/surfaces.py lp
 
 - `shapes.py` 定义轮廓、品位和配件坐标。`surfaces.py` 生成临时贴图和面板三角网格，再调用 Blender 中的 `build.py` 建模并按材质合并网格。
 - 坐标以毫米计，保留 Blender 轴向。上弦枕处 X 为 0，琴桥处 X 为弦长 L。高音 E 弦位于 +Y，指板朝向 +Z。22 个品丝的位置按 `x = L * (1 - 2 ** (-fret / 12))` 计算。
-- 琴弦在上弦枕和琴桥处的总弦距分别为 35 和 52 mm，高度为 1.7 和 4 mm。GLB 只保存弦钮到上弦枕、琴桥到尾端的固定弦段。[浏览器渲染器](../../site/tools/guitar/guitar3d.js) 根据乐谱实时生成并驱动中间的六根弦。
+- 琴弦在上弦枕和琴桥处的总弦距分别为 35 和 52 mm，高度为 1.7 和 4 mm。GLB 只保存弦钮到上弦枕、琴桥到尾端的固定弦段。[浏览器渲染器](../../site/guitar/guitar3d.js) 根据乐谱实时生成并驱动中间的六根弦。
 - Blender 源文件和预览图包含六根静止的琴弦。从源文件手动导出网页模型时隐藏并排除 `Open strings (preview)`，以免和动态琴弦重叠。用脚本生成时会自动排除。

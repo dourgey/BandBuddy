@@ -716,7 +716,7 @@ peghead()
 les_paul() if lp else telecaster()
 for batch in batches:
     batch.realize()
-out = here.parents[1] / "site" / "tools" / "guitar" / "models"
+out = here.parents[1] / "site" / "guitar" / "models"
 out.mkdir(parents=True, exist_ok=True)
 bpy.ops.export_scene.gltf(
     filepath=str(out / (model + ".glb")),

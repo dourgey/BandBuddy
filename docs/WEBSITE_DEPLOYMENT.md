@@ -11,7 +11,7 @@
 - GoDaddy：A `@` → `47.80.22.102`，`tool` 同样指向 `47.80.22.102`，两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
 - Nginx：复用现有 Docker 容器 `nginx`，保留其余站点。
 - 网站版本目录：`/home/admin/apps/nginx/bandbuddy/releases/<UTC 时间戳>/`。
-- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261213T184053Z-guitar-514ec975c379`。
+- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261213T185639Z-toolbox-a9fbcacb967c`。
 - 站点配置：`/home/admin/apps/nginx/conf.d/bandbuddy.cn.conf`；仓库模板：`deploy/website/bandbuddy.cn.conf`。
 - 容器网站目录：`/usr/share/nginx/html/bandbuddy/current`。
 - 主机 `/etc/letsencrypt` 挂载为容器 `/etc/nginx/ssl/host-letsencrypt`。不要使用旧主机的容器证书路径。
@@ -21,7 +21,7 @@
 
 主站导航的「工具箱」指向独立的 HTTPS 子域。只更新主站时，请保留子域的 Nginx 配置和版本目录。
 
-桌面导航和手机菜单均提供吉他谱可视化入口。工具、两款 3D 模型和伴奏音色库随主站发布。[吉他谱可视化](https://bandbuddy.cn/tools/guitar.html)
+吉他谱可视化随工具箱发布。主站原有链接由 Nginx 转到工具箱内的页面。[吉他谱可视化](https://tool.bandbuddy.cn/guitar/)
 
 本地预览：
 
@@ -32,7 +32,7 @@ python -m http.server 8766 --bind 127.0.0.1 --directory site
 检查桌面与手机的逐屏切换、明暗模式、粒子动画、下载链接、隐私弹窗和 Wiki 搜索。只打包公开文件：
 
 ```powershell
-tar -czf bandbuddy-site.tar.gz -C site index.html wiki.html privacy.html main.js home.js theme.js wiki.js wiki.css privacy.js styles.css home.css robots.txt sitemap.xml assets tools/guitar.html tools/guitar
+tar -czf bandbuddy-site.tar.gz -C site index.html wiki.html privacy.html main.js home.js theme.js appearance.css wiki.js wiki.css privacy.js styles.css home.css robots.txt sitemap.xml assets
 scp -i <本机私钥路径> bandbuddy-site.tar.gz ubuntu@47.80.22.102:/home/ubuntu/
 ```
 
@@ -49,10 +49,7 @@ find "$site/releases/$release" -type d -exec chmod 755 {} +
 find "$site/releases/$release" -type f -exec chmod 644 {} +
 test -s "$site/releases/$release/home.css"
 test -s "$site/releases/$release/home.js"
-test -s "$site/releases/$release/tools/guitar.html"
-test -s "$site/releases/$release/tools/guitar/models/lp.glb"
-test -s "$site/releases/$release/tools/guitar/models/tele.glb"
-test -s "$site/releases/$release/tools/guitar/vendor/sonivox.sf2"
+test -s "$site/releases/$release/appearance.css"
 grep -Fq 'https://tool.bandbuddy.cn/' "$site/releases/$release/index.html"
 ln -s "releases/$release" "$site/current.next"
 mv -Tf "$site/current.next" "$site/current"

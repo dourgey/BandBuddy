@@ -1,17 +1,5 @@
 (() => {
   const root = document.documentElement;
-  const themeButtons = document.querySelectorAll('.theme-toggle');
-  function reflectTheme() {
-    const dark = root.dataset.theme !== 'light';
-    themeButtons.forEach(button => { button.setAttribute('aria-label', dark ? '切换到浅色模式' : '切换到深色模式'); button.title = button.getAttribute('aria-label'); });
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
-  }
-  reflectTheme();
-  themeButtons.forEach(button => button.addEventListener('click', () => {
-    root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light';
-    try { localStorage.setItem('bandbuddy-theme', root.dataset.theme); } catch { /* optional */ }
-    reflectTheme();
-  }));
   const menuButton = document.querySelector('.menu-toggle');
   const mobileNav = document.querySelector('#mobile-nav');
   function closeMenu() { if (!menuButton || !mobileNav) return; mobileNav.hidden = true; menuButton.setAttribute('aria-expanded', 'false'); menuButton.setAttribute('aria-label', '打开导航'); }

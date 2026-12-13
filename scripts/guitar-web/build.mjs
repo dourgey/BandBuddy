@@ -4,7 +4,7 @@ import { copyFile, mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const dir = fileURLToPath(new URL('.', import.meta.url))
-const vendor = fileURLToPath(new URL('../../site/tools/guitar/vendor/', import.meta.url))
+const vendor = fileURLToPath(new URL('../../site/guitar/vendor/', import.meta.url))
 await mkdir(vendor, { recursive: true })
 const copy = (src, name) => copyFile(dir + 'node_modules/' + src, vendor + name)
 for (const pkg of ['three', 'lucide', '@coderline/alphatab']) {

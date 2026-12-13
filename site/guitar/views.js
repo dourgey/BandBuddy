@@ -1,7 +1,20 @@
 import { clamp, pitch, bendAt, fretAt, progress } from './music.js'
 
-const gold = '#ffce60', white = '#f5f6f7', mint = '#83e4da'
-const font = (size, weight = 500) => weight + ' ' + size + 'px "Segoe UI", "Microsoft YaHei", sans-serif'
+const gold = '#ffd36a', white = '#fff9ed', mint = '#91dfd3'
+const font = (size, weight = 500) => weight + ' ' + size + 'px system-ui, "Microsoft YaHei", sans-serif'
+
+function readScoreColors() {
+  const style = getComputedStyle(document.documentElement)
+  const color = name => style.getPropertyValue(name).trim()
+  return {
+    accent: color('--accent'), accentInk: color('--accent-ink'), text: color('--fg'),
+    muted: color('--muted'), guide: color('--mint'), line: color('--line'),
+    background: color('--notation'), staff: color('--staff'), preview: color('--note-preview'),
+  }
+}
+
+let scoreColors = readScoreColors()
+document.addEventListener('bandbuddy-theme-change', () => { scoreColors = readScoreColors() })
 
 function prepare(canvas) {
   const ratio = Math.min(devicePixelRatio, 2)
@@ -56,6 +69,7 @@ function arc(ctx, x, y, dx, dy, color, arrow = false) {
 export function drawCurve(canvas, note, time) {
   const { ctx, w, h } = prepare(canvas)
   if (w < 10) return
+  const { accent, background, staff } = scoreColors
   const y = n => h * .8 - n * h * .6
   const x = p => 5 + (w - 10) * p
   const p = progress(note, time)
@@ -65,17 +79,17 @@ export function drawCurve(canvas, note, time) {
   const span = Math.max(.5, Math.max(...samples) - low)
   const height = n => y((n - low) / span)
   ctx.setLineDash([3, 4])
-  line(ctx, '#8e7a43', 1, x(0), height(0), x(1), height(0))
+  line(ctx, staff, 1, x(0), height(0), x(1), height(0))
   ctx.setLineDash([])
   ctx.beginPath()
   samples.forEach((n, i) => ctx.lineTo(x(i / 64), height(n)))
-  ctx.strokeStyle = gold
+  ctx.strokeStyle = accent
   ctx.lineWidth = 2
   ctx.stroke()
-  dot(ctx, x(1), height(samples.at(-1)), 3.4, '#151a20', gold)
-  ctx.shadowColor = gold
+  dot(ctx, x(1), height(samples.at(-1)), 3.4, background, accent)
+  ctx.shadowColor = accent
   ctx.shadowBlur = 6
-  dot(ctx, x(p), height(delta(time)), 3.5, gold)
+  dot(ctx, x(p), height(delta(time)), 3.5, accent)
   ctx.shadowBlur = 0
 }
 
@@ -113,16 +127,16 @@ export function createGrid(canvas) {
       if (cx < gutter - step || cx > right + step) continue
       const highlight = [3, 5, 7, 9, 0].includes(f % 12)
       if (highlight || step > 24) {
-        ctx.fillStyle = highlight ? white : '#96a5b2'
+        ctx.fillStyle = highlight ? white : '#c4b39b'
         ctx.fillText(f, cx, h * .075, step * .86)
       }
       if (highlight && f) {
         for (const frac of (f % 12 ? [.5] : [.3, .7])) {
-          dot(ctx, cx, top + frac * space * (track.tuning.length - 1), Math.min(5, step * .14), '#445663')
+          dot(ctx, cx, top + frac * space * (track.tuning.length - 1), Math.min(5, step * .14), '#655648')
         }
       }
       const edge = cx + step / 2
-      line(ctx, f === track.capo ? '#f1e3c5' : '#50616f', f === track.capo ? 4 : 1.4, edge, top - space * .38, edge, h * .89 + space * .38)
+      line(ctx, f === track.capo ? '#f1e3c5' : '#7d6b56', f === track.capo ? 4 : 1.4, edge, top - space * .38, edge, h * .89 + space * .38)
     }
     const pull = n => clamp(frame.bend(n) * (n.string <= 3 ? 1 : -1) * .36, -1.4, 1.4) * space
     for (let string = 1; string <= track.tuning.length; string++) {
@@ -140,7 +154,7 @@ export function createGrid(canvas) {
         }
         ctx.lineTo(px, y)
       }
-      ctx.strokeStyle = note ? gold : '#95a5b0'
+      ctx.strokeStyle = note ? gold : '#c3b198'
       ctx.lineWidth = (note ? 1.4 : .75) + string * .18
       ctx.stroke()
     }
@@ -203,6 +217,7 @@ export function createTab(canvas, seek) {
   })
   return ({ track, time, active, index, playing, loop }) => {
     const { ctx, w, h } = prepare(canvas)
+    const { accent, accentInk, text: foreground, muted, guide, background, staff, preview } = scoreColors
     hits = []
     if (w < 60 || !h) return
     const measures = track.measures
@@ -241,10 +256,10 @@ export function createTab(canvas, seek) {
     function drawRow(system, y, label) {
       ctx.save()
       ctx.translate(0, y)
-      if (y > 0) line(ctx, '#28343e', 1, 0, .5, w, .5)
+      if (y > 0) line(ctx, scoreColors.line, 1, 0, .5, w, .5)
       if (system) drawBars(system, y, label)
       else {
-        ctx.fillStyle = '#a9b4bd'
+        ctx.fillStyle = muted
         ctx.font = font(clamp(base, 13, 16))
         ctx.fillText(time >= track.duration ? '乐曲结束' : '已到最后一行', w / 2, height / 2)
       }
@@ -256,13 +271,13 @@ export function createTab(canvas, seek) {
       const width = (right - left) / count
       const heading = top * .35
       ctx.font = font(clamp(base * .78, 12, 15), 600)
-      ctx.fillStyle = currentRow ? gold : mint
+      ctx.fillStyle = currentRow ? accent : guide
       ctx.fillText(label, left / 2, heading, left - 6)
       ctx.font = font(Math.max(10, base * .82))
       track.tuning.forEach((midi, i) => {
-        ctx.fillStyle = currentRow ? '#c4cfd7' : '#acbac5'
+        ctx.fillStyle = muted
         ctx.fillText(pitch(midi), left / 2, row(i + 1))
-        line(ctx, currentRow ? '#85929d' : '#61707c', 1, left, row(i + 1), right, row(i + 1))
+        line(ctx, staff, 1, left, row(i + 1), right, row(i + 1))
       })
       for (const [i, bar] of measures.slice(start, start + count).entries()) {
         const a = left + width * i, b = a + width
@@ -283,27 +298,27 @@ export function createTab(canvas, seek) {
         }
         hits.push({ left: a, right: b, top: y, bottom: y + height, onsets: times.map(t => ({ x: x(t), time: t })) })
         ctx.font = font(Math.max(11, base * .75))
-        ctx.fillStyle = '#a9b4bd'
+        ctx.fillStyle = muted
         ctx.fillText(bar.number, a + 12, heading, 24)
         ctx.textAlign = 'left'
         ctx.font = font(Math.max(13, base * 1.06), 650)
-        ctx.fillStyle = currentRow ? gold : '#e1c489'
+        ctx.fillStyle = currentRow ? accent : preview
         const symbols = bar.chords?.length ? bar.chords : [{ name: (bar.inferred ? '≈ ' : '') + bar.chord, start: bar.start }]
         symbols.forEach(chord => ctx.fillText(chord.name, Math.max(a + 30, x(chord.start)), heading, width * .45))
         ctx.textAlign = 'center'
         const final = !loop && start + i === last
-        if (final) line(ctx, '#b8c3cb', 1.2, b - 5, top, b - 5, row(track.tuning.length))
-        line(ctx, '#b8c3cb', final ? 3 : 1.3, b, top, b, row(track.tuning.length))
+        if (final) line(ctx, staff, 1.2, b - 5, top, b - 5, row(track.tuning.length))
+        line(ctx, staff, final ? 3 : 1.3, b, top, b, row(track.tuning.length))
         if (currentRow && start + i === index) {
           const cx = x(time)
           ctx.shadowBlur = 16
-          ctx.shadowColor = '#ffb72e'
-          line(ctx, gold, 2, cx, top * .83, cx, height * .97)
+          ctx.shadowColor = accent
+          line(ctx, accent, 2, cx, top * .83, cx, height * .97)
           ctx.beginPath()
           ctx.moveTo(cx - 6, top * .64)
           ctx.lineTo(cx + 6, top * .64)
           ctx.lineTo(cx, top * .83)
-          ctx.fillStyle = gold
+          ctx.fillStyle = accent
           ctx.fill()
           ctx.shadowBlur = 0
         }
@@ -314,20 +329,20 @@ export function createTab(canvas, seek) {
           const text = note.dead ? '×' : String(note.fret)
           ctx.font = font(size, 650)
           const dx = Math.min(unit * .48, ctx.measureText(text).width / 2 + (on ? 7 : 4))
-          ctx.fillStyle = on ? gold : '#0b1117'
+          ctx.fillStyle = on ? accent : background
           ctx.beginPath()
           ctx.roundRect(cx - dx, cy - size * .58, dx * 2, size * 1.16, 3)
           ctx.fill()
-          ctx.fillStyle = on ? '#13140d' : currentRow ? white : '#d7e0e7'
+          ctx.fillStyle = on ? accentInk : currentRow ? foreground : preview
           ctx.fillText(text, cx, cy, dx * 1.9)
           if (!note.technique || note.dead) continue
           const distance = Math.min(b - cx - 4, (x(Math.min(note.end, bar.end)) - cx) * .78, 85)
           const type = note.technique
           if (distance < 14) continue
           if (type === 'SL') {
-            line(ctx, gold, 1.5, cx + dx, cy + 1, cx + distance, cy + (note.slideTo > note.fret ? -6 : 6))
+            line(ctx, accent, 1.5, cx + dx, cy + 1, cx + distance, cy + (note.slideTo > note.fret ? -6 : 6))
           } else if (type === '~') {
-            ctx.fillStyle = gold
+            ctx.fillStyle = accent
             ctx.fillText('∿∿∿', cx + distance / 2 + dx, cy - 5, distance - 6)
           } else {
             let label = type
@@ -336,11 +351,11 @@ export function createTab(canvas, seek) {
               label = rise === 2 ? 'full' : rise === 1 ? '½' : rise / 2 + ''
             }
             const slur = note.bend || ['H', 'P'].includes(type)
-            if (slur) arc(ctx, cx + dx, cy - 2, distance - dx, space * .43, note.bend ? gold : white, !!note.bend)
+            if (slur) arc(ctx, cx + dx, cy - 2, distance - dx, space * .43, note.bend ? accent : foreground, !!note.bend)
             const labelY = cy - space * .69
-            ctx.fillStyle = '#0b1117'
+            ctx.fillStyle = background
             ctx.fillRect(cx + distance / 2 + dx * .4 - size * .74, labelY - size * .34, size * 1.48, size * .68)
-            ctx.fillStyle = gold
+            ctx.fillStyle = accent
             ctx.font = font(clamp(base * .65, 10, 15), 600)
             ctx.fillText(label, cx + distance / 2 + dx * .4, labelY, distance - 4)
           }

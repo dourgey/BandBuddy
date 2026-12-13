@@ -188,9 +188,9 @@ function overlay(ctx, w, h, view, length, frame, strings) {
   ctx.textBaseline = 'middle'
   if (!whole && spacing > 5) {
     const fade = ctx.createLinearGradient(0, 0, gutter * 1.45, 0)
-    fade.addColorStop(0, '#0c1218')
-    fade.addColorStop(.65, '#0c1218f5')
-    fade.addColorStop(1, '#0c121800')
+    fade.addColorStop(0, '#130e0a')
+    fade.addColorStop(.65, '#130e0af5')
+    fade.addColorStop(1, '#130e0a00')
     ctx.fillStyle = fade
     ctx.fillRect(0, 0, gutter * 1.45, h)
     ctx.save()

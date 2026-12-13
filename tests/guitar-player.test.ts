@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { demo } from '../site/tools/guitar/demo.js'
-import { indexTrack } from '../site/tools/guitar/music.js'
-import { Player } from '../site/tools/guitar/player.js'
+import { demo } from '../site/guitar/demo.js'
+import { indexTrack } from '../site/guitar/music.js'
+import { Player } from '../site/guitar/player.js'
 
 const guitars = demo.tracks.map(indexTrack)
 

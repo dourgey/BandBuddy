@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { demo } from '../site/tools/guitar/demo.js'
-import { activeAt, analysis, bendAt, focusAt, fretAt, indexTrack, markersFor, pitch } from '../site/tools/guitar/music.js'
+import { demo } from '../site/guitar/demo.js'
+import { activeAt, analysis, bendAt, focusAt, fretAt, indexTrack, markersFor, pitch } from '../site/guitar/music.js'
 
 const lead = indexTrack(demo.tracks[0])
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { exporter, importer, Settings } from '../site/tools/guitar/vendor/alphaTab.js'
-import { parseScore, buildTrack, buildSong } from '../site/tools/guitar/score.js'
+import { exporter, importer, Settings } from '../site/guitar/vendor/alphaTab.js'
+import { parseScore, buildTrack, buildSong } from '../site/guitar/score.js'
 
 // Exercise actual compressed GP bytes rather than mock alphaTab objects.
 function exportScore(tex: string) {

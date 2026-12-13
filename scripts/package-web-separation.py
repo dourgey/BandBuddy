@@ -13,6 +13,14 @@ ASSETS = (
     "kernels.js", "model.js", "network.js", "offline.js", "player.js",
     "style.css", "license.txt", "worker.js",
 )
+GUITAR_ASSETS = (
+    "app.js", "backing.js", "demo.js", "guitar3d.js", "legacy-gtp.js", "music.js",
+    "player.js", "reader.js", "score.js", "style.css", "views.js",
+    "models/lp.glb", "models/tele.glb", "vendor/alphaTab.js", "vendor/icons.js",
+    "vendor/sonivox.sf2", "vendor/three.js", "vendor/Apache-2.0.txt",
+    "vendor/alphatab-LICENSE.txt", "vendor/lucide-LICENSE.txt",
+    "vendor/sonivox-LICENSE.txt", "vendor/three-LICENSE.txt",
+)
 INDEX = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,">
 <meta http-equiv="refresh" content="0; url=./separate/"><title>BandBuddy</title>
 <a href="./separate/">打开音轨分离</a></html>"""
@@ -44,11 +52,17 @@ def package(bundled, toolbox=False):
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         if toolbox:
             archive.write(SITE / "toolbox/index.html", "index.html")
-            for path in ("toolbox/home.css", "toolbox/instruments.webp", "metronome/app.js",
+            for path in ("appearance.css", "theme.js", "assets/crossed-instruments.webp",
+                         "toolbox/home.css", "toolbox/instruments.webp", "metronome/app.js",
                          "metronome/pulse.js", "metronome/style.css"):
                 archive.write(SITE / path, path)
-            page = (SITE / "metronome/index.html").read_text(encoding="utf-8")
-            archive.writestr("metronome/index.html", page.replace('href="../toolbox/"', 'href="../"'))
+            for tool in ("metronome", "guitar"):
+                path = tool + "/index.html"
+                page = (SITE / path).read_text(encoding="utf-8")
+                archive.writestr(path, page.replace('href="../toolbox/"', 'href="../"'))
+            for name in GUITAR_ASSETS:
+                path = "guitar/" + name
+                archive.write(SITE / path, path)
         else:
             archive.writestr("index.html", INDEX)
             archive.writestr("使用说明.txt", instructions(bundled).encode("utf-8-sig"))
@@ -80,6 +94,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--bundled", action="store_true", help="Include verified weights and disable mirror requests")
-    mode.add_argument("--toolbox", action="store_true", help="Include toolbox, separator and metronome for HTTPS hosting")
+    mode.add_argument("--toolbox", action="store_true", help="Package the toolbox and its tools for HTTPS hosting")
     args = parser.parse_args()
     package(args.bundled, args.toolbox)

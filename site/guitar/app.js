@@ -301,6 +301,7 @@ document.addEventListener('keydown', e => {
     step(e.key === 'ArrowLeft' ? -1 : 1)
   }
 })
+document.addEventListener('bandbuddy-theme-change', () => { redraw = true })
 
 document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
   if (mode !== b.dataset.mode) showMode(b.dataset.mode)
