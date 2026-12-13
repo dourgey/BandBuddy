@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>吉他谱可视化 · BandBuddy</title>
+  <meta name="description" content="在浏览器本地打开 Guitar Pro 谱，选择吉他轨道，跟随六线谱、动态指板与 3D 电吉他变速循环练习。">
+  <meta name="theme-color" content="#0a1016">
+  <link rel="canonical" href="https://bandbuddy.cn/tools/guitar.html">
+  <link rel="icon" href="../assets/icon.png">
+  <link rel="stylesheet" href="guitar/style.css">
+  <script type="module" src="guitar/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="row shell">
+    <a class="brand row" href="../" aria-label="BandBuddy 首页"><img alt="" src="../assets/icon.png" width="34" height="34">BandBuddy</a>
+    <span class="slash">/</span><h1>吉他谱可视化</h1>
+    <div class="row end">
+      <button class="icon" id="help" aria-label="使用帮助" title="使用帮助" data-icon="CircleQuestionMark"></button>
+      <button class="icon" id="fullscreen" aria-label="切换全屏" title="切换全屏" data-icon="Maximize"></button>
+      <button class="primary row" id="upload"><i data-icon="Upload"></i>导入吉他谱</button>
+      <input id="file" type="file" accept=".gp,.gp3,.gp4,.gp5,.gpx,.gtp" hidden>
+    </div>
+  </div>
+</header>
+<main class="shell">
+  <noscript>请启用 JavaScript 以打开本地吉他谱。</noscript>
+  <section class="song row" aria-label="曲目">
+    <div class="row title"><h2 id="title">Midnight Drive</h2><small id="demo">示例曲</small></div>
+    <div class="row meta"><span class="row"><i data-icon="Music"></i><span id="tempo"></span></span><span id="meter"></span><span id="tuning"></span></div>
+    <div class="row group" id="mix" role="group" aria-label="播放音轨">
+      <button data-mix="solo" aria-pressed="true" title="仅播放当前显示的吉他">当前吉他</button>
+      <button data-mix="all" aria-pressed="false" title="播放所有乐器">全部音轨</button>
+    </div>
+    <label class="row select track"><i data-icon="Guitar"></i><select id="track" aria-label="吉他轨道"></select><i data-icon="ChevronDown"></i></label>
+  </section>
+  <section class="instrument panel" aria-label="动态指板">
+    <div class="row toolbar">
+      <div class="row modes">
+        <div role="group" class="row group" aria-label="显示方式">
+          <button class="row" data-mode="grid" aria-pressed="false"><i data-icon="Grid2x2"></i>简洁指板</button>
+          <button class="row" data-mode="3d" aria-pressed="true"><i data-icon="Box"></i>吉他英雄</button>
+        </div>
+        <label class="row select" id="model-select"><select id="model" aria-label="吉他型号"><option value="lp">Gibson LP Goldtop</option><option value="tele">Fender Telecaster</option></select><i data-icon="ChevronDown"></i></label>
+      </div>
+      <div class="row scopes">
+        <div role="group" class="row group" aria-label="展示范围">
+          <button data-range="focus" aria-pressed="true">演奏区</button>
+          <button data-range="neck" aria-pressed="false">全指板</button>
+          <button data-range="whole" aria-pressed="false">整琴</button>
+        </div>
+        <label class="row select"><select id="label" aria-label="音符标记"><option value="degree">级数</option><option value="pitch">音名</option><option value="fret">品位</option><option value="play">仅演奏</option></select><i data-icon="ChevronDown"></i></label>
+      </div>
+    </div>
+    <div class="row theory">
+      <strong id="chord"></strong>
+      <button class="row" id="scale" title="设置调性与指板叠加"><span id="scale-name"></span><i data-icon="ChevronDown"></i></button>
+      <div id="degrees" class="row"></div>
+      <span class="row" id="shape" title="根据当前音位和标准弦间关系估计的 CAGED 把位"><i class="strings"></i><span></span></span>
+      <div id="gesture" class="row"><span class="row effect"><svg viewBox="0 0 30 18" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 15Q10 17 15 9T28 4M22 4H28V10"/></svg><span id="technique"></span></span><canvas id="curve" aria-label="音高变化"></canvas></div>
+    </div>
+    <div id="stage">
+      <canvas id="grid" aria-label="简洁指板"></canvas>
+      <div id="loading" hidden role="status">正在加载「吉他英雄」…</div>
+    </div>
+    <div class="row legend">
+      <div class="row"><span>当前音</span><span id="root-legend">根音</span><span id="scale-legend">音阶音</span></div>
+      <span id="detail"></span>
+    </div>
+  </section>
+  <section class="panel tab" aria-label="六线谱">
+    <div class="tab-heading row">
+      <h3>六线谱</h3><a id="credit" href="https://alphatab.net/" rel="noopener" target="_blank" hidden>♪ alphaTab.net</a>
+      <div class="row end">
+        <button class="icon" id="prev" aria-label="上一小节" title="上一小节" data-icon="ChevronLeft"></button>
+        <button id="position" title="跳转到小节"></button>
+        <button class="icon" id="next" aria-label="下一小节" title="下一小节" data-icon="ChevronRight"></button>
+      </div>
+    </div>
+    <div class="notation"><canvas id="tab" aria-label="六线谱，上行演奏，下行预览。点击定位，左右方向键逐音移动" tabindex="0"></canvas></div>
+  </section>
+  <section class="row panel player" aria-label="播放控制">
+    <div class="row transport">
+      <button class="icon" id="rewind" aria-label="回到开头" title="回到开头" data-icon="SkipBack"></button>
+      <button class="icon" id="back" aria-label="上一个音" title="上一个音（←）" data-icon="StepBack"></button>
+      <button class="icon primary" id="play" aria-label="播放" title="播放或暂停（空格）" data-icon="Play"></button>
+      <button class="icon" id="forward" aria-label="下一个音" title="下一个音（→）" data-icon="StepForward"></button>
+      <button class="icon" id="loop" aria-label="循环设置" aria-pressed="false" title="循环设置" data-icon="Repeat"></button>
+    </div>
+    <div class="row progress"><time id="elapsed">00:00</time><input type="range" min="0" step="0.001" value="0" id="seek" aria-label="播放进度"><time id="duration">00:40</time></div>
+    <div class="row speed">
+      <label for="speed">速度</label>
+      <input type="range" id="speed" min="0.25" max="2" step="any" value="1" aria-label="播放速度">
+      <button id="speed-reset" class="row" title="恢复原速" aria-label="恢复原速"><span id="speed-value">1.00×</span><i data-icon="RotateCcw"></i></button>
+    </div>
+    <div class="row distortion" title="失真强度，0% 为清音">
+      <label for="distortion">Distortion</label>
+      <input type="range" min="0" max="100" step="1" value="0" id="distortion" aria-label="Distortion 失真强度">
+      <output for="distortion" id="distortion-value">0%</output>
+    </div>
+    <div class="row volume"><button class="icon" id="mute" aria-label="静音" title="静音" data-icon="Volume2"></button><input type="range" min="0" max="100" value="80" id="volume" aria-label="音量"></div>
+  </section>
+</main>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <div class="row"><h3 id="dialog-title"></h3><button class="icon end" id="close" aria-label="关闭" data-icon="X"></button></div>
+  <div id="instructions" hidden>
+    <p>选择或拖入 Guitar Pro 文件（.gp3、.gp4、.gp5、.gpx、.gp），最大 32 MB。旧版 .gtp 为实验性支持。乐谱只在此浏览器解析。选择「全部音轨」可加入其他吉他和伴奏，指板与六线谱仍跟随右上角所选的吉他。</p>
+    <p>六线谱上行跟随播放，下行预览接下来要弹的小节。两行都可点击定位。空格播放或暂停，方向键 ← → 逐音移动。点击小节计数跳转，用循环按钮选择练习范围。</p>
+    <p>拖动速度滑杆可实时变速，点击倍速数值恢复原速。Distortion 调节当前吉他轨的失真强度，0% 为清音。同一首谱的每条吉他轨独立保留设置，合奏时同时生效。</p>
+    <p>点击音阶名调整调性和指板标记。默认跟随谱面调号，级数相对所选主音，和弦音视图中相对和弦根音。≈ 表示根据同时发声的音推测的和弦。CAGED 形状是附近把位的提示，特殊调弦下不显示。</p>
+    <p>「吉他英雄」的两款琴为六弦、22 品，需 WebGL 2。超出模型范围的轨道使用简洁指板。品位标记相对变调夹，指板上方数字为实际品位。</p>
+    <button id="restore" class="secondary row"><i data-icon="RotateCcw"></i>载入示例曲</button>
+  </div>
+  <form id="settings" hidden>
+    <label class="row">调性<select id="key"></select></label>
+    <label class="row">指板叠加<select id="overlay"><option value="pentatonic">五声音阶</option><option value="diatonic">自然音阶</option><option value="chord">和弦音</option><option value="shape">CAGED 把位</option></select></label>
+    <p id="basis"></p><button class="primary">应用</button>
+  </form>
+  <form id="range-form" hidden>
+    <label class="row">起始小节<input type="number" min="1" required id="from"></label>
+    <label class="row">结束小节<input type="number" min="1" required id="to"></label>
+    <p id="loop-info"></p>
+    <div class="row"><button class="primary">开始循环</button><button class="secondary" type="button" id="unloop">关闭循环</button></div>
+  </form>
+  <form id="jump-form" hidden>
+    <label class="row">小节序号<input type="number" min="1" required id="jump"></label><button class="primary">跳转</button>
+  </form>
+</dialog>
+<div id="drop" hidden>松开以导入吉他谱</div>
+<div id="message" role="status" hidden></div>
+</body>
+</html>

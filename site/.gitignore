@@ -1,3 +1,6 @@
 .vercel/
 
 .vercel
+
+!tools/guitar/models/
+!tools/guitar/models/*.glb

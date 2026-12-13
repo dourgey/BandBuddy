@@ -1,0 +1,351 @@
+import { clamp, pitch, bendAt, fretAt, progress } from './music.js'
+
+const gold = '#ffce60', white = '#f5f6f7', mint = '#83e4da'
+const font = (size, weight = 500) => weight + ' ' + size + 'px "Segoe UI", "Microsoft YaHei", sans-serif'
+
+function prepare(canvas) {
+  const ratio = Math.min(devicePixelRatio, 2)
+  const w = canvas.clientWidth, h = canvas.clientHeight
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+    canvas.width = Math.round(w * ratio)
+    canvas.height = Math.round(h * ratio)
+  }
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.lineCap = 'round'
+  return { ctx, w, h }
+}
+
+function line(ctx, color, width, x1, y1, x2, y2) {
+  ctx.beginPath()
+  ctx.strokeStyle = color
+  ctx.lineWidth = width
+  ctx.moveTo(x1, y1)
+  ctx.lineTo(x2, y2)
+  ctx.stroke()
+}
+
+function dot(ctx, x, y, radius, color, edge) {
+  ctx.beginPath()
+  ctx.arc(x, y, radius, 0, Math.PI * 2)
+  ctx.fillStyle = color
+  ctx.fill()
+  if (edge) {
+    ctx.strokeStyle = edge
+    ctx.lineWidth = 1.5
+    ctx.stroke()
+  }
+}
+
+function arc(ctx, x, y, dx, dy, color, arrow = false) {
+  ctx.strokeStyle = color
+  ctx.lineWidth = arrow ? 1.9 : 1.2
+  ctx.beginPath()
+  ctx.moveTo(x, y)
+  ctx.quadraticCurveTo(x + dx / 2, y - dy, x + dx, y - 2)
+  ctx.stroke()
+  if (arrow) {
+    line(ctx, color, 2, x + dx - 6, y - 3, x + dx, y - 2)
+    line(ctx, color, 2, x + dx - 2, y - 8, x + dx, y - 2)
+  }
+}
+
+export function drawCurve(canvas, note, time) {
+  const { ctx, w, h } = prepare(canvas)
+  if (w < 10) return
+  const y = n => h * .8 - n * h * .6
+  const x = p => 5 + (w - 10) * p
+  const p = progress(note, time)
+  const delta = t => bendAt(note, t) + fretAt(note, t) - note.fret
+  const samples = Array.from({ length: 65 }, (_, i) => delta(note.start + (note.end - note.start) * i / 64))
+  const low = Math.min(0, ...samples)
+  const span = Math.max(.5, Math.max(...samples) - low)
+  const height = n => y((n - low) / span)
+  ctx.setLineDash([3, 4])
+  line(ctx, '#8e7a43', 1, x(0), height(0), x(1), height(0))
+  ctx.setLineDash([])
+  ctx.beginPath()
+  samples.forEach((n, i) => ctx.lineTo(x(i / 64), height(n)))
+  ctx.strokeStyle = gold
+  ctx.lineWidth = 2
+  ctx.stroke()
+  dot(ctx, x(1), height(samples.at(-1)), 3.4, '#151a20', gold)
+  ctx.shadowColor = gold
+  ctx.shadowBlur = 6
+  dot(ctx, x(p), height(delta(time)), 3.5, gold)
+  ctx.shadowBlur = 0
+}
+
+export function createGrid(canvas) {
+  let offset, span, previous = 0
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+  return frame => {
+    const { ctx, w, h } = prepare(canvas)
+    const { track, active, markers, range, focus, time, playing } = frame
+    const [first, last] = range === 'focus' ? focus : [0, track.lastFret]
+    const now = performance.now()
+    const ease = reduced.matches ? 1 : 1 - Math.exp(-Math.min(50, now - previous) / 100)
+    previous = now
+    const count = last - first + 1
+    offset = offset == null ? first : offset + (first - offset) * ease
+    span = span == null ? count : span + (count - span) * ease
+    const gutter = clamp(w * .043, 30, 62), right = w - gutter * .32
+    const step = (right - gutter) / span
+    const top = h * .22, space = (h * .67) / (track.tuning.length - 1)
+    const x = f => gutter + (f + .5 - offset) * step
+    const row = s => top + (s - 1) * space
+    const r = Math.min(space * .435, step * .41, 21)
+    const size = clamp(h * .078, 12, 23)
+    ctx.font = font(size)
+    track.tuning.forEach((open, i) => {
+      ctx.fillStyle = white
+      ctx.fillText(pitch(open), gutter / 2, row(i + 1), gutter - 4)
+    })
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(gutter - 2, 0, right - gutter + 4, h)
+    ctx.clip()
+    for (let f = 0; f <= track.lastFret; f++) {
+      const cx = x(f)
+      if (cx < gutter - step || cx > right + step) continue
+      const highlight = [3, 5, 7, 9, 0].includes(f % 12)
+      if (highlight || step > 24) {
+        ctx.fillStyle = highlight ? white : '#96a5b2'
+        ctx.fillText(f, cx, h * .075, step * .86)
+      }
+      if (highlight && f) {
+        for (const frac of (f % 12 ? [.5] : [.3, .7])) {
+          dot(ctx, cx, top + frac * space * (track.tuning.length - 1), Math.min(5, step * .14), '#445663')
+        }
+      }
+      const edge = cx + step / 2
+      line(ctx, f === track.capo ? '#f1e3c5' : '#50616f', f === track.capo ? 4 : 1.4, edge, top - space * .38, edge, h * .89 + space * .38)
+    }
+    const pull = n => clamp(frame.bend(n) * (n.string <= 3 ? 1 : -1) * .36, -1.4, 1.4) * space
+    for (let string = 1; string <= track.tuning.length; string++) {
+      const note = active.find(n => n.string === string)
+      const start = note && x(track.capo + frame.fret(note))
+      const age = note && time - note.start
+      ctx.beginPath()
+      for (let j = 0; j <= 180; j++) {
+        const px = gutter + (right - gutter) * j / 180
+        let y = row(string)
+        if (note) {
+          const u = (px - start) / Math.max(1, right - start)
+          y += pull(note) * (u > 0 ? 1 - u : (px - gutter) / Math.max(1, start - gutter))
+          if (playing && u > 0) y += 3.5 * Math.sin(42 * age) * Math.sin(u * Math.PI) * Math.exp(-3 * age)
+        }
+        ctx.lineTo(px, y)
+      }
+      ctx.strokeStyle = note ? gold : '#95a5b0'
+      ctx.lineWidth = (note ? 1.4 : .75) + string * .18
+      ctx.stroke()
+    }
+    const marker = (cx, cy, label, kind) => {
+      const on = kind === 'active', root = kind === 'root'
+      const edge = on ? '#fff5bf' : root || kind === 'target' ? gold : mint
+      ctx.shadowBlur = on ? 18 : 0
+      ctx.shadowColor = '#ffb721'
+      dot(ctx, cx, cy, r, on ? gold : root ? '#58371e' : '#0c2530', edge)
+      ctx.shadowBlur = 0
+      if (r < 6.5 && !on) return
+      ctx.font = font(Math.max(9, r * 1.2), 600)
+      ctx.fillStyle = on ? '#0a1016' : edge
+      ctx.fillText(label, cx, cy, r * 1.8)
+    }
+    for (const m of markers) {
+      const on = m.kind === 'active'
+      const note = on && active.find(n => n.string === m.string)
+      const cx = x(track.capo + (on ? frame.fret(note) : m.fret))
+      const cy = row(m.string) + (on ? pull(note) : 0)
+      if (!on && active.some(n => Math.hypot(x(track.capo + frame.fret(n)) - cx, row(n.string) + pull(n) - cy) < 2 * r)) continue
+      if (note?.bend?.length && range === 'focus') {
+        const peak = Math.max(...note.bend.map(p => p.semitones))
+        if (peak * step > 3 * r && cx + peak * step < right) {
+          arc(ctx, cx, cy, peak * step - r - 3, 1.3 * r, gold, true)
+          marker(cx + peak * step, cy, frame.label(note.midi + peak, m.fret + peak), 'target')
+        }
+      }
+      marker(cx, cy, m.label, m.kind)
+    }
+    ctx.restore()
+  }
+}
+
+function tabRows(measures, first, last, capacity) {
+  // Pack in playback order once per layout. Both bars point to the same
+  // row, so seeking and advancing always agree with the previous preview.
+  const rows = []
+  const fits = bar => new Set(bar.notes.map(n => n.start)).size <= capacity
+  for (let i = first; i <= last; i++) {
+    const pair = capacity > 0 && i < last && fits(measures[i]) && fits(measures[i + 1])
+    const row = { start: i, count: pair ? 2 : 1 }
+    rows[i] = row
+    if (pair) rows[++i] = row
+  }
+  return rows
+}
+
+export function createTab(canvas, seek) {
+  let hits = [], layout, previous, slide
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+  canvas.addEventListener('click', e => {
+    const rect = canvas.getBoundingClientRect()
+    const x = e.clientX - rect.left, y = e.clientY - rect.top
+    const bar = hits.find(b => y >= b.top && y < b.bottom && x >= b.left && x <= b.right)
+    if (!bar) return
+    const nearest = bar.onsets.reduce((a, b) => Math.abs(a.x - x) <= Math.abs(b.x - x) ? a : b)
+    previous = slide = null
+    seek(nearest.time)
+  })
+  return ({ track, time, active, index, playing, loop }) => {
+    const { ctx, w, h } = prepare(canvas)
+    hits = []
+    if (w < 60 || !h) return
+    const measures = track.measures
+    const first = loop?.first ?? 0, last = loop?.last ?? measures.length - 1
+    // The audio clock can land just before the loop start after a restart.
+    index = clamp(index, first, last)
+    const left = clamp(w * .04, 40, 64), right = w - 12
+    const height = h / 2
+    const top = height * .28, space = height * .62 / (track.tuning.length - 1)
+    const row = s => top + (s - 1) * space
+    const base = clamp(space * .92, 10.5, 22)
+    if (layout?.measures !== measures || layout.w !== w || layout.h !== h || layout.first !== first || layout.last !== last) {
+      const capacity = w < 681 ? 0 : (right - left) / (2 * (base + 9))
+      const rows = tabRows(measures, first, last, capacity)
+      layout = { measures, first, last, w, h, rows }
+      previous = slide = null
+    }
+    const current = layout.rows[index]
+    const next = layout.rows[current.start + current.count] ?? (loop && layout.rows[first])
+    const now = performance.now()
+    const wrapped = loop && index === first && previous?.index === last && time < previous.time
+    if (!playing || reduced.matches) slide = null
+    else if (previous && (current !== previous.current || wrapped || time < previous.time)) {
+      // Animate only a continuous crossing, never a jump across the score.
+      const elapsed = time - previous.time + (wrapped ? loop.end - loop.start : 0)
+      slide = current === previous.next && elapsed >= 0 && elapsed < .25
+        ? { row: previous.current, start: now } : null
+    }
+    previous = playing ? { current, next, index, time } : null
+    if (slide && now - slide.start >= 180) slide = null
+    const offset = slide ? height * (1 - (now - slide.start) / 180) ** 3 : 0
+    if (slide) drawRow(slide.row, offset - height, '已弹')
+    drawRow(current, offset, '当前')
+    drawRow(next, offset + height, '预备')
+
+    function drawRow(system, y, label) {
+      ctx.save()
+      ctx.translate(0, y)
+      if (y > 0) line(ctx, '#28343e', 1, 0, .5, w, .5)
+      if (system) drawBars(system, y, label)
+      else {
+        ctx.fillStyle = '#a9b4bd'
+        ctx.font = font(clamp(base, 13, 16))
+        ctx.fillText(time >= track.duration ? '乐曲结束' : '已到最后一行', w / 2, height / 2)
+      }
+      ctx.restore()
+    }
+
+    function drawBars({ start, count }, y, label) {
+      const currentRow = label === '当前'
+      const width = (right - left) / count
+      const heading = top * .35
+      ctx.font = font(clamp(base * .78, 12, 15), 600)
+      ctx.fillStyle = currentRow ? gold : mint
+      ctx.fillText(label, left / 2, heading, left - 6)
+      ctx.font = font(Math.max(10, base * .82))
+      track.tuning.forEach((midi, i) => {
+        ctx.fillStyle = currentRow ? '#c4cfd7' : '#acbac5'
+        ctx.fillText(pitch(midi), left / 2, row(i + 1))
+        line(ctx, currentRow ? '#85929d' : '#61707c', 1, left, row(i + 1), right, row(i + 1))
+      })
+      for (const [i, bar] of measures.slice(start, start + count).entries()) {
+        const a = left + width * i, b = a + width
+        const span = bar.end - bar.start
+        const pad = Math.min(width * .08, 46)
+        const times = [...new Set([bar.start, ...bar.notes.map(n => n.start)])]
+        const unit = Math.min(base * 1.44, width * .72 / times.length)
+        const room = width - pad - unit * times.length
+        // Reserve minimum separation even in a fast grace-note cluster.
+        const coords = new Map(times.map((t, j) => [t, a + pad + room * (t - bar.start) / span + j * unit]))
+        const x = t => {
+          if (coords.has(t)) return coords.get(t)
+          const j = times.findLastIndex(time => time <= t)
+          if (j < 0) return a + pad
+          const from = coords.get(times[j])
+          const ratio = (t - times[j]) / ((times[j + 1] ?? bar.end) - times[j])
+          return from + ((coords.get(times[j + 1]) ?? b) - from) * ratio
+        }
+        hits.push({ left: a, right: b, top: y, bottom: y + height, onsets: times.map(t => ({ x: x(t), time: t })) })
+        ctx.font = font(Math.max(11, base * .75))
+        ctx.fillStyle = '#a9b4bd'
+        ctx.fillText(bar.number, a + 12, heading, 24)
+        ctx.textAlign = 'left'
+        ctx.font = font(Math.max(13, base * 1.06), 650)
+        ctx.fillStyle = currentRow ? gold : '#e1c489'
+        const symbols = bar.chords?.length ? bar.chords : [{ name: (bar.inferred ? '≈ ' : '') + bar.chord, start: bar.start }]
+        symbols.forEach(chord => ctx.fillText(chord.name, Math.max(a + 30, x(chord.start)), heading, width * .45))
+        ctx.textAlign = 'center'
+        const final = !loop && start + i === last
+        if (final) line(ctx, '#b8c3cb', 1.2, b - 5, top, b - 5, row(track.tuning.length))
+        line(ctx, '#b8c3cb', final ? 3 : 1.3, b, top, b, row(track.tuning.length))
+        if (currentRow && start + i === index) {
+          const cx = x(time)
+          ctx.shadowBlur = 16
+          ctx.shadowColor = '#ffb72e'
+          line(ctx, gold, 2, cx, top * .83, cx, height * .97)
+          ctx.beginPath()
+          ctx.moveTo(cx - 6, top * .64)
+          ctx.lineTo(cx + 6, top * .64)
+          ctx.lineTo(cx, top * .83)
+          ctx.fillStyle = gold
+          ctx.fill()
+          ctx.shadowBlur = 0
+        }
+        for (const note of bar.notes) {
+          const cx = x(note.start), cy = row(note.string)
+          const on = currentRow && active.includes(note)
+          const size = Math.max(8, Math.min(base, unit * .86))
+          const text = note.dead ? '×' : String(note.fret)
+          ctx.font = font(size, 650)
+          const dx = Math.min(unit * .48, ctx.measureText(text).width / 2 + (on ? 7 : 4))
+          ctx.fillStyle = on ? gold : '#0b1117'
+          ctx.beginPath()
+          ctx.roundRect(cx - dx, cy - size * .58, dx * 2, size * 1.16, 3)
+          ctx.fill()
+          ctx.fillStyle = on ? '#13140d' : currentRow ? white : '#d7e0e7'
+          ctx.fillText(text, cx, cy, dx * 1.9)
+          if (!note.technique || note.dead) continue
+          const distance = Math.min(b - cx - 4, (x(Math.min(note.end, bar.end)) - cx) * .78, 85)
+          const type = note.technique
+          if (distance < 14) continue
+          if (type === 'SL') {
+            line(ctx, gold, 1.5, cx + dx, cy + 1, cx + distance, cy + (note.slideTo > note.fret ? -6 : 6))
+          } else if (type === '~') {
+            ctx.fillStyle = gold
+            ctx.fillText('∿∿∿', cx + distance / 2 + dx, cy - 5, distance - 6)
+          } else {
+            let label = type
+            if (note.bend) {
+              const rise = Math.max(...note.bend.map(p => p.semitones))
+              label = rise === 2 ? 'full' : rise === 1 ? '½' : rise / 2 + ''
+            }
+            const slur = note.bend || ['H', 'P'].includes(type)
+            if (slur) arc(ctx, cx + dx, cy - 2, distance - dx, space * .43, note.bend ? gold : white, !!note.bend)
+            const labelY = cy - space * .69
+            ctx.fillStyle = '#0b1117'
+            ctx.fillRect(cx + distance / 2 + dx * .4 - size * .74, labelY - size * .34, size * 1.48, size * .68)
+            ctx.fillStyle = gold
+            ctx.font = font(clamp(base * .65, 10, 15), 600)
+            ctx.fillText(label, cx + distance / 2 + dx * .4, labelY, distance - 4)
+          }
+        }
+      }
+    }
+  }
+}

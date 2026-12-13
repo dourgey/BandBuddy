@@ -30,7 +30,7 @@ python -m http.server 8766 --bind 127.0.0.1 --directory site
 检查桌面与手机的逐屏切换、明暗模式、粒子动画、下载链接、隐私弹窗和 Wiki 搜索。只打包公开文件：
 
 ```powershell
-tar -czf bandbuddy-site.tar.gz -C site index.html wiki.html privacy.html main.js home.js theme.js wiki.js wiki.css privacy.js styles.css home.css robots.txt sitemap.xml assets
+tar -czf bandbuddy-site.tar.gz -C site index.html wiki.html privacy.html main.js home.js theme.js wiki.js wiki.css privacy.js styles.css home.css robots.txt sitemap.xml assets tools/guitar.html tools/guitar
 scp -i <本机私钥路径> bandbuddy-site.tar.gz ubuntu@47.80.22.102:/home/ubuntu/
 ```
 
@@ -47,6 +47,10 @@ find "$site/releases/$release" -type d -exec chmod 755 {} +
 find "$site/releases/$release" -type f -exec chmod 644 {} +
 test -s "$site/releases/$release/home.css"
 test -s "$site/releases/$release/home.js"
+test -s "$site/releases/$release/tools/guitar.html"
+test -s "$site/releases/$release/tools/guitar/models/lp.glb"
+test -s "$site/releases/$release/tools/guitar/models/tele.glb"
+test -s "$site/releases/$release/tools/guitar/vendor/sonivox.sf2"
 grep -Fq 'https://tool.bandbuddy.cn/' "$site/releases/$release/index.html"
 ln -s "releases/$release" "$site/current.next"
 mv -Tf "$site/current.next" "$site/current"

@@ -1,0 +1,169 @@
+export const standard = [64, 59, 55, 50, 45, 40]
+export const names = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B']
+const degrees = ['1', '♭2', '2', '♭3', '3', '4', '♭5', '5', '♭6', '6', '♭7', '7']
+const pc = n => ((Math.round(n) % 12) + 12) % 12
+export const pitch = n => names[pc(n)]
+export const octaveName = n => pitch(n) + (Math.floor(Math.round(n) / 12) - 1)
+export const clamp = (v, min, max) => Math.max(min, Math.min(max, v))
+
+export function upperBound(items, time) {
+  let lo = 0, hi = items.length
+  while (lo < hi) {
+    const mid = (hi + lo) >> 1
+    if (items[mid].start <= time) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+export const progress = (n, t) => clamp((t - n.start) / Math.max(.001, n.end - n.start), 0, 1)
+export function bendAt(note, t) {
+  const points = note.bend
+  const p = progress(note, t)
+  const vibrato = note.vibrato ? .18 * Math.sin(34 * (t - note.start)) : 0
+  if (!points?.length) return vibrato
+  const i = points.findIndex(point => point.at >= p)
+  if (i < 1) return points.at(i).semitones + vibrato
+  const a = points[i - 1], b = points[i]
+  return a.semitones + (b.semitones - a.semitones) * (p - a.at) / (b.at - a.at) + vibrato
+}
+
+export function fretAt(n, time) {
+  if (n.slideTo == null) return n.fret
+  const p = clamp((progress(n, time) - .4) / .6, 0, 1)
+  return n.fret + (n.slideTo - n.fret) * p * p * (3 - 2 * p)
+}
+
+function rootOf(key) {
+  const match = /^([A-G])([#♯b♭]?)/.exec(key)
+  if (!match) return 0
+  return pc(names.indexOf(match[1]) + ({ '♯': 1, '#': 1, '♭': -1, b: -1 }[match[2]] || 0))
+}
+
+const chords = {
+  '': [0, 4, 7], m: [0, 3, 7], dim: [0, 3, 6], aug: [0, 4, 8],
+  '7': [0, 4, 7, 10], m7: [0, 3, 7, 10], maj7: [0, 4, 7, 11],
+  sus4: [0, 5, 7], sus2: [0, 2, 7], '5': [0, 7], '6': [0, 4, 7, 9],
+  '9': [0, 2, 4, 7, 10], m9: [0, 2, 3, 7, 10], maj9: [0, 2, 4, 7, 11],
+}
+
+// Only infer a chord from actual simultaneous pitches. Do not invent a harmony
+// for single-line passages or replace a chord symbol imported from the file.
+function suggestChord(notes) {
+  const onset = new Map()
+  for (const n of notes) {
+    if (n.dead) continue
+    if (!onset.has(n.start)) onset.set(n.start, new Set())
+    onset.get(n.start).add(pc(n.midi))
+  }
+  for (const pitches of onset.values()) {
+    if (pitches.size < 3) continue
+    for (const root of pitches) {
+      for (const [suffix, intervals] of Object.entries(chords)) {
+        if (intervals.length === pitches.size && intervals.every(i => pitches.has(pc(root + i)))) {
+          return names[root] + suffix
+        }
+      }
+    }
+  }
+  return ''
+}
+
+export function indexTrack(track) {
+  const { tuning, notes, bars, capo } = track
+  const strings = tuning.map(() => [])
+  let lastFret = 22
+  for (const n of notes) {
+    strings[n.string - 1].push(n)
+    lastFret = Math.max(lastFret, capo + n.fret, capo + (n.slideTo || 0))
+  }
+  const measures = bars.map(bar => {
+    const section = notes.slice(upperBound(notes, bar.start - .00001), upperBound(notes, bar.end - .00001))
+    const chord = bar.chord || suggestChord(section)
+    return { ...bar, notes: section, chord, inferred: !bar.chord && !!chord }
+  })
+  const standardIntervals = tuning.length === 6 && tuning.every((p, i) => p - standard[i] === tuning[0] - standard[0])
+  return { ...track, strings, measures, lastFret, standardIntervals }
+}
+
+export function activeAt(track, time) {
+  const active = []
+  for (const string of track.strings) {
+    const i = upperBound(string, time) - 1
+    if (i >= 0 && string[i].end > time) active.push(string[i])
+  }
+  return active
+}
+
+// Keep the current hand position steady until the phrase leaves the inner frets.
+// The renderer damps changes in these targets instead of cutting to a new camera.
+export function focusAt(track, active, time, width, previous) {
+  const next = upperBound(track.notes, time)
+  const lead = active.length ? active : [track.notes[next] || track.notes.at(-1)]
+  const stops = lead.flatMap(n => [n.fret, n.slideTo ?? n.fret])
+  const low = track.capo + Math.min(...stops)
+  const high = track.capo + Math.max(...stops)
+  const span = Math.min(track.lastFret, Math.max(width < 600 ? 4 : width < 850 ? 6 : 8, high - low + 1))
+  if (previous && previous[1] - previous[0] === span &&
+    low >= previous[0] + (previous[0] ? 1 : 0) && high <= previous[1] - (previous[1] === track.lastFret ? 0 : 1)) return previous
+  // Preserve some room for upcoming higher frets, without pushing an open
+  // string or the lower endpoint of a wide slide out of the frame.
+  const start = clamp(Math.round((low + high) / 2) - Math.floor(span * .4),
+    Math.max(0, high - span), Math.min(low, track.lastFret - span))
+  return [start, start + span]
+}
+
+// Standard-tuning CAGED root anchors, in low-to-high fret order for C. The
+// displayed shape is a nearby position, not a claim about the player's fingers.
+function shapeAt(track, root, fret) {
+  if (!track.standardIntervals) return null
+  let closest
+  for (const [shape, center] of Object.entries({ C: 1, A: 4, G: 6, E: 9, D: 11 })) {
+    const base = pc(center + root - (track.tuning[0] - 64))
+    for (let at = base - 12; at <= track.lastFret + 3; at += 12) {
+      if (!closest || Math.abs(fret - at) < Math.abs(fret - closest.at)) closest = { shape, at }
+    }
+  }
+  return closest
+}
+
+export function analysis(track, bar, key, overlay, anchor) {
+  const tonic = key || bar.key || 'C'
+  const minor = tonic.endsWith('m')
+  const chord = /^([A-G][b#♯♭]?)([^/]*)/.exec(bar.chord)
+  const chordNotes = chord && Object.hasOwn(chords, chord[2]) && chords[chord[2]]
+  const useChord = overlay === 'chord' && !!chordNotes
+  const root = rootOf(useChord ? chord[1] : tonic)
+  const diatonic = minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11]
+  const pentatonic = minor ? [0, 3, 5, 7, 10] : [0, 2, 4, 7, 9]
+  const shape = shapeAt(track, root, anchor)
+  const intervals = useChord ? chordNotes : overlay === 'diatonic' ? diatonic : pentatonic
+  const name = useChord ? bar.chord + ' 和弦音' :
+    pitch(root) + (minor ? ' 小调' : ' 大调') + (overlay === 'diatonic' ? '音阶' : '五声音阶')
+  return { name, root, intervals, shape, useChord, isShape: overlay === 'shape' && !!shape,
+    degree: midi => degrees[pc(midi - root)], fallback: overlay === 'chord' && !useChord }
+}
+
+export function markersFor(track, focus, range, active, time, scale, mode, label) {
+  const markers = []
+  if (mode !== 'play' && range === 'focus') {
+    const [min, max] = focus
+    const center = scale.isShape ? scale.shape.at : Math.round((min + max) / 2)
+    const left = Math.max(track.capo, min, center - (scale.isShape ? 2 : 3))
+    const right = Math.min(max, center + 2)
+    track.tuning.forEach((open, i) => {
+      for (let f = left; f <= right; f++) {
+        const midi = open + f
+        const deg = pc(midi - scale.root)
+        if (scale.intervals.includes(deg)) {
+          markers.push({ string: i + 1, fret: f - track.capo, label: label(midi, f - track.capo), kind: deg ? 'scale' : 'root' })
+        }
+      }
+    })
+  }
+  for (const n of active) {
+    const midi = n.midi + fretAt(n, time) - n.fret + bendAt(n, time)
+    markers.push({ string: n.string, fret: n.fret, kind: 'active', label: n.dead ? '×' : label(midi, fretAt(n, time)) })
+  }
+  return markers
+}
