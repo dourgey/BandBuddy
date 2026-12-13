@@ -2,7 +2,7 @@
 
 官网与[工具箱](https://tool.bandbuddy.cn/)是独立发布的静态站点，共用仓库中的 `site/` 目录。工具箱的发布和验证见[工具箱部署](TOOLBOX.md)。
 
-## 当前生产环境（2026-12-13）
+## 当前生产环境（2026-12-14）
 
 - 主站：https://bandbuddy.cn/
 - www：https://www.bandbuddy.cn/，301 跳转到 HTTPS 主站；HTTP 同样跳转 HTTPS。
@@ -11,7 +11,7 @@
 - GoDaddy：A `@` → `47.80.22.102`，`tool` 同样指向 `47.80.22.102`，两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
 - Nginx：复用现有 Docker 容器 `nginx`，保留其余站点。
 - 网站版本目录：`/home/admin/apps/nginx/bandbuddy/releases/<UTC 时间戳>/`。
-- 当前链接：`/home/admin/apps/nginx/bandbuddy/current` → `releases/20261213T092018Z-tools-f7888c951cd7`。
+- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261213T184053Z-guitar-514ec975c379`。
 - 站点配置：`/home/admin/apps/nginx/conf.d/bandbuddy.cn.conf`；仓库模板：`deploy/website/bandbuddy.cn.conf`。
 - 容器网站目录：`/usr/share/nginx/html/bandbuddy/current`。
 - 主机 `/etc/letsencrypt` 挂载为容器 `/etc/nginx/ssl/host-letsencrypt`。不要使用旧主机的容器证书路径。
@@ -20,6 +20,8 @@
 ## 更新静态网页
 
 主站导航的「工具箱」指向独立的 HTTPS 子域。只更新主站时，请保留子域的 Nginx 配置和版本目录。
+
+桌面导航和手机菜单均提供吉他谱可视化入口。工具、两款 3D 模型和伴奏音色库随主站发布。[吉他谱可视化](https://bandbuddy.cn/tools/guitar.html)
 
 本地预览：
 

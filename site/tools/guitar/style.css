@@ -180,7 +180,8 @@ dialog input,dialog select{background:#0b1117;border:1px solid var(--line);paddi
   header .end,.title,.tab-heading .end{gap:8px}
   .brand{font-size:1.32em}
   .brand img{width:1.4em;height:1.4em}
-  h1,.slash{display:none}
+  h1{white-space:nowrap}
+  .slash{display:none}
   .song{display:grid;grid-template-columns:minmax(0,1fr) auto;padding:.45em 3px;gap:5px}
   .meta{grid-row:2;grid-column:1;min-width:0;font-size:.88em;color:var(--muted)}
   .meta>span{padding-inline:.55em}
@@ -233,6 +234,7 @@ dialog input,dialog select{background:#0b1117;border:1px solid var(--line);paddi
   #volume{width:clamp(48px,21vw,120px)}
 }
 @media(max-width:500px){
+  .brand span{display:none}
   #shape i,.effect svg{display:none}
   #gesture{display:contents}
   #technique{color:var(--gold);font-size:.95em}
@@ -247,6 +249,7 @@ dialog input,dialog select{background:#0b1117;border:1px solid var(--line);paddi
   .modes i:not(.select i),.title small{display:none}
   #model-select{width:51%}
   .brand{font-size:1.2em}
+  header .end{gap:4px}
   #upload{padding-inline:.6em}
   .theory{column-gap:7px}
   #degrees{gap:4px}
