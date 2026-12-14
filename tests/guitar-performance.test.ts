@@ -48,6 +48,54 @@ describe('guitar visualization', () => {
     expect(markers.every((m: { fret: number }) => m.fret >= 0)).toBe(true)
   })
 
+  it.each(['pentatonic', 'shape'])('covers every position on a 24-fret neck for %s', overlay => {
+    const scale = analysis(lead, lead.measures[0], 'Am', overlay, 6)
+    const markers = markersFor(lead, [4, 9], 'neck', [], 0, scale, 'degree', scale.degree, 24)
+    const highE = markers.filter(m => m.string === 1)
+    expect(highE.map(m => m.fret)).toEqual([0, 3, 5, 8, 10, 12, 15, 17, 20, 22, 24])
+    expect(highE.filter(m => m.kind === 'root').map(m => m.fret)).toEqual([5, 17])
+    expect(highE.at(-1)).toMatchObject({ label: '5', kind: 'scale' })
+    expect(highE.filter(m => m.dim).map(m => m.fret)).toEqual(
+      overlay === 'shape' ? [0, 3, 10, 12, 15, 17, 20, 22, 24] : []
+    )
+    expect(new Set(markers.map(m => m.string)).size).toBe(6)
+    const focus = markersFor(lead, [4, 9], 'focus', [], 0, scale, 'degree', scale.degree, 24)
+    expect(focus.length).toBeGreaterThan(0)
+    expect(focus.every(m => m.fret >= 4 && m.fret <= 9)).toBe(true)
+  })
+
+  it('starts at the capo and ends at the physical neck limit with relative fret labels', () => {
+    const track = indexTrack({ ...demo.tracks[0], capo: 2 })
+    const scale = analysis(track, track.measures[0], 'F#m', 'pentatonic', 8)
+    const label = (_midi: number, fret: number) => String(fret)
+    const markers = markersFor(track, [6, 11], 'neck', [], 0, scale, 'fret', label, 24)
+    expect(markers.every(m => m.fret >= 0 && m.fret <= 22)).toBe(true)
+    expect(markers).toContainEqual({ string: 1, fret: 0, label: '0', kind: 'root' })
+    expect(markers).toContainEqual({ string: 1, fret: 22, label: '22', kind: 'scale' })
+  })
+
+  it('maps diatonic notes across all four bass strings through fret 20', () => {
+    const bass = indexTrack(demo.backing[0].visual)
+    const scale = analysis(bass, bass.measures[0], 'C', 'diatonic', 4)
+    const markers = markersFor(bass, [2, 8], 'neck', [], 0, scale, 'pitch', pitch)
+    expect(new Set(markers.map(m => m.string))).toEqual(new Set([1, 2, 3, 4]))
+    expect(markers.every(m => m.fret <= 20)).toBe(true)
+    expect(markers).toContainEqual({ string: 4, fret: 0, label: 'E', kind: 'scale' })
+    expect(markers).toContainEqual({ string: 4, fret: 20, label: 'C', kind: 'root' })
+  })
+
+  it('shows only the selected chord tones across a 22-fret neck and honors play-only views', () => {
+    const scale = analysis(lead, { chord: 'E7' }, 'Am', 'chord', 6)
+    const active = activeAt(lead, 0)
+    const markers = markersFor(lead, [4, 9], 'neck', active, 0, scale, 'pitch', pitch)
+    const lowE = markers.filter(m => m.string === 6)
+    expect(lowE.map(m => m.fret)).toEqual([0, 4, 7, 10, 12, 16, 19, 22])
+    const sounding = [{ string: 3, fret: 7, label: 'D', kind: 'active' }]
+    expect(markers.filter(m => m.kind === 'active')).toEqual(sounding)
+    expect(markersFor(lead, [4, 9], 'neck', active, 0, scale, 'play', pitch)).toEqual(sounding)
+    expect(markersFor(lead, [4, 9], 'whole', active, 0, scale, 'pitch', pitch)).toEqual(sounding)
+  })
+
   it('infers simultaneous triads only and respects a printed chord over a guess', () => {
     const notes = [60, 64, 67].map((midi, i) => ({ string: 3-i, midi, start: 0, end: 1, fret: 3+i }))
     const bar = { start: 0, end: 2 }

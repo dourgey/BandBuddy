@@ -20,6 +20,14 @@ function guitarStaff(track) {
       voice.beats.some(beat => beat.notes.some(note => note.isStringed)))))
 }
 
+function instrument(track) {
+  if (track.isPercussion) return 'drums'
+  const program = track.playbackInfo.program
+  if (program >= 32 && program <= 39 ||
+      /\bbass\b|bajo|贝斯|貝斯|低音吉他|贝司|ベース/i.test(track.name) &&
+      track.staves.some(s => s.tuning.length >= 4 && s.tuning.length <= 6 && s.tuning.at(-1) <= 35)) return 'bass'
+}
+
 // A GP3-5 header does not declare its ANSI code page. Prefer GBK when
 // there are consecutive double-byte characters in the saved title.
 function binaryEncoding(bytes) {
@@ -53,7 +61,7 @@ export function parseScore(bytes) {
     const staff = guitarStaff(track)
     if (staff) tracks.push({ name: track.name.trim() || `吉他 ${track.index + 1}`, staff })
   }
-  if (!tracks.length) throw new Error('没有找到含弦品信息的 6 至 8 弦吉他轨道。')
+  if (!tracks.length && !score.tracks.some(instrument)) throw new Error('没有找到可以展示的吉他、贝斯或鼓组轨道。')
   return { title: score.title, artist: score.artist, tracks, score }
 }
 
@@ -287,10 +295,22 @@ export function buildSong({ title, tracks, score }) {
   }
   const timing = playback(score, parts)
   const playable = tracks.map(track => guitarTrack(track, timing)).filter(Boolean)
-  if (!playable.length) throw new Error('这条吉他轨没有可播放的音符。')
   const backing = []
   for (const part of parts.values()) {
-    if (part.notes.length) backing.push(backingTrack(part, timing.seconds))
+    if (!part.notes.length) continue
+    const sound = backingTrack(part, timing.seconds)
+    const kind = instrument(part.track)
+    // Keep GM playback intact. Bass positions come from the written part,
+    // whereas drums use the playback notes (including rolls and repetitions).
+    if (kind) {
+      const staff = part.track.staves.find(s => s.tuning.length >= 4 && s.tuning.length <= 6) ?? part.track.staves[0]
+      const tab = kind === 'bass' && staff.tuning.length ? guitarTrack({ name: sound.name, staff }, timing) : null
+      const bars = tab?.bars ?? collectBeats(staff, timing.lookup, timing.seconds).bars
+      sound.visual = { kind, name: sound.name, bars, duration: bars.at(-1).end, capo: tab?.capo || 0,
+        tuning: tab?.tuning, notes: tab?.notes ?? sound.notes }
+    }
+    backing.push(sound)
   }
+  if (!playable.length && !backing.some(part => part.visual)) throw new Error('吉他、贝斯和鼓组轨道均没有可播放的音符。')
   return { title, tracks: playable, backing }
 }

@@ -99,7 +99,7 @@ export function createGrid(canvas) {
   return frame => {
     const { ctx, w, h } = prepare(canvas)
     const { track, active, markers, range, focus, time, playing } = frame
-    const [first, last] = range === 'focus' ? focus : [0, track.lastFret]
+    const [first, last] = range === 'focus' ? focus : [0, frame.lastFret]
     const now = performance.now()
     const ease = reduced.matches ? 1 : 1 - Math.exp(-Math.min(50, now - previous) / 100)
     previous = now
@@ -122,7 +122,7 @@ export function createGrid(canvas) {
     ctx.beginPath()
     ctx.rect(gutter - 2, 0, right - gutter + 4, h)
     ctx.clip()
-    for (let f = 0; f <= track.lastFret; f++) {
+    for (let f = 0; f <= frame.lastFret; f++) {
       const cx = x(f)
       if (cx < gutter - step || cx > right + step) continue
       const highlight = [3, 5, 7, 9, 0].includes(f % 12)
@@ -165,7 +165,7 @@ export function createGrid(canvas) {
       ctx.shadowColor = '#ffb721'
       dot(ctx, cx, cy, r, on ? gold : root ? '#58371e' : '#0c2530', edge)
       ctx.shadowBlur = 0
-      if (r < 6.5 && !on) return
+      if (r < 6.5 && !on && range !== 'neck') return
       ctx.font = font(Math.max(9, r * 1.2), 600)
       ctx.fillStyle = on ? '#0a1016' : edge
       ctx.fillText(label, cx, cy, r * 1.8)
@@ -183,10 +183,43 @@ export function createGrid(canvas) {
           marker(cx + peak * step, cy, frame.label(note.midi + peak, m.fret + peak), 'target')
         }
       }
+      if (m.dim) ctx.globalAlpha = .62
       marker(cx, cy, m.label, m.kind)
+      if (m.dim) ctx.globalAlpha = 1
     }
     ctx.restore()
   }
+}
+
+export function drumPads(canvas, { active, time }) {
+  const { ctx, w, h } = prepare(canvas)
+  const r = Math.min(w / 10.6, h / 5.65)
+  const top = h / 2
+  const pad = (dx, dy, size, label, target, cymbal) => {
+    const x = w / 2 + r * dx, y = top + r * dy
+    const strike = active.find(n => n.target === target)
+    const amount = strike ? Math.max(.25, 1 - (time - strike.start) / .16) : 0
+    const radius = size * r
+    ctx.save()
+    ctx.shadowBlur = amount * 25
+    ctx.shadowColor = gold
+    dot(ctx, x, y, radius, amount ? gold : cymbal ? '#473721' : '#23292e', cymbal ? gold : mint)
+    ctx.shadowBlur = 0
+    line(ctx, amount ? '#926210' : '#ffffff25', 1, x-radius*.61,y+radius*.45,x+radius*.61,y+radius*.45)
+    ctx.font = font(clamp(radius * .42, 9, 18), 600)
+    ctx.fillStyle = amount ? '#18100d' : white
+    ctx.fillText(label, x, y, radius * 1.65)
+    ctx.restore()
+  }
+  pad(-3.61,.14,1,'踩镲','Hat',true)
+  pad(-2.75,-1.78,.83,'吊镲','Crash',true)
+  pad(-.97,-1.2,.86,'高嗵','High')
+  pad(1,-1.2,.87,'中嗵','Low')
+  pad(2.76,-1.8,.8,'吊镲','China',true)
+  pad(3.93,-.28,.94,'叮叮镲','Ride',true)
+  pad(-1.9,1.28,1.05,'军鼓','Snare')
+  pad(.32,1.07,.91,'底鼓','Kick')
+  pad(2.54,1.54,1.06,'地嗵','Floor')
 }
 
 function tabRows(measures, first, last, capacity) {
@@ -276,7 +309,7 @@ export function createTab(canvas, seek) {
       ctx.font = font(Math.max(10, base * .82))
       track.tuning.forEach((midi, i) => {
         ctx.fillStyle = muted
-        ctx.fillText(pitch(midi), left / 2, row(i + 1))
+        ctx.fillText(track.kind === 'drums' ? midi : pitch(midi), left / 2, row(i + 1), left - 6)
         line(ctx, staff, 1, left, row(i + 1), right, row(i + 1))
       })
       for (const [i, bar] of measures.slice(start, start + count).entries()) {
@@ -326,7 +359,7 @@ export function createTab(canvas, seek) {
           const cx = x(note.start), cy = row(note.string)
           const on = currentRow && active.includes(note)
           const size = Math.max(8, Math.min(base, unit * .86))
-          const text = note.dead ? '×' : String(note.fret)
+          const text = note.symbol ?? (note.dead ? '×' : String(note.fret))
           ctx.font = font(size, 650)
           const dx = Math.min(unit * .48, ctx.measureText(text).width / 2 + (on ? 7 : 4))
           ctx.fillStyle = on ? accent : background

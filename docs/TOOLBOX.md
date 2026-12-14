@@ -7,7 +7,7 @@
 - `site/toolbox/` 包含入口、共享样式和点云插画。工具箱和吉他谱页面共用主站的配色和主题脚本，官网和工具箱之间的链接会传递明暗偏好。
 - `site/separate/` 在本机执行音频处理。详见[网页分离说明](WEB_SEPARATION.md)。如修改已缓存文件，包括共享的 `toolbox/common.css`，请同步递增 `site/separate/offline.js` 的缓存版本。
 - `site/metronome/` 使用 AudioWorklet 在音频线程逐采样计时，跨块保留小数余量。调整速度时保留当前拍的相对位置。BPM 表示每分钟点击数，6/8 每小节响六下。设置保存在当前浏览器，重新打开时保持停止状态。
-- `site/guitar/` 在浏览器内解析 Guitar Pro 文件并提供变速循环、3D 电吉他、指板和六线谱。[工具说明](../scripts/guitar-web/README.md)
+- `site/guitar/` 在浏览器内解析 Guitar Pro 文件。吉他、贝斯和鼓组支持独奏、合奏、变速循环及跟随播放的双行谱。[工具说明](../scripts/guitar-web/README.md)
 
 在仓库根目录执行以下命令。预览地址为 [localhost 工具箱](http://127.0.0.1:8766/toolbox/)。
 

@@ -2,8 +2,8 @@ import * as icons from './vendor/icons.js'
 import { demo } from './demo.js'
 import { Player } from './player.js'
 import { activeAt, analysis, bendAt, clamp, focusAt, fretAt, indexTrack, markersFor,
-  names, octaveName, pitch, standard, upperBound } from './music.js'
-import { createGrid, createTab, drawCurve } from './views.js'
+  modelFrets, names, octaveName, pitch, standard, upperBound } from './music.js'
+import { createGrid, createTab, drawCurve, drumPads } from './views.js'
 
 const $ = id => document.getElementById(id)
 function icon(element, name) {
@@ -17,7 +17,11 @@ const drawTab = createTab($('tab'), time => player.seek(time))
 const params = new URLSearchParams(location.search)
 let mode = params.get('mode') === 'grid' ? 'grid' : '3d'
 let range = ['whole', 'neck'].includes(params.get('range')) ? params.get('range') : 'focus'
-if (params.get('model') === 'tele') $('model').value = 'tele'
+if (['tele', 'prs', 'jem'].includes(params.get('model'))) $('model').value = params.get('model')
+const isKit = () => track.kind === 'drums'
+const currentModel = () => track.kind || $('model').value
+let preferredMode = mode, stringRange = range, drumRange = range === 'whole' ? 'whole' : 'focus'
+let loadedModel, loadingModel, selecting = 0
 if (params.get('label') === 'play') $('label').value = 'play'
 let overlay = 'pentatonic', key = ''
 let track, index = 0, focus, guitar, modelRequest = 0
@@ -44,42 +48,68 @@ function updateSlider(input) {
 }
 
 function showRange(value) {
-  range = mode === 'grid' && value === 'whole' ? 'neck' : value
+  range = isKit() ? (value === 'whole' ? 'whole' : 'focus') : mode === 'grid' && value === 'whole' ? 'neck' : value
   for (const button of document.querySelectorAll('[data-range]')) {
     button.setAttribute('aria-pressed', button.dataset.range === range)
-    button.hidden = mode === 'grid' && button.dataset.range === 'whole'
+    const target = button.dataset.range
+    button.hidden = isKit() ? mode === 'grid' || target === 'neck' : mode === 'grid' && target === 'whole'
+    if (target === 'whole') button.textContent = isKit() ? '全鼓组' : '整琴'
+    if (target === 'focus') button.textContent = isKit() ? '鼓手视角' : '演奏区'
   }
   $('stage').classList.toggle('whole', range === 'whole')
   redraw = true
 }
 
-const canRender = () => track.tuning.length === 6 && track.lastFret <= 22
+function canRender() {
+  if (isKit()) return true
+  if (track.kind === 'bass') return track.tuning.length === 4 && track.lastFret <= modelFrets.bass
+  return track.tuning.length === 6 && track.lastFret <= modelFrets[currentModel()]
+}
 async function showMode(value) {
   if (value === '3d' && !canRender()) {
-    notify('这条轨道超出六弦 22 品模型的范围，已使用简洁指板。')
+    notify('弦数或品位超出当前模型范围，已使用简洁指板。')
     value = 'grid'
   }
   mode = value
-  const request = ++modelRequest
+  const model = currentModel()
+  document.body.dataset.kind = track.kind || 'guitar'
   for (const button of document.querySelectorAll('[data-mode]')) {
     button.setAttribute('aria-pressed', mode === button.dataset.mode)
   }
-  $('model-select').hidden = mode === 'grid'
-  showRange(range)
+  $('model-select').hidden = mode === 'grid' || !!track.kind
+  $('instrument-name').hidden = mode === 'grid' || !track.kind
+  setText('instrument-name', isKit() ? 'TAMA Starclassic' : 'Fender Precision Bass')
+  showRange(isKit() ? drumRange : stringRange)
+  if (mode === '3d' && loadingModel === model) return
+  const request = ++modelRequest
+  loadingModel = null
+  if (mode === '3d' && loadedModel === model) {
+    $('loading').hidden = true
+    return
+  }
   $('loading').hidden = mode === 'grid'
   if (mode === 'grid') {
     guitar?.dispose()
     guitar = null
+    loadedModel = null
     $('stage').querySelector('.view')?.remove()
     $('grid').hidden = false
     return
   }
+  loadingModel = model
+  if (loadedModel && (['bass', 'drums'].includes(loadedModel) || track.kind)) {
+    guitar?.dispose()
+    guitar = null
+    loadedModel = null
+    $('stage').querySelector('.view')?.remove()
+    $('grid').hidden = false
+  }
   const host = document.createElement('div')
   host.className = 'view'
   try {
-    const { createGuitar } = await import('./guitar3d.js')
+    const create = isKit() ? (await import('./drums3d.js')).createDrums : (await import('./guitar3d.js')).createGuitar
     if (request !== modelRequest) return
-    const loaded = await createGuitar(host, $('model').value)
+    const loaded = await create(host, model, () => { redraw = true })
     if (request !== modelRequest) {
       loaded.dispose()
       return
@@ -88,31 +118,52 @@ async function showMode(value) {
     $('stage').querySelector('.view')?.remove()
     $('stage').append(host)
     guitar = loaded
+    loadedModel = model
+    loadingModel = null
     $('grid').hidden = true
     $('loading').hidden = true
     redraw = true
   } catch {
     if (request !== modelRequest) return
     showMode('grid')
-    notify('未能载入 3D 模型，已切换为简洁指板。请检查浏览器的 WebGL 2 和硬件加速设置。')
+    notify('未能载入模型，已切换为简洁视图。请检查 WebGL 2 与硬件加速。')
   }
 }
 
 function selectTrack(selected) {
   player.select(selected)
   track = player.track
+  const drums = isKit()
+  const title = drums ? '鼓谱' : ({ 4:'四线谱', 5:'五线谱', 6:'六线谱', 7:'七线谱', 8:'八线谱' }[track.tuning.length] || '指法谱')
+  setText('tab-name',title)
+  $('tab').setAttribute('aria-label',title + '，上行演奏，下行预览。点击定位')
+  document.querySelector('.tab').setAttribute('aria-label',title)
+  document.querySelector('.instrument').setAttribute('aria-label',drums ? '动态鼓组' : '动态指板')
+  document.querySelector('.theory').hidden = drums
+  $('label').parentElement.hidden = drums
+  $('distortion').parentElement.hidden = !player.selected.guitar
+  $('grid').setAttribute('aria-label', drums ? '简洁鼓垫' : '简洁指板')
+  document.querySelector('[data-mode=grid]').lastChild.textContent = drums ? '简洁鼓垫' : '简洁指板'
+  document.querySelector('[data-mode="3d"]').lastChild.textContent = drums ? '立体鼓组' : '吉他英雄'
+  setText('loading',drums ? '正在加载 TAMA 鼓组…' : '正在加载「吉他英雄」…')
+  document.querySelector('.legend span').textContent = drums ? '当前击打' : '当前音'
+  if (!track.kind && track.lastFret > 22 && track.lastFret <= 24 && !canRender()) $('model').value = 'prs'
+  for (const option of $('model').options) {
+    option.disabled = !track.kind && track.lastFret > modelFrets[option.value]
+  }
   $('track').value = selected
   $('distortion').value = Math.round(player.distortion * 100)
   showDistortion()
-  const tuning = track.standardIntervals && track.tuning[0] === standard[0]
+  const tuning = drums ? '标准鼓组' : track.standardIntervals && track.tuning[0] === standard[0]
     ? '标准调弦' : [...track.tuning].reverse().map(pitch).join(' ')
   setText('tuning', tuning + (track.capo ? ' · Capo ' + track.capo : ''))
-  $('tuning').title = [...track.tuning].reverse().map(octaveName).join('  ')
+  $('tuning').title = drums ? 'General MIDI' : [...track.tuning].reverse().map(octaveName).join('  ')
   $('seek').max = track.duration
   setText('duration', formatTime(track.duration))
   focus = null
   redraw = true
-  if (mode === '3d' && !canRender()) showMode('3d')
+  showMode(preferredMode)
+  if (track.inferredFingering) notify('这条贝斯轨没有弦品标记，已按音高估算指法。')
 }
 
 const solo = document.querySelector('[data-mix=solo]')
@@ -135,7 +186,7 @@ async function changeMix(ensemble) {
     try {
       await player.prepareBacking()
     } catch {
-      if (player.parts === parts) notify('伴奏音色加载失败，请检查网络后重试。当前吉他仍可播放。')
+      if (player.parts === parts) notify('伴奏音色加载失败，请检查网络后重试。请重新选择音轨。')
       return
     } finally {
       if (player.parts === parts) {
@@ -153,15 +204,21 @@ all.onclick = () => changeMix(true)
 
 function loadSong(song, fallbackTitle = '') {
   const title = song.title?.trim() || fallbackTitle
+  selecting++
   player.load(song.tracks.map(indexTrack), song.backing)
   mixing = false
   key = ''
   $('title').textContent = title
   $('title').title = title
-  $('track').replaceChildren(...song.tracks.map((t, i) => new Option(t.name, i)))
+  $('track').replaceChildren(...player.visible.map((p, i) => {
+    const name = p.track.name
+    const prefix = p.visual?.kind === 'drums' ? '鼓组' : p.visual ? '贝斯' : ''
+    return new Option(!prefix || name.includes(prefix) ? name : prefix + ' · ' + name, i)
+  }))
   $('demo').hidden = song !== demo
   $('credit').hidden = song === demo
-  selectTrack(0)
+  const initial = song === demo ? player.visible.findIndex(p => p.visual?.kind === params.get('model')) : -1
+  selectTrack(Math.max(0,initial))
   showMix()
 }
 
@@ -174,10 +231,11 @@ async function readSong(file) {
     return
   }
   player.pause()
+  selecting++
   pending = true
   showMix()
   $('track').disabled = $('upload').disabled = $('restore').disabled = true
-  notify('正在读取吉他谱…', 0)
+  notify('正在读取乐谱…', 0)
   let worker, timeout
   try {
     worker = new Worker(new URL('./reader.js', import.meta.url), { type: 'module' })
@@ -188,8 +246,8 @@ async function readSong(file) {
       worker.onerror = () => reject(new Error('读谱组件加载失败，请刷新页面再试。'))
       worker.postMessage({ bytes }, [bytes.buffer])
     })
-    loadSong(data, file.name.replace(/\.[^.]+$/, ''))
     notify(/\.gtp$/i.test(file.name) ? '旧版 GTP 兼容为实验功能，请核对弦品和节奏。' : '')
+    loadSong(data, file.name.replace(/\.[^.]+$/, ''))
   } catch (error) {
     notify(error.message)
   } finally {
@@ -201,7 +259,20 @@ async function readSong(file) {
   }
 }
 
-$('track').onchange = event => selectTrack(Number(event.target.value))
+$('track').onchange = async event => {
+  const next = Number(event.target.value)
+  const token = ++selecting
+  if (!player.visible[next].guitar && !player.playSample && player.playing) {
+    try { await player.prepareBacking() }
+    catch {
+      if (token !== selecting) return
+      $('track').value = player.visible.indexOf(player.selected)
+      notify('伴奏音色加载失败，请检查网络后重试。')
+      return
+    }
+  }
+  if (token === selecting) selectTrack(next)
+}
 $('upload').onclick = () => $('file').click()
 $('file').onchange = event => {
   const file = event.target.files[0]
@@ -304,11 +375,16 @@ document.addEventListener('keydown', e => {
 document.addEventListener('bandbuddy-theme-change', () => { redraw = true })
 
 document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
-  if (mode !== b.dataset.mode) showMode(b.dataset.mode)
+  preferredMode = b.dataset.mode
+  if (mode !== preferredMode) showMode(preferredMode)
 })
-document.querySelectorAll('[data-range]').forEach(b => b.onclick = () => showRange(b.dataset.range))
+document.querySelectorAll('[data-range]').forEach(b => b.onclick = () => {
+  if (isKit()) drumRange = b.dataset.range
+  else stringRange = b.dataset.range
+  showRange(b.dataset.range)
+})
 $('label').onchange = () => redraw = true
-$('model').onchange = () => showMode('3d')
+$('model').onchange = () => { focus = null; showMode('3d') }
 $('fullscreen').hidden = !document.fullscreenEnabled
 $('fullscreen').onclick = async () => {
   try {
@@ -408,8 +484,8 @@ function drawTheory(frame, bar, scale) {
   setText('technique', techniques[note?.technique] || '')
   $('curve').hidden = !(note?.bend || note?.vibrato || note?.slideTo != null)
   if (!$('curve').hidden) drawCurve($('curve'), note, time)
-  const solo = range !== 'focus' || labelMode === 'play'
-  $('root-legend').hidden = $('scale-legend').hidden = solo
+  const onlyActive = range === 'whole' || labelMode === 'play'
+  $('root-legend').hidden = $('scale-legend').hidden = onlyActive
   setText('scale-legend', scale.useChord ? '和弦音' : '音阶音')
   const detail = active.map(n => {
     if (n.dead) return n.string + ' 弦 ×'
@@ -420,6 +496,9 @@ function drawTheory(frame, bar, scale) {
     return n.string + ' 弦 ' + n.fret + ' 品   ' + name + (n.finger != null ? '   指法 ' + n.finger : '')
   })
   setText('detail', detail.join('  ') || '休止')
+  drawPosition(bar,time)
+}
+function drawPosition(bar,time) {
   const tempo = bar.tempos?.findLast(change => change.start <= time)
   setText('tempo', Math.round(tempo?.bpm ?? bar.bpm) + ' BPM')
   setText('meter', bar.numerator + '/' + bar.denominator)
@@ -433,22 +512,28 @@ function render() {
   const chord = measure.chords?.findLast(c => c.start <= time)
   const bar = measure.chords?.length ? { ...measure, chord: chord?.name || '' } : measure
   const active = activeAt(track, time)
-  focus = focusAt(track, active, time, $('stage').clientWidth, focus)
-  const scale = analysis(track, bar, key, overlay, (focus[0] + focus[1]) / 2 - 1)
+  const drums = isKit()
+  focus = drums ? [0, 0] : focusAt(track, active, time, $('stage').clientWidth, focus)
+  const scale = drums ? null : analysis(track, bar, key, overlay, (focus[0] + focus[1]) / 2 - 1)
   const labelMode = $('label').value
   const label = (midi, fret) => labelMode === 'pitch' ? pitch(midi) :
     ['fret', 'play'].includes(labelMode) ? String(Math.round(fret)) : scale.degree(midi)
-  const markers = markersFor(track, focus, range, active, time, scale, labelMode, label)
-  const frame = { track, time, index, playing, loop, range, active, markers, labelMode, focus, label,
+  const lastFret = !drums && canRender() ? modelFrets[currentModel()] : track.lastFret
+  const markers = drums ? [] : markersFor(track, focus, range, active, time, scale, labelMode, label, lastFret)
+  const frame = { track, time, index, playing, loop, range, active, markers, labelMode, focus, label, lastFret,
     bend: n => bendAt(n, time), fret: n => fretAt(n, time) }
   if (guitar) {
     try { guitar.draw(frame) }
-    catch { showMode('grid'); notify('3D 渲染中断，已切换为简洁指板。') }
+    catch { showMode('grid'); notify('3D 渲染中断，已切换为简洁视图。') }
   }
-  if (!guitar) drawGrid(frame)
+  if (!guitar) drums ? drumPads($('grid'), frame) : drawGrid(frame)
   if (redraw || time !== lastTime || playing !== lastPlaying) {
     drawTab(frame)
-    drawTheory(frame, bar, scale)
+    if (drums) {
+      $('root-legend').hidden = $('scale-legend').hidden = true
+      setText('detail', [...new Set(active.map(n => n.name))].join(' · ') || '休止')
+      drawPosition(bar,time)
+    } else drawTheory(frame, bar, scale)
     $('prev').disabled = !index
     $('next').disabled = index === track.bars.length - 1
     $('loop').setAttribute('aria-pressed', !!loop)
@@ -476,7 +561,6 @@ function tick(now) {
 loadSong(demo)
 volume(80)
 updateSpeed()
-showMode(mode)
 const resize = new ResizeObserver(() => redraw = true)
 resize.observe($('stage'))
 resize.observe($('tab'))

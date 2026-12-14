@@ -85,6 +85,8 @@ button[aria-pressed=true]{color:var(--gold);background:var(--picked)}
 .effect svg{width:1.55em;color:var(--gold)}
 #curve{width:46%;height:1.9em;min-width:0}
 #stage{height:clamp(168px,min(27.8vh,25vw),405px);position:relative;background:radial-gradient(ellipse at 50% 48%,#32281f,#130e0a 78%);overflow:hidden;isolation:isolate}
+#stage .inspectable{cursor:zoom-in;touch-action:pan-y pinch-zoom;user-select:none;-webkit-touch-callout:none}
+#stage .inspectable:active{cursor:grabbing}
 #stage.whole{height:clamp(190px,min(31.8vh,32vw),460px)}
 #grid,#stage .view,.notation canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 #loading{position:absolute;bottom:8px;right:1em;font-size:.78em;background:var(--surface);border-radius:6px;padding:.3em .7em;color:var(--muted);z-index:3}
@@ -274,4 +276,20 @@ dialog input,dialog select{background:var(--bg);border:1px solid var(--line);pad
   .legend{min-height:34px}
   .toolbar{height:50px}
   header>.row{height:46px}
+}
+#instrument-name{font-size:.96em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-kind=drums] .scopes:before{display:none}
+[data-kind=drums] #stage{height:clamp(250px,min(36.2vh,43vw),610px)}
+body[data-kind=drums] .notation{height:clamp(202px,26vh,337px)}
+@media(min-width:761px) and (max-height:810px){
+  [data-kind=drums] #stage{height:clamp(208px,calc(100vh - 514px),286px)}
+}
+[data-kind=drums] .scopes .group:has([data-range=focus][hidden]){display:none}
+@media(max-width:760px){
+  [data-kind=drums] #stage{height:clamp(194px,min(56vw,26vh),340px)}
+  body[data-kind=drums] .notation{height:clamp(194px,23vh,250px)}
+  [data-kind=drums] .scopes{justify-content:center}
+  [data-kind=drums] .scopes:has([data-range=focus][hidden]){display:none}
+  #instrument-name{font-size:.88em}
+  body:not([data-kind=guitar]) .speed{grid-column:1/-1}
 }

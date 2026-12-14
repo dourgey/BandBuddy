@@ -1,4 +1,4 @@
-import { activeAt, upperBound, bendAt, fretAt, clamp } from './music.js'
+import { indexPerformance, activeAt, upperBound, bendAt, fretAt, clamp } from './music.js'
 
 // A short noise burst travels around a lossy delay line. A fractional delay
 // compensates for the half-sample low-pass filter so each string stays in tune.
@@ -100,23 +100,24 @@ export class Player {
     for (const part of this.parts) part.channel?.disconnect()
     this.guitars = guitars.map(track => ({ track, guitar: true, distortion: 0 }))
     this.parts = this.guitars.concat(backing.map(track => ({
-      track, guitar: false,
+      track, guitar: false, visual: track.visual && indexPerformance(track.visual),
       longest: track.notes.reduce((max, n) => Math.max(max, n.end - n.start), 0),
     })))
-    this.selected = this.guitars[0]
+    this.visible = this.parts.filter(p => p.guitar || p.visual)
+    this.selected = this.visible[0]
     this.ensemble = false
     this.loop = null
     this.time = 0
   }
 
-  get track() { return this.selected.track }
-  get distortion() { return this.selected.distortion }
+  get track() { return this.selected.visual ?? this.selected.track }
+  get distortion() { return this.selected.distortion ?? 0 }
   get activeParts() { return this.ensemble ? this.parts : [this.selected] }
 
   select(index) {
-    if (this.selected === this.guitars[index]) return
+    if (this.selected === this.visible[index]) return
     this.tick()
-    this.selected = this.guitars[index]
+    this.selected = this.visible[index]
     // In ensemble mode only the fretboard and the edit target change.
     if (this.playing && this.origin != null && !this.ensemble) this.restart()
   }
@@ -124,8 +125,9 @@ export class Player {
   async prepareBacking() {
     if (this.playSample || this.parts.length === this.guitars.length) return
     this.connect()
-    const { loadBacking } = await import('./backing.js')
-    this.playSample = await loadBacking(this.context)
+    this.bank ??= import('./backing.js').then(m => m.loadBacking(this.context))
+    try { this.playSample = await this.bank }
+    catch (error) { this.bank = null; throw error }
   }
 
   setEnsemble(all) {
@@ -143,6 +145,7 @@ export class Player {
   }
 
   setDistortion(value) {
+    if (!this.selected.guitar) return
     this.selected.distortion = clamp(value, 0, 1)
     this.selected.amp?.setDistortion(this.selected.distortion)
   }
@@ -187,6 +190,7 @@ export class Player {
     this.playing = true
     try {
       await this.context.resume()
+      if (!this.selected.guitar) await this.prepareBacking()
       if (!this.playing) return
       if (this.time >= this.track.duration || (this.loop && (this.time >= this.loop.end || this.time < this.loop.start))) {
         this.time = this.loop?.start || 0
@@ -221,7 +225,7 @@ export class Player {
   seek(time) {
     this.time = clamp(time, 0, this.track.duration)
     if (this.loop && (this.time < this.loop.start || this.time >= this.loop.end)) this.loop = null
-    if (this.playing) this.restart()
+    if (this.playing && this.origin != null) this.restart()
   }
 
   setSpeed(speed) {

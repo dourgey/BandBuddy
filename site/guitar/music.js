@@ -1,4 +1,5 @@
 export const standard = [64, 59, 55, 50, 45, 40]
+export const modelFrets = { lp: 22, tele: 22, prs: 24, jem: 24, bass: 20 }
 export const names = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B']
 const degrees = ['1', '♭2', '2', '♭3', '3', '4', '♭5', '5', '♭6', '6', '♭7', '7']
 const pc = n => ((Math.round(n) % 12) + 12) % 12
@@ -69,17 +70,55 @@ function suggestChord(notes) {
   return ''
 }
 
+export const drumLanes = ['吊镲', '踩镲', '嗵鼓', '军鼓', '地嗵', '底鼓']
+// Map each GM event only once so the tab, pads and stick targets agree.
+const drumMap = new Map()
+function kit(keys, target, lane, name, symbol) {
+  for (const key of keys) drumMap.set(key, { target, string: lane, name, symbol })
+}
+kit([35, 36], 'Kick', 6, '底鼓', '●')
+kit([38, 39, 40], 'Snare', 4, '军鼓', '●')
+kit([37], 'Snare', 4, '边击', '×')
+kit([42], 'Hat', 2, '闭镲', '×')
+kit([44], 'Hat', 2, '脚踩镲', '+')
+kit([46], 'Hat', 2, '开镲', '○')
+kit([41, 43, 64, 66], 'Floor', 5, '地嗵', '●')
+kit([45, 47, 61, 63, 68], 'Low', 3, '中嗵', 'M')
+kit([48, 50, 60, 62, 65, 67], 'High', 3, '高嗵', 'H')
+kit([49, 55, 81], 'Crash', 1, '吊镲', '×')
+kit([52, 57, 58], 'China', 1, '右吊镲', '×')
+kit([51, 53, 56, 59, 80], 'Ride', 1, '叮叮镲', '◇')
+kit([54], 'Crash', 1, '铃鼓', '◆')
+const percussion = { target: 'Snare', string: 4, name: '打击乐', symbol: '◆' }
+
+export function indexPerformance(part) {
+  if (part.kind === 'drums') {
+    const notes = part.notes.map(n => ({ ...n, ...(drumMap.get(n.midi) ?? percussion), fret: 0 }))
+    return indexTrack({ ...part, notes, tuning: drumLanes })
+  }
+  if (part.tuning) return indexTrack(part)
+  // A MIDI-only bass line has no fingering. Use the lowest feasible fret.
+  const tuning = [43, 38, 33, 28]
+  if (part.notes.some(n => n.midi < 28)) tuning.push(23)
+  const notes = part.notes.map(n => {
+    const index = tuning.findIndex(midi => midi <= n.midi)
+    if (index < 0) return { ...n, string: tuning.length, fret: 0, dead: true }
+    return { ...n, string: index + 1, fret: n.midi - tuning[index] }
+  })
+  return indexTrack({ ...part, notes, tuning, inferredFingering: true })
+}
+
 export function indexTrack(track) {
   const { tuning, notes, bars, capo } = track
   const strings = tuning.map(() => [])
-  let lastFret = 22
+  let lastFret = track.kind === 'bass' ? 20 : 22
   for (const n of notes) {
     strings[n.string - 1].push(n)
     lastFret = Math.max(lastFret, capo + n.fret, capo + (n.slideTo || 0))
   }
   const measures = bars.map(bar => {
     const section = notes.slice(upperBound(notes, bar.start - .00001), upperBound(notes, bar.end - .00001))
-    const chord = bar.chord || suggestChord(section)
+    const chord = track.kind === 'drums' ? '' : bar.chord || suggestChord(section)
     return { ...bar, notes: section, chord, inferred: !bar.chord && !!chord }
   })
   const standardIntervals = tuning.length === 6 && tuning.every((p, i) => p - standard[i] === tuning[0] - standard[0])
@@ -88,6 +127,10 @@ export function indexTrack(track) {
 
 export function activeAt(track, time) {
   const active = []
+  if (track.kind === 'drums') {
+    for (let i = upperBound(track.notes, time) - 1; i >= 0 && track.notes[i].start > time - .2; i--) active.push(track.notes[i])
+    return active
+  }
   for (const string of track.strings) {
     const i = upperBound(string, time) - 1
     if (i >= 0 && string[i].end > time) active.push(string[i])
@@ -144,19 +187,23 @@ export function analysis(track, bar, key, overlay, anchor) {
     degree: midi => degrees[pc(midi - root)], fallback: overlay === 'chord' && !useChord }
 }
 
-export function markersFor(track, focus, range, active, time, scale, mode, label) {
+export function markersFor(track, focus, range, active, time, scale, mode, label, lastFret = track.lastFret) {
   const markers = []
-  if (mode !== 'play' && range === 'focus') {
+  if (mode !== 'play' && range !== 'whole') {
+    // The overview spans the actual instrument even if the song never visits
+    // the high frets. Tab numbers remain relative to the capo.
     const [min, max] = focus
     const center = scale.isShape ? scale.shape.at : Math.round((min + max) / 2)
-    const left = Math.max(track.capo, min, center - (scale.isShape ? 2 : 3))
-    const right = Math.min(max, center + 2)
+    const left = range === 'neck' ? track.capo : Math.max(track.capo, min, center - (scale.isShape ? 2 : 3))
+    const right = range === 'neck' ? lastFret : Math.min(max, center + 2)
     track.tuning.forEach((open, i) => {
       for (let f = left; f <= right; f++) {
         const midi = open + f
         const deg = pc(midi - scale.root)
         if (scale.intervals.includes(deg)) {
-          markers.push({ string: i + 1, fret: f - track.capo, label: label(midi, f - track.capo), kind: deg ? 'scale' : 'root' })
+          const marker = { string: i + 1, fret: f - track.capo, label: label(midi, f - track.capo), kind: deg ? 'scale' : 'root' }
+          if (range === 'neck' && scale.isShape && Math.abs(f - center) > 2) marker.dim = true
+          markers.push(marker)
         }
       }
     })

@@ -12,6 +12,33 @@ function createPlayer() {
 }
 
 describe('guitar audio player', () => {
+  it('changes from guitar to bass and drums without duplicating GM voices or losing guitar settings', () => {
+    const player = new Player()
+    player.load(guitars, [{ name: 'Keys', notes: [] }, ...demo.backing])
+    expect(player.visible).toHaveLength(4)
+    player.setDistortion(.74)
+    player.setEnsemble(true)
+    player.seek(7.25)
+    player.select(2)
+    expect(player.track).toMatchObject({ kind:'bass', lastFret:20, tuning:[43,38,33,28] })
+    expect(player.selected.guitar).toBe(false)
+    player.select(3)
+    expect(player.track.kind).toBe('drums')
+    expect(player.track.notes.slice(0,2).map(n => n.symbol)).toEqual(['×','●'])
+    expect(player.time).toBe(7.25)
+    expect(player.activeParts).toHaveLength(5)
+    player.select(0)
+    expect(player.distortion).toBe(.74)
+  })
+
+  it('can start with a drum track without any guitar part', () => {
+    const player = new Player()
+    player.load([], [demo.backing[1]])
+    expect(player.track.kind).toBe('drums')
+    expect(player.activeParts).toHaveLength(1)
+    expect(player.activeParts[0].track.notes).toBe(demo.backing[1].notes)
+  })
+
   it('keeps distortion on each guitar through mix changes and resets it for a new score', () => {
     const player = createPlayer()
     player.setDistortion(.68)

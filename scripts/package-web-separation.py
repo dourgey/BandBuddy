@@ -16,6 +16,7 @@ ASSETS = (
 GUITAR_ASSETS = (
     "app.js", "backing.js", "demo.js", "guitar3d.js", "legacy-gtp.js", "music.js",
     "player.js", "reader.js", "score.js", "style.css", "views.js",
+    "drums3d.js", "models/prs.glb", "models/jem.glb", "models/bass.glb", "models/tama.glb",
     "models/lp.glb", "models/tele.glb", "vendor/alphaTab.js", "vendor/icons.js",
     "vendor/sonivox.sf2", "vendor/three.js", "vendor/Apache-2.0.txt",
     "vendor/alphatab-LICENSE.txt", "vendor/lucide-LICENSE.txt",

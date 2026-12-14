@@ -133,13 +133,39 @@ describe('website Guitar Pro reader', () => {
     expect(notes[0]).toMatchObject({ midi: 30, string: 8, fret: 0 })
   })
 
-  it('rejects a non-score file, an incomplete legacy file, or a score without a guitar', () => {
+  it('rejects a non-score file, an incomplete legacy file, or a score without a playable instrument', () => {
     expect(() => parseScore(new Uint8Array(1))).toThrow(/无法识别/)
     expect(() => parseScore(oldScore(false).subarray(0, 120))).toThrow(/读取失败/)
     const unsupported = oldScore(false)
     unsupported.write('FICHIER GUITARE PRO v1.05', 1)
     expect(() => parseScore(unsupported)).toThrow(/转换/)
-    expect(() => loadGuitar(String.raw`\track "Bass Guitar" \instrument 33 :1 0.4`)).toThrow(/吉他轨道/)
+    expect(() => parseScore(exportScore(String.raw`\track "Piano" \instrument 0 :1 c4`))).toThrow(/轨道/)
+  })
+
+  it('preserves the string and fret for a standalone bass, including the twentieth fret', () => {
+    const file = parseScore(exportScore(String.raw`\track "Bass" \instrument 33 \tuning (g2 d2 a1 e1) . :4 0.4 5.3 7.2 20.1`))
+    const song = buildSong(file)
+    expect(song.tracks).toHaveLength(0)
+    expect(song.backing[0].visual).toMatchObject({ kind: 'bass', tuning: [43,38,33,28] })
+    expect(song.backing[0].visual.notes).toMatchObject([
+      {string:4, fret:0, midi:28}, {string:3, fret:5}, {string:2, fret:7}, {string:1, fret:20},
+    ])
+  })
+
+  it('supports drum-only GP files and maps simultaneous attacks from the actual GM part', () => {
+    const file = parseScore(exportScore(String.raw`\track "Kit" \instrument percussion . :4 (36 49) 42 38 46`))
+    const { backing } = buildSong(file)
+    expect(backing).toHaveLength(1)
+    expect(backing[0].visual.kind).toBe('drums')
+    expect(backing[0].visual.notes).toBe(backing[0].notes)
+    expect(backing[0].notes.slice(0,2).map(n => n.midi).sort()).toEqual([36,49])
+    expect(backing[0].notes[0].start).toBe(backing[0].notes[1].start)
+  })
+
+  it('keeps the 24th fret in the tab and in the playable bar', () => {
+    const track = loadGuitar(String.raw`\instrument 30 . :4 22.1 23.1 24.1 24.2`)
+    expect(track.notes[2]).toMatchObject({ fret:24, string:1, midi:88 })
+    expect(track.notes[3].end).toBeCloseTo(track.duration)
   })
 
   it.each([false, true])('reads synthetic .gtp headers and six-string note masks (GP2=%s)', gp2 => {

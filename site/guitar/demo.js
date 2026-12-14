@@ -1,4 +1,4 @@
-// Original two-part étude. Tokens are string:fret, with 8 eighth-note slots per bar.
+// Original four-part étude. Tokens are string:fret, with 8 eighth-note slots per bar.
 // A dash extends the preceding note. Chord grips below run from string 6 to 1.
 const tuning = [64, 59, 55, 50, 45, 40]
 const grips = {
@@ -61,8 +61,46 @@ function rhythm() {
       [note(6 - index, fret, start + slot * .3125, start + stop * .3125)])))
 }
 
+const bassTuning = [43, 38, 33, 28]
+const roots = { Am7: [4, 5], D7: [3, 5], Em7: [3, 7], Fmaj7: [4, 1], G: [4, 3], E7: [3, 7] }
+function bassLine() {
+  return bars.flatMap(({start, chord}) => {
+    const [s, f] = roots[chord]
+    return [[0,s,f,2], [2,s-1,f+2,1], [3,s,f,1], [4,s-2,f+2,2], [6,s-1,f+2,1], [7,s,f,1]]
+      .map(([slot,string,fret,hold]) => ({
+        start: start + slot * .3125, end: start + (slot + hold * .91) * .3125,
+        midi: bassTuning[string-1] + fret, string, fret, program: 33, velocity: slot % 2 ? .66 : .88,
+      }))
+  })
+}
+function groove() {
+  return bars.flatMap(({ start }, i) => {
+    const notes = []
+    const hit = (slot,midi,velocity) => notes.push({
+      midi, velocity, program: 0, percussion: true, start: start + slot * .3125,
+      end: start + (slot + .4) * .3125,
+    })
+    for (let s=0; s<8; s++) {
+      if (i % 4 === 3 && s >= 5) {
+        hit(s, [48,45,43][s-5], .88)
+        hit(s+.5, [47,43,41][s-5], .72)
+        continue
+      }
+      if (s === 0 && i % 4 === 0) hit(s, i % 8 ? 57 : 49, .8)
+      else hit(s, i >= 8 && i < 12 ? 51 : s === 7 ? 46 : 42, s % 2 ? .41 : .64)
+      if ([0,3,4].includes(s)) hit(s,36,.91)
+      if (s === 2 || s === 6) hit(s,38,.91)
+    }
+    return notes
+  })
+}
+function section(kind, name, notes, tuning) {
+  return { name, notes, volume: .78, visual: { kind, name, notes, tuning, bars, capo: 0, duration: 40 } }
+}
+
 export const demo = {
   title: 'Midnight Drive',
+  backing: [section('bass','电贝斯',bassLine(),bassTuning), section('drums','鼓组',groove())],
   tracks: [
     { name: '主音吉他', tuning, capo: 0, notes: lead(), bars, duration: 40 },
     { name: '节奏吉他', tuning, capo: 0, notes: rhythm(), bars, duration: 40 },

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>吉他谱可视化 · BandBuddy</title>
-  <meta name="description" content="在浏览器本地打开 Guitar Pro 谱，选择吉他轨道，跟随六线谱、动态指板与 3D 电吉他变速循环练习。">
+  <meta name="description" content="在浏览器本地打开 Guitar Pro 谱，选择吉他、贝斯或鼓组，跟随动态指板与双行谱变速循环练习。">
   <meta name="theme-color" content="#0b0907">
   <link rel="canonical" href="https://tool.bandbuddy.cn/guitar/">
   <link rel="icon" href="../assets/icon.png">
@@ -22,7 +22,7 @@
       <button class="theme-toggle icon" type="button" aria-label="切换到浅色模式"><svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 9 4a8.5 8.5 0 1 0 11 11Z"/></svg></button>
       <button class="icon" id="help" aria-label="使用帮助" title="使用帮助" data-icon="CircleQuestionMark"></button>
       <button class="icon" id="fullscreen" aria-label="切换全屏" title="切换全屏" data-icon="Maximize"></button>
-      <button class="primary row" id="upload" aria-label="导入吉他谱"><i data-icon="Upload"></i><span>导入吉他谱</span></button>
+      <button class="primary row" id="upload" aria-label="导入 Guitar Pro 乐谱"><i data-icon="Upload"></i><span>导入乐谱</span></button>
       <input id="file" type="file" accept=".gp,.gp3,.gp4,.gp5,.gpx,.gtp" hidden>
     </div>
   </div>
@@ -33,10 +33,10 @@
     <div class="row title"><h2 id="title">Midnight Drive</h2><small id="demo">示例曲</small></div>
     <div class="row meta"><span class="row"><i data-icon="Music"></i><span id="tempo"></span></span><span id="meter"></span><span id="tuning"></span></div>
     <div class="row group" id="mix" role="group" aria-label="播放音轨">
-      <button data-mix="solo" aria-pressed="true" title="仅播放当前显示的吉他">当前吉他</button>
+      <button data-mix="solo" aria-pressed="true" title="仅播放当前显示的音轨">当前音轨</button>
       <button data-mix="all" aria-pressed="false" title="播放所有乐器">全部音轨</button>
     </div>
-    <label class="row select track"><i data-icon="Guitar"></i><select id="track" aria-label="吉他轨道"></select><i data-icon="ChevronDown"></i></label>
+    <label class="row select track"><i data-icon="Guitar"></i><select id="track" aria-label="展示轨道"></select><i data-icon="ChevronDown"></i></label>
   </section>
   <section class="instrument panel" aria-label="动态指板">
     <div class="row toolbar">
@@ -45,7 +45,8 @@
           <button class="row" data-mode="grid" aria-pressed="false"><i data-icon="Grid2x2"></i>简洁指板</button>
           <button class="row" data-mode="3d" aria-pressed="true"><i data-icon="Box"></i>吉他英雄</button>
         </div>
-        <label class="row select" id="model-select"><select id="model" aria-label="吉他型号"><option value="lp">Gibson LP Goldtop</option><option value="tele">Fender Telecaster</option></select><i data-icon="ChevronDown"></i></label>
+        <label class="row select" id="model-select"><select id="model" aria-label="吉他型号"><option value="lp">Gibson LP Goldtop</option><option value="tele">Fender Telecaster</option><option value="prs">PRS McCarty 24</option><option value="jem">Ibanez JEM7VP</option></select><i data-icon="ChevronDown"></i></label>
+        <span id="instrument-name" hidden></span>
       </div>
       <div class="row scopes">
         <div role="group" class="row group" aria-label="展示范围">
@@ -74,7 +75,7 @@
   </section>
   <section class="panel tab" aria-label="六线谱">
     <div class="tab-heading row">
-      <h3>六线谱</h3><a id="credit" href="https://alphatab.net/" rel="noopener" target="_blank" hidden>♪ alphaTab.net</a>
+      <h3 id="tab-name">六线谱</h3><a id="credit" href="https://alphatab.net/" rel="noopener" target="_blank" hidden>♪ alphaTab.net</a>
       <div class="row end">
         <button class="icon" id="prev" aria-label="上一小节" title="上一小节" data-icon="ChevronLeft"></button>
         <button id="position" title="跳转到小节"></button>
@@ -108,11 +109,13 @@
 <dialog id="dialog" aria-labelledby="dialog-title">
   <div class="row"><h3 id="dialog-title"></h3><button class="icon end" id="close" aria-label="关闭" data-icon="X"></button></div>
   <div id="instructions" hidden>
-    <p>选择或拖入 Guitar Pro 文件（.gp3、.gp4、.gp5、.gpx、.gp），最大 32 MB。旧版 .gtp 为实验性支持。乐谱只在此浏览器解析。选择「全部音轨」可加入其他吉他和伴奏，指板与六线谱仍跟随右上角所选的吉他。</p>
-    <p>六线谱上行跟随播放，下行预览接下来要弹的小节。两行都可点击定位。空格播放或暂停，方向键 ← → 逐音移动。点击小节计数跳转，用循环按钮选择练习范围。</p>
+    <p>选择或拖入 Guitar Pro 文件（.gp3、.gp4、.gp5、.gpx、.gp），最大 32 MB。旧版 .gtp 为实验性支持。乐谱只在此浏览器解析。右上角可以切换吉他、贝斯和鼓组，选择「全部音轨」可加入其他声部。</p>
+    <p>谱面上行跟随播放，下行预览接下来要弹的小节。两行都可点击定位。空格播放或暂停，方向键 ← → 逐音移动。点击小节计数跳转，用循环按钮选择练习范围。</p>
     <p>拖动速度滑杆可实时变速，点击倍速数值恢复原速。Distortion 调节当前吉他轨的失真强度，0% 为清音。同一首谱的每条吉他轨独立保留设置，合奏时同时生效。</p>
     <p>点击音阶名调整调性和指板标记。默认跟随谱面调号，级数相对所选主音，和弦音视图中相对和弦根音。≈ 表示根据同时发声的音推测的和弦。CAGED 形状是附近把位的提示，特殊调弦下不显示。</p>
-    <p>「吉他英雄」的两款琴为六弦、22 品，需 WebGL 2。超出模型范围的轨道使用简洁指板。品位标记相对变调夹，指板上方数字为实际品位。</p>
+    <p>全指板标出从空弦或变调夹到最高品的所有音阶音或和弦音。选择 CAGED 可突出当前把位，选择「仅演奏」可隐藏伴随标记。窄屏下在「吉他英雄」全指板上按住放大，左右拖动查看不同品位。</p>
+    <p>「吉他英雄」支持 22 品 Goldtop、Telecaster 和 24 品 PRS 改款、JEM7VP。贝斯使用四弦 20 品 Fender Precision Bass，超出模型范围时切换简洁指板。品位标记相对变调夹，指板上方数字为实际品位。</p>
+    <p>鼓组可切换第一人称视角和简洁鼓垫。鼓谱中 × 表示镲片敲击，○ 为开镲，＋ 为脚踩，◇ 为叮叮镲，H、M 为高嗵和中嗵。立体视图需要 WebGL 2。</p>
     <button id="restore" class="secondary row"><i data-icon="RotateCcw"></i>载入示例曲</button>
   </div>
   <form id="settings" hidden>
@@ -130,7 +133,7 @@
     <label class="row">小节序号<input type="number" min="1" required id="jump"></label><button class="primary">跳转</button>
   </form>
 </dialog>
-<div id="drop" hidden>松开以导入吉他谱</div>
+<div id="drop" hidden>松开以导入乐谱</div>
 <div id="message" role="status" hidden></div>
 </body>
 </html>

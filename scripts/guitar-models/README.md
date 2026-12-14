@@ -1,6 +1,19 @@
-# 吉他模型
+# 吉他、贝斯和鼓组模型
 
-网站直接加载 [lp.glb](../../site/guitar/models/lp.glb) 与 [tele.glb](../../site/guitar/models/tele.glb)。两个文件均内嵌材质和贴图，部署网站无需安装 Blender。
+网站按需加载 [GLB 模型](../../site/guitar/models/)。所有文件均内嵌材质和贴图，部署网站无需安装 Blender。
+
+## 新琴和鼓组
+
+以下模型不做旧，表面细节来自程序生成的木纹、镶嵌、珠光纹理、鼓皮和金属加工纹理。
+
+| 模型与外观参考 | 弦长和品数 | 建模与演奏 |
+| --- | --- | --- |
+| [PRS McCarty Wood Library](https://www.davesguitar.com/products/mccarty-wood-library-limited-dark-cherry-sunburst-w-brazilian) | 635 mm，24 品 | 参考 Dark Cherry Sunburst，保留双切角、虎纹枫木、鸟形镶嵌和单体琴桥。按演奏需求延长指板并调整琴颈拾音器的位置。 |
+| [Ibanez JEM7VP](https://www.ibanez.com/cn/products/detail/jem7vp_1p_01.html) | 648 mm，24 品 | 实孔提把、白色珠光护板、HSH、金色双摇琴桥及生命树镶嵌。 |
+| [Fender Player II Precision Bass](https://www.fender.com/products/player-ii-precision-bass?variant=45947062550750) | 864 mm，20 品 | Birch Green、枫木指板、四弦、分体拾音器。轮廓与配件按 SKU 0140472565 的正面图标定。 |
+| [TAMA Starclassic Walnut/Birch](https://www.tama.com/usa/products/drum_kits/starclassic_performer_wb_drumkit.html) | 鼓手视角 | 22 英寸底鼓、10 和 12 英寸嗵鼓、16 英寸地嗵，另配军鼓、镲片和双鼓棒。按部件保留局部坐标系，由 `drums3d.js` 驱动。 |
+
+## 原有琴型
 
 | 模型 | 弦长 | 三角面 | 材质 | 造型 |
 | --- | ---: | ---: | ---: | --- |
@@ -30,9 +43,13 @@
 ```powershell
 python -m pip install numpy scipy opencv-python-headless pillow
 python scripts/guitar-models/surfaces.py
+python scripts/guitar-models/prs.py
+python scripts/guitar-models/jem.py
+python scripts/guitar-models/bass.py
+python scripts/guitar-models/tama.py
 ```
 
-脚本会覆盖网站中的对应 GLB。命令末尾加 `lp` 或 `tele` 可只重建一把琴。缺少 Windows 字体时会尝试使用 DejaVu Sans，字样可能有差异。
+脚本会覆盖网站中的对应 GLB。在 `surfaces.py` 命令末尾加 `lp` 或 `tele` 可只重建一把琴。缺少 Windows 字体时会尝试使用 DejaVu Sans，字样可能有差异。
 
 如需同时生成可编辑的 Blender 文件或检查渲染图，先设置输出目录再执行脚本。
 
@@ -45,6 +62,6 @@ python scripts/guitar-models/surfaces.py lp
 ## 模型和播放的坐标约定
 
 - `shapes.py` 定义轮廓、品位和配件坐标。`surfaces.py` 生成临时贴图和面板三角网格，再调用 Blender 中的 `build.py` 建模并按材质合并网格。
-- 坐标以毫米计，保留 Blender 轴向。上弦枕处 X 为 0，琴桥处 X 为弦长 L。高音 E 弦位于 +Y，指板朝向 +Z。22 个品丝的位置按 `x = L * (1 - 2 ** (-fret / 12))` 计算。
-- 琴弦在上弦枕和琴桥处的总弦距分别为 35 和 52 mm，高度为 1.7 和 4 mm。GLB 只保存弦钮到上弦枕、琴桥到尾端的固定弦段。[浏览器渲染器](../../site/guitar/guitar3d.js) 根据乐谱实时生成并驱动中间的六根弦。
-- Blender 源文件和预览图包含六根静止的琴弦。从源文件手动导出网页模型时隐藏并排除 `Open strings (preview)`，以免和动态琴弦重叠。用脚本生成时会自动排除。
+- 坐标以毫米计，保留 Blender 轴向。上弦枕处 X 为 0，琴桥处 X 为弦长 L。最高音弦位于 +Y，指板朝向 +Z。品丝的位置按 `x = L * (1 - 2 ** (-fret / 12))` 计算。
+- 琴弦在上弦枕和琴桥处的总弦距分别为 35 和 52 mm，JEM7VP 为 35 和 54 mm，Precision Bass 为 33 和 57 mm。高度为 1.7 和 4 mm。GLB 只保存弦钮到上弦枕、琴桥到尾端的固定弦段。[浏览器渲染器](../../site/guitar/guitar3d.js) 根据乐谱实时生成并驱动中间的四根或六根弦。
+- Blender 源文件和预览图包含静止的琴弦。从源文件手动导出网页模型时隐藏并排除 `Open strings (preview)`，以免和动态琴弦重叠。用脚本生成时会自动排除。
