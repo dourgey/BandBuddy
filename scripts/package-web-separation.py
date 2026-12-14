@@ -1,4 +1,4 @@
-"""Build a static, standalone BandBuddy separator from public site resources."""
+"""Package BandBuddy's website and its standalone web tools."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -22,6 +22,19 @@ GUITAR_ASSETS = (
     "vendor/alphatab-LICENSE.txt", "vendor/lucide-LICENSE.txt",
     "vendor/sonivox-LICENSE.txt", "vendor/three-LICENSE.txt",
 )
+TOOLBOX_ASSETS = (
+    "appearance.css", "theme.js", "assets/crossed-instruments.webp",
+    "toolbox/common.css", "toolbox/home.css", "toolbox/instruments.webp",
+    "metronome/app.js", "metronome/pulse.js", "metronome/style.css",
+)
+WEBSITE_ASSETS = (
+    "index.html", "wiki.html", "privacy.html", "main.js", "home.js", "wiki.js", "privacy.js",
+    "styles.css", "home.css", "wiki.css", "robots.txt", "sitemap.xml",
+    "assets/arsenal.webp", "assets/community-qr.webp", "assets/demo-bass.mp3",
+    "assets/demo-drums.mp3", "assets/demo-guitar.mp3", "assets/icon.png", "assets/library.webp",
+    "assets/practice-room.png", "assets/practice-room.webp", "assets/stage.webp", "assets/woodshed.webp",
+    "tool/index.html", "tool/retire-separator-worker.js", "visualize/index.html", "metronome/index.html",
+)
 INDEX = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,">
 <meta http-equiv="refresh" content="0; url=./separate/"><title>BandBuddy</title>
 <a href="./separate/">打开音轨分离</a></html>"""
@@ -40,6 +53,20 @@ python -m http.server {port} --bind 127.0.0.1
 """
 
 
+def package_website():
+    output = ROOT / "output" / "BandBuddy-Website.zip"
+    output.parent.mkdir(exist_ok=True)
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        for path in (*WEBSITE_ASSETS, *TOOLBOX_ASSETS):
+            archive.write(SITE / path, path)
+        for name in GUITAR_ASSETS:
+            archive.write(SITE / "guitar" / name, "guitar/" + name)
+        for name in ASSETS:
+            archive.write(SITE / "separate" / name, "separate/" + name)
+        archive.write(ROOT / "LICENSE", "LICENSE")
+    print(output, output.stat().st_size, "bytes")
+
+
 def package(bundled, toolbox=False):
     if bundled:
         with (SITE / WEIGHT).open("rb") as file:
@@ -52,22 +79,25 @@ def package(bundled, toolbox=False):
     output.parent.mkdir(exist_ok=True)
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         if toolbox:
-            archive.write(SITE / "toolbox/index.html", "index.html")
-            for path in ("appearance.css", "theme.js", "assets/crossed-instruments.webp",
-                         "toolbox/home.css", "toolbox/instruments.webp", "metronome/app.js",
-                         "metronome/pulse.js", "metronome/style.css"):
+            page = (SITE / "tool/index.html").read_text(encoding="utf-8")
+            page = page.replace('href="../visualize"', 'href="../guitar/"')
+            page = page.replace('href="../"', 'href="https://bandbuddy.cn/" data-theme-link')
+            archive.writestr("index.html", page)
+            for path in TOOLBOX_ASSETS:
                 archive.write(SITE / path, path)
-            for tool in ("metronome", "guitar"):
-                path = tool + "/index.html"
-                page = (SITE / path).read_text(encoding="utf-8")
-                archive.writestr(path, page.replace('href="../toolbox/"', 'href="../"'))
+            for source, path in (
+                ("metronome/index.html", "metronome/index.html"),
+                ("visualize/index.html", "guitar/index.html"),
+            ):
+                page = (SITE / source).read_text(encoding="utf-8")
+                archive.writestr(path, page.replace('href="../tool"', 'href="../"'))
             for name in GUITAR_ASSETS:
                 path = "guitar/" + name
                 archive.write(SITE / path, path)
         else:
             archive.writestr("index.html", INDEX)
             archive.writestr("使用说明.txt", instructions(bundled).encode("utf-8-sig"))
-        archive.write(SITE / "toolbox/common.css", "toolbox/common.css")
+            archive.write(SITE / "toolbox/common.css", "toolbox/common.css")
         archive.write(ROOT / "LICENSE", "LICENSE")
         archive.write(SITE / "assets/icon.png", "assets/icon.png")
         for filename in ASSETS:
@@ -75,9 +105,9 @@ def package(bundled, toolbox=False):
             if filename == "index.html":
                 html = (SITE / path).read_text(encoding="utf-8")
                 if toolbox:
-                    html = html.replace('href="../toolbox/"', 'href="../"')
+                    html = html.replace('href="../tool"', 'href="../"')
                 else:
-                    html = html.replace('<a class="back" href="../toolbox/">工具箱</a>', '')
+                    html = html.replace('<a class="back" href="../tool">工具箱</a>', '')
                     html = html.replace('href="https://bandbuddy.cn/"', 'href="../"')
                 if bundled:
                     html = html.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-bundled>')
@@ -95,6 +125,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--bundled", action="store_true", help="Include verified weights and disable mirror requests")
-    mode.add_argument("--toolbox", action="store_true", help="Package the toolbox and its tools for HTTPS hosting")
+    mode.add_argument("--toolbox", action="store_true", help="Package a standalone toolbox and its tools")
+    mode.add_argument("--website", action="store_true", help="Package the official site and toolbox together")
     args = parser.parse_args()
-    package(args.bundled, args.toolbox)
+    if args.website:
+        package_website()
+    else:
+        package(args.bundled, args.toolbox)

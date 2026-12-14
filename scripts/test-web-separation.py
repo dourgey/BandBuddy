@@ -150,7 +150,7 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel=args.channel)
         try:
             if args.live:
-                run(browser, "https://tool.bandbuddy.cn/", Path(temp), args.modelscope)
+                run(browser, "https://bandbuddy.cn/", Path(temp), args.modelscope)
             else:
                 with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                     Thread(target=server.serve_forever, daemon=True).start()

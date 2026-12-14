@@ -1,6 +1,6 @@
 # 官网部署
 
-官网与[工具箱](https://tool.bandbuddy.cn/)是独立发布的静态站点，共用仓库中的 `site/` 目录。工具箱的发布和验证见[工具箱部署](TOOLBOX.md)。
+官网与[工具箱](https://bandbuddy.cn/tool)使用同一域名和静态发布目录。工具入口与验证命令见[工具箱部署](TOOLBOX.md)。
 
 ## 当前生产环境（2026-12-14）
 
@@ -8,10 +8,10 @@
 - www：https://www.bandbuddy.cn/，301 跳转到 HTTPS 主站；HTTP 同样跳转 HTTPS。
 - Wiki：https://bandbuddy.cn/wiki.html；兼容隐私页：`/privacy.html`。
 - 服务器：`ubuntu@47.80.22.102`；管理命令使用 `sudo`，不使用 Vercel。
-- GoDaddy：A `@` → `47.80.22.102`，`tool` 同样指向 `47.80.22.102`，两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
+- GoDaddy：A `@` → `47.80.22.102`，旧子域的 `tool` 记录指向同一主机以保留跳转。两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
 - Nginx：复用现有 Docker 容器 `nginx`，保留其余站点。
 - 网站版本目录：`/home/admin/apps/nginx/bandbuddy/releases/<UTC 时间戳>/`。
-- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261213T185639Z-toolbox-a9fbcacb967c`。
+- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261214T021420Z-same-origin-tools`。
 - 站点配置：`/home/admin/apps/nginx/conf.d/bandbuddy.cn.conf`；仓库模板：`deploy/website/bandbuddy.cn.conf`。
 - 容器网站目录：`/usr/share/nginx/html/bandbuddy/current`。
 - 主机 `/etc/letsencrypt` 挂载为容器 `/etc/nginx/ssl/host-letsencrypt`。不要使用旧主机的容器证书路径。
@@ -19,9 +19,7 @@
 
 ## 更新静态网页
 
-主站导航的「工具箱」指向独立的 HTTPS 子域。只更新主站时，请保留子域的 Nginx 配置和版本目录。
-
-乐器可视化随工具箱发布。主站原有链接由 Nginx 转到工具箱内的页面。[乐器可视化](https://tool.bandbuddy.cn/guitar/)
+主站导航的「工具箱」指向 `/tool`，乐器可视化使用 `/visualize`。Nginx 为旧子域和 `/tools/guitar.html` 保留跳转及查询参数。[乐器可视化](https://bandbuddy.cn/visualize)
 
 本地预览：
 
@@ -29,10 +27,13 @@
 python -m http.server 8766 --bind 127.0.0.1 --directory site
 ```
 
-检查桌面与手机的逐屏切换、明暗模式、粒子动画、下载链接、隐私弹窗和 Wiki 搜索。只打包公开文件：
+检查桌面与手机的逐屏切换、明暗模式、粒子动画、下载链接、隐私弹窗、Wiki 搜索及工具往返。用白名单打包官网和工具箱的公开文件。
 
 ```powershell
-tar -czf bandbuddy-site.tar.gz -C site index.html wiki.html privacy.html main.js home.js theme.js appearance.css wiki.js wiki.css privacy.js styles.css home.css robots.txt sitemap.xml assets
+python scripts/package-web-separation.py --website
+$siteStage = Join-Path $env:TEMP ('bandbuddy-site-' + [guid]::NewGuid().ToString('N'))
+Expand-Archive -LiteralPath output/BandBuddy-Website.zip -DestinationPath $siteStage
+tar -czf bandbuddy-site.tar.gz -C $siteStage .
 scp -i <本机私钥路径> bandbuddy-site.tar.gz ubuntu@47.80.22.102:/home/ubuntu/
 ```
 
@@ -50,7 +51,9 @@ find "$site/releases/$release" -type f -exec chmod 644 {} +
 test -s "$site/releases/$release/home.css"
 test -s "$site/releases/$release/home.js"
 test -s "$site/releases/$release/appearance.css"
-grep -Fq 'https://tool.bandbuddy.cn/' "$site/releases/$release/index.html"
+grep -Fq 'href="/tool"' "$site/releases/$release/index.html"
+test -s "$site/releases/$release/tool/index.html"
+test -s "$site/releases/$release/visualize/index.html"
 ln -s "releases/$release" "$site/current.next"
 mv -Tf "$site/current.next" "$site/current"
 if ! curl --fail --silent --show-error --resolve bandbuddy.cn:443:127.0.0.1 https://bandbuddy.cn/ -o /tmp/bandbuddy-live.html; then

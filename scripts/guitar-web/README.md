@@ -1,6 +1,6 @@
 # 乐器可视化
 
-[页面](../../site/guitar/index.html) 随工具箱一同部署。演示曲为四轨练习曲 Midnight Drive，含主音吉他、节奏吉他、电贝斯及鼓组。上传的文件留在本机，Web Worker 一次解析并返回吉他和伴奏数据，切换轨道时无需重新读谱。无需配置后端。
+[页面](../../site/visualize/index.html) 随工具箱一同部署。演示曲为四轨练习曲 Midnight Drive，含主音吉他、节奏吉他、电贝斯及鼓组。上传的文件留在本机，Web Worker 一次解析并返回吉他和伴奏数据，切换轨道时无需重新读谱。无需配置后端。
 
 ## 播放与练习
 
@@ -10,13 +10,13 @@
 
 ## 本地预览
 
-从仓库根目录执行下面的命令，打开 [乐器可视化](http://127.0.0.1:4179/guitar/)。直接双击 HTML 可能会被本地文件的模块和 Worker 限制拦截。
+从仓库根目录执行下面的命令，打开 [乐器可视化](http://127.0.0.1:4179/visualize/)。直接双击 HTML 可能会被本地文件的模块和 Worker 限制拦截。
 
 ```powershell
 python -m http.server 4179 --bind 127.0.0.1 --directory site
 ```
 
-可选的初始视图参数可组合使用，例如 [Tele 全指板](http://127.0.0.1:4179/guitar/?model=tele&range=neck)。
+可选的初始视图参数可组合使用，例如 [Tele 全指板](http://127.0.0.1:4179/visualize/?model=tele&range=neck)。
 
 | 参数 | 值 |
 | --- | --- |

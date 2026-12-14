@@ -1,6 +1,6 @@
 # 网页分离
 
-从官网的「工具箱」进入[音轨分离](https://tool.bandbuddy.cn/separate/)。选择或拖入音频，点「开始分离」，即可在原曲、人声、鼓、贝斯和其他乐器间切换试听。各轨共用播放位置。WAV 按钮逐轨导出 48 kHz、双声道、16 位 PCM。六秒示例来自官网原创吉他、鼓和贝斯的混音，没有人声，运行同一套分离流程。
+从官网的「工具箱」进入[音轨分离](https://bandbuddy.cn/separate/)。选择或拖入音频，点「开始分离」，即可在原曲、人声、鼓、贝斯和其他乐器间切换试听。各轨共用播放位置。WAV 按钮逐轨导出 48 kHz、双声道、16 位 PCM。六秒示例来自官网原创吉他、鼓和贝斯的混音，没有人声，运行同一套分离流程。
 
 ## 本地运行
 
@@ -18,7 +18,7 @@ python -m http.server 8766 --bind 127.0.0.1 --directory site
 
 运行 `node scripts/prepare-web-separation.mjs` 可准备同源备用文件。脚本依次检查站点内已准备的模型、Windows 桌面版的默认模型目录，找不到时从上述魔搭版本下载，再失败时尝试固定的 [Hugging Face 版本](https://huggingface.co/archimickey/SubRoformer/tree/391ad82f0db325724fcefd40850d51ae27a9c115/checkpoints)。也可把本机权重路径作为第一个参数传入。权重路径 `site/separate/models/perceptual-fp16.safetensors` 被 Git 忽略。只在 `site/separate/` 下放置公开的网页资源和该模型。
 
-用 `python scripts/package-web-separation.py` 在 `output/` 生成独立的 `BandBuddy-Web.zip`。这个小包不含备用权重，若魔搭不可用，可从「使用帮助」里的「离线缓存」手动导入。准备过备用文件后，加 `--bundled` 生成 `BandBuddy-Web-Offline.zip`，内含模型且不请求魔搭。解压后在包含 `index.html` 的目录启动静态服务。部署时若设有内容安全策略，允许分离线程从 `https://modelscope.cn` 和 `https://*.modelscope.cn` 获取权重，参见 [Nginx 模板](../deploy/website/tool.bandbuddy.cn.conf)。
+用 `python scripts/package-web-separation.py` 在 `output/` 生成独立的 `BandBuddy-Web.zip`。这个小包不含备用权重，若魔搭不可用，可从「使用帮助」里的「离线缓存」手动导入。准备过备用文件后，加 `--bundled` 生成 `BandBuddy-Web-Offline.zip`，内含模型且不请求魔搭。解压后在包含 `index.html` 的目录启动静态服务。部署时若设有内容安全策略，允许分离线程从 `https://modelscope.cn` 和 `https://*.modelscope.cn` 获取权重，参见 [Nginx 模板](../deploy/website/bandbuddy.cn.conf)。
 
 ## 计算与缓存
 
