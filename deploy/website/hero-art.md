@@ -1,4 +1,19 @@
-# 首页清冷色粒子乐器舞台
+# 首页粒子乐器舞台
+
+## 当前实现
+
+首页用 `site/assets/stage.webp` 作灯光背景。`site/stage.js` 绘制随主题切换的金色双琴、架子鼓和键盘。舞台进入视口时创建粒子，旋转周期为 36 秒。减少动态、手动暂停、滚出视口和切到后台时停止连续绘制。
+
+双琴由 `site/assets/crossed-instruments.webp` 采样。更换原图后运行下面的命令，使用 Playwright 和 Chrome 重新生成 `site/assets/guitar-points.js`，与原图一起保存。普通部署直接使用已有采样数据。
+
+```powershell
+python scripts/prepare-hero-points.py
+python scripts/package-web-separation.py --website
+```
+
+两组采样分别保留原有 640 × 640 和 400 × 400 画布上的有效点、亮度与色调。首页只下载压缩后的采样数据，工具箱仍使用原图。在相同视口和减少动态模式下，Chrome、Edge 的 1440 × 900 与 390 × 844 首屏和画布均与优化前逐像素一致，粒子数分别为 23,255 和 14,518。
+
+## 早期清冷色版本的设计记录
 
 - 视觉方向：午夜蓝、冰蓝、银白和雾紫；浅色使用冷白与蓝灰。八个主题屏沿用现有布局，Logo 使用项目原版 `site/assets/icon.png`，以 CSS 灰度呈现。
 - 概念由内置 imagegen 生成：`C:/Users/zhaoj/.codex/generated_images/01a179a1-90b1-7251-90ab-fb5e1d439931/exec-925fac52-b077-4a17-be30-38ce15bd2763.png`。参考既有首页和原版 Logo，仅调整配色、品牌图形和右侧舞台；保留现有文案、导航和八屏信息结构。

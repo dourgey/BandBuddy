@@ -11,15 +11,18 @@ const wireX = (length, fret) => length * (1 - 2 ** (-fret / 12))
 const centerX = (length, fret) => fret >= 1
   ? (wireX(length, fret - 1) + wireX(length, fret)) / 2 : -6 + fret * (6 + wireX(length, 1) / 2)
 const specs = {
-  lp: [628, 390, 35, 52], tele: [648, 320, 35, 52],
-  prs: [635, 254, 35, 52], jem: [648, 400, 35, 54], bass: [864, 241, 33, 57],
+  lp: [628, 390, 35, 52, './models/lp.glb'],
+  tele: [648, 320, 35, 52, './models/tele.glb'],
+  prs: [635, 254, 35, 52, './models/prs.glb'],
+  jem: [648, 400, 35, 54, './models/jem.glb'],
+  bass: [864, 241, 33, 57, './models/bass.glb'],
 }
 function dimensions(model) {
-  const [length, radius, nut, bridge] = specs[model]
+  const [length, radius, nut, bridge, file] = specs[model]
   const frets = modelFrets[model]
   const gauges = model === 'bass' ? [1.14, 1.65, 2.16, 2.66] : [.31, .39, .49, .68, .92, 1.17]
   const spacing = u => (nut + (bridge - nut) * u) / (gauges.length - 1)
-  return { length, radius, frets, gauges, spacing, stringY: (string, u) => ((gauges.length + 1) / 2 - string) * spacing(u) }
+  return { length, radius, file, frets, gauges, spacing, stringY: (string, u) => ((gauges.length + 1) / 2 - string) * spacing(u) }
 }
 const gold = '#ffd45c'
 const teal = '#89f2e5'
@@ -438,7 +441,7 @@ export async function createGuitar(host, model, invalidate) {
   }
   let bounds, strings, floor
   try {
-    const url = new URL(`./models/${model}.glb`, import.meta.url)
+    const url = new URL(spec.file, import.meta.url)
     const { scene: guitar } = await new GLTFLoader().register(embeddedTextures).loadAsync(url.href)
     scene.add(guitar)
     bounds = new Box3().setFromObject(guitar, true)

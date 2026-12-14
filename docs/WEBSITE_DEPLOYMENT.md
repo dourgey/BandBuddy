@@ -11,7 +11,7 @@
 - GoDaddy：A `@` → `47.80.22.102`，旧子域的 `tool` 记录指向同一主机以保留跳转。两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
 - Nginx：复用现有 Docker 容器 `nginx`，保留其余站点。
 - 网站版本目录：`/home/admin/apps/nginx/bandbuddy/releases/<UTC 时间戳>/`。
-- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261214T021420Z-same-origin-tools`。
+- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261214T0316Z-web-perf-audio`。
 - 站点配置：`/home/admin/apps/nginx/conf.d/bandbuddy.cn.conf`；仓库模板：`deploy/website/bandbuddy.cn.conf`。
 - 容器网站目录：`/usr/share/nginx/html/bandbuddy/current`。
 - 主机 `/etc/letsencrypt` 挂载为容器 `/etc/nginx/ssl/host-letsencrypt`。不要使用旧主机的容器证书路径。
@@ -27,7 +27,7 @@
 python -m http.server 8766 --bind 127.0.0.1 --directory site
 ```
 
-检查桌面与手机的逐屏切换、明暗模式、粒子动画、下载链接、隐私弹窗、Wiki 搜索及工具往返。用白名单打包官网和工具箱的公开文件。
+检查桌面与手机的首屏、明暗模式、粒子动画、分轨试听、功能折叠面板、下载链接、隐私弹窗、Wiki 搜索及工具往返。用白名单打包官网和工具箱的公开文件。
 
 ```powershell
 python scripts/package-web-separation.py --website
@@ -50,6 +50,9 @@ find "$site/releases/$release" -type d -exec chmod 755 {} +
 find "$site/releases/$release" -type f -exec chmod 644 {} +
 test -s "$site/releases/$release/home.css"
 test -s "$site/releases/$release/home.js"
+test -s "$site/releases/$release/stage.js"
+test -s "$site/releases/$release/assets/guitar-points.js"
+test -s "$site/releases/$release/guitar/models/lp.glb.gz"
 test -s "$site/releases/$release/appearance.css"
 grep -Fq 'href="/tool"' "$site/releases/$release/index.html"
 test -s "$site/releases/$release/tool/index.html"
@@ -65,6 +68,21 @@ sha256sum "$site/current/index.html" /tmp/bandbuddy-live.html
 ```
 
 静态文件更新不需要重启 Nginx。修改站点配置前，先备份到 `conf.d` 以外的位置；`sudo docker exec nginx nginx -t` 通过后再执行 `sudo docker exec nginx nginx -s reload`。不要修改其他站点。
+
+## 加载与缓存
+
+- `--website` 打包时会给 HTML、CSS 和脚本中带引号的相对资源路径加上 `?v=` 和文件 SHA-256 的前 16 位。依赖先处理，图片或模块改变时引用它的文件也会换版本。新资源使用固定相对路径，并同步更新打包白名单。
+- Nginx 对带上述版本的静态资源缓存 365 天。HTML、无版本文件和分离页离线资源仍需重新验证。分离页的 Service Worker 版本规则见[工具箱部署](TOOLBOX.md)。发布时使用完整的 `BandBuddy-Website.zip`，其中包含乐器模型、音色库和大型脚本的预压缩副本，Nginx 依据浏览器的 gzip 支持选择文件。
+- 首页优先获取基础样式和舞台。双琴采样数据的更新方式见[粒子舞台](../deploy/website/hero-art.md)。练习室截图接近视口时加载。试听仅在用户操作后请求三个 MP3，每轨一个请求。支持分段解码时先播放前 4.5 秒，后续使用同一音频时钟衔接。更换音频后请复查三轨时长、首段和整轨的解码结果。
+- 在 Chrome 的网络面板启用缓存，清空站点数据后打开首页，再从空白页返回首页。首次静置不应请求 MP3、三维模型或分离权重。再次访问时检查静态文件能否直接复用，确认文档仍向服务器验证。用限速模式测试播放、切轨、跨过 4.5 秒、拖动进度和暂停。
+- 如需回退本次性能更新，将 `current` 指向 `releases/20261214T021420Z-same-origin-tools`，并从 `bandbuddy/backups/20261214T0308Z-web-perf-01a27277/bandbuddy.cn.conf` 恢复主站配置，按上文验证和重载。也可以仅将静态文件回退到 `releases/20261214T0308Z-web-perf-01a27277`，保留缓存优化和原来的整轨试听。
+
+自动检查会记录首次传输量、核对回访缓存、限制试听带宽，并将跨过衔接点的六秒音频与原始三轨逐采样比较。本地静态服务器预览时省略 `--cached` 和 `--url`。
+
+```powershell
+python scripts/test-web-home.py --url https://bandbuddy.cn/ --cached --channel chrome
+python scripts/test-web-home.py --url https://bandbuddy.cn/ --cached --channel msedge
+```
 
 ## HTTPS 与自动续期
 
@@ -97,7 +115,7 @@ systemctl status certbot.timer --no-pager
 
 ## 内容与素材维护
 
-主页与 Wiki 以桌面 3.0.0 对比上一公开版本 2.0.3；Android 和 iOS 独立迭代。八屏为首页、分轨练习、练功房、军火库、录音排练、更新、下载、社群。极矮视口允许屏内阅读，避免裁切文字。
+主页与 Wiki 以桌面 3.0.0 对比上一公开版本 2.0.3。Android 和 iOS 独立迭代。首页包含首屏与分轨试听、练习工作台、版本更新、社群与下载。工作台保留各功能的独立锚点。
 
 Wiki 军火库包含 `#amp-models`、`#cab-models`、`#builtin-irs`、`#amp-setup`，介绍 5 款原生箱头、7 款物理箱体、72 条内置 IR。维护时核对 `packages/shared/src/amp-cab-catalog.ts`、`effect-identities.ts`、`docs/amp-cab-models.md` 与 `resources/cabinet-irs/README.md`；历史兼容型号不属于当前新建列表。
 

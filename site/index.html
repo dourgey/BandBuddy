@@ -7,7 +7,16 @@
   <meta name="theme-color" content="#0b0907"><meta name="color-scheme" content="dark light">
   <link rel="canonical" href="https://bandbuddy.cn/"><link rel="icon" href="assets/icon.png" type="image/png"><link rel="apple-touch-icon" href="assets/icon.png">
   <meta property="og:type" content="website"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="BandBuddy · 把音乐拆开，把自己练进去"><meta property="og:description" content="由 AI 分轨开始，走进你的练琴工作台。练习、学习、音色、录音，在这里接上。"><meta property="og:url" content="https://bandbuddy.cn/"><meta property="og:image" content="https://bandbuddy.cn/assets/practice-room.png">
-  <link rel="preload" as="image" href="assets/stage.webp"><script src="theme.js"></script><link rel="stylesheet" href="styles.css"><script src="main.js" defer></script><script src="home.js" defer></script><script src="privacy.js" defer></script><link rel="stylesheet" href="home.css">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="appearance.css">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="home.css">
+  <link rel="preload" as="image" href="assets/stage.webp" fetchpriority="high">
+  <link rel="modulepreload" href="assets/guitar-points.js">
+  <script type="module" src="stage.js"></script>
+  <script src="main.js" defer></script>
+  <script src="home.js" defer></script>
+  <script src="privacy.js" defer fetchpriority="low"></script>
 </head>
 <body class="home-page">
   <a class="skip-link" href="#main">跳到主要内容</a>
@@ -29,7 +38,6 @@
         </div>
       </div>
       <div class="instrument-art" aria-hidden="true">
-        <img hidden class="instrument-source" src="assets/crossed-instruments.webp" width="640" height="640" alt="" fetchpriority="high" decoding="async">
         <canvas id="instrument-particles"></canvas>
       </div>
     </div>
@@ -44,9 +52,9 @@
       </label>
       <div class="stems" role="group" aria-label="选择试听声部">
         <button data-stem="mix" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="8" cy="17.5" rx="4.5" ry="3.5"/><path d="M12.5 17.5V2c1 4 7 3 7 9-2-3-5-2-7-4"/></svg>原曲</button>
-        <button data-stem="guitar" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 9 6-6 2-1 1 1-1 2-6 6c2 3 0 5-2 5a6 6 0 1 1-6-6c0-2 3-4 6-1Z"/><circle cx="10" cy="14" r="1.5"/></svg>吉他</button>
-        <button data-stem="bass" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 20 10-10-1-2 5-6c2-2 5 0 6 2 1 2-1 4-3 5-3 1-2 5-5 3L4 22Zm11-16-1-1m-2 4L9 6m10 4 1 1m-4 2 1 1"/><path d="m15.5 7 .5-.5m2.5-1 .5-.5"/></svg>贝斯</button>
-        <button data-stem="drums" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="9" rx="10" ry="3.5"/><path d="M2 9v8c0 5 20 5 20 0V9M7 12v8m10-8v8M12 9l9-8M2 3l7 5"/></svg>鼓组</button>
+        <button data-stem="guitar" data-audio="assets/demo-guitar.mp3" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 9 6-6 2-1 1 1-1 2-6 6c2 3 0 5-2 5a6 6 0 1 1-6-6c0-2 3-4 6-1Z"/><circle cx="10" cy="14" r="1.5"/></svg>吉他</button>
+        <button data-stem="bass" data-audio="assets/demo-bass.mp3" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 20 10-10-1-2 5-6c2-2 5 0 6 2 1 2-1 4-3 5-3 1-2 5-5 3L4 22Zm11-16-1-1m-2 4L9 6m10 4 1 1m-4 2 1 1"/><path d="m15.5 7 .5-.5m2.5-1 .5-.5"/></svg>贝斯</button>
+        <button data-stem="drums" data-audio="assets/demo-drums.mp3" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="9" rx="10" ry="3.5"/><path d="M2 9v8c0 5 20 5 20 0V9M7 12v8m10-8v8M12 9l9-8M2 3l7 5"/></svg>鼓组</button>
       </div>
       <span class="audio-error" role="status"></span>
     </div>
@@ -60,7 +68,8 @@
         <summary>分轨练习</summary>
         <p>单独听吉他，或把吉他静音，接着原曲弹。用变速、移调和 A–B 循环，练熟最难的几小节。</p>
         <a class="guide" href="wiki.html#practice">查看练习指南<svg aria-hidden="true"><use href="#arrow"/></svg></a>
-        <img src="assets/practice-room.webp" alt="练习室的分轨波形、静音独奏与循环播放控制" width="1280" height="720" loading="lazy">
+        <img data-src="assets/practice-room.webp" alt="练习室的分轨波形、静音独奏与循环播放控制" width="1280" height="720" decoding="async" hidden>
+        <noscript><img src="assets/practice-room.webp" alt="练习室的分轨波形、静音独奏与循环播放控制" width="1280" height="720" loading="lazy"></noscript>
       </details>
       <details name="tool" id="woodshed">
         <summary>练功房</summary>

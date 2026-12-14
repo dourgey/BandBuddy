@@ -1,4 +1,20 @@
 (() => {
+  // Native lazy loading can fetch the initially expanded panel several screens early.
+  const preview = document.querySelector('#practice img[data-src]');
+  preview.hidden = false;
+  function loadPreview() {
+    preview.src = preview.dataset.src;
+    delete preview.dataset.src;
+  }
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      loadPreview();
+    }, { rootMargin: '120px 0px' });
+    observer.observe(preview);
+  } else loadPreview();
+
   // Keep the original per-feature links working from bookmarks and the Wiki.
   const tools = [...document.querySelectorAll('.workbench details')];
   function openLinkedTool() {
@@ -40,6 +56,10 @@
   });
 
   let context, tracks, startedAt, frame;
+  const stems = [...buttons].filter(button => button.dataset.audio);
+  const introEnd = 4.5;
+  let playable = duration;
+  let requested = false;
   let selection = 'mix';
   let offset = 0;
   let playing = false;
@@ -55,20 +75,37 @@
     while (progress > count) bars[--progress].classList.remove('heard');
   }
 
-  function stop(position) {
+  function position() {
+    return startedAt == null ? offset : Math.min(playable, context.currentTime - startedAt);
+  }
+
+  function stop(time) {
     cancelAnimationFrame(frame);
-    for (const track of tracks) track.source.stop();
-    offset = position;
+    for (const track of tracks) {
+      for (const source of track.sources) source.stop();
+      track.sources.length = 0;
+    }
+    startedAt = null;
+    offset = time;
     playing = false;
+    play.removeAttribute('aria-busy');
     play.classList.remove('playing');
     play.setAttribute('aria-label', '播放分轨示例');
-    showTime(position);
+    showTime(time);
+  }
+
+  function waitForAudio(time) {
+    startedAt = null;
+    offset = time;
+    play.setAttribute('aria-busy', 'true');
+    showTime(time);
   }
 
   function update() {
-    const position = context.currentTime - startedAt;
-    if (position >= duration) return stop(duration);
-    showTime(position);
+    const time = position();
+    if (time >= duration) return stop(duration);
+    if (time >= playable) return waitForAudio(playable);
+    showTime(time);
     frame = requestAnimationFrame(update);
   }
 
@@ -76,49 +113,128 @@
     return selection === 'mix' || selection === name ? 1 : 0;
   }
 
-  function start() {
-    if (offset >= duration) offset = 0;
-    // Schedule all stems against one clock. Soloing only changes the gains.
-    const when = context.currentTime;
+  // Start and stop the three sources at the same audio samples, independently of UI frames.
+  function schedule(when, from) {
     for (const track of tracks) {
       const source = context.createBufferSource();
       source.buffer = track.buffer;
       source.connect(track.gain);
-      track.gain.gain.cancelScheduledValues(when);
-      track.gain.gain.setValueAtTime(volume(track.name), when);
-      source.start(when, offset);
-      track.source = source;
+      source.start(when, from, playable - from);
+      track.sources.push(source);
     }
-    startedAt = when - offset;
+    startedAt = when - from;
+  }
+
+  function start() {
+    if (offset >= duration) offset = 0;
     playing = true;
     play.classList.add('playing');
     play.setAttribute('aria-label', '暂停分轨示例');
+    if (offset >= playable) return waitForAudio(offset);
+    play.removeAttribute('aria-busy');
+    const when = context.currentTime;
+    for (const track of tracks) {
+      track.gain.gain.cancelScheduledValues(when);
+      track.gain.gain.setValueAtTime(volume(track.name), when);
+    }
+    schedule(when, offset);
     update();
   }
 
-  async function loadTrack(name) {
-    const response = await fetch('assets/demo-' + name + '.mp3');
-    if (!response.ok) throw new Error('Audio unavailable');
-    const buffer = await context.decodeAudioData(await response.arrayBuffer());
-    const gain = context.createGain();
-    gain.connect(context.destination);
-    return { name, buffer, gain };
+  let audioFiles;
+  function fetchAudio() {
+    return audioFiles ??= Promise.all(stems.map(async button => {
+      const response = await fetch(button.dataset.audio);
+      if (!response.ok) throw new Error('Audio unavailable');
+      return response;
+    })).catch(error => {
+      audioFiles = undefined;
+      throw error;
+    });
+  }
+
+  // A hover or a solo selection can begin fetching. Only Play creates audio nodes.
+  function warmAudio() {
+    if (!tracks && !navigator.connection?.saveData) fetchAudio().catch(() => {});
+  }
+  // A stationary pointer over Play on a returning visit isn't playback intent.
+  play.addEventListener('pointermove', warmAudio, { once: true });
+  document.querySelector('.stems').addEventListener('click', warmAudio, { once: true });
+
+  // These 20 s constant-bitrate MP3s contain about 4.94 s of decodable audio
+  // in their first quarter. Leave the incomplete final frames out of playback.
+  async function decodeIntro(response) {
+    const length = Number(response.headers.get('content-length'));
+    if (!length || !response.body) throw new Error('Full download required');
+    const reader = response.clone().body.getReader();
+    const bytes = new Uint8Array(Math.floor(length / 4));
+    try {
+      for (let at = 0; at < bytes.length;) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('Short audio stream');
+        bytes.set(value.subarray(0, bytes.length - at), at);
+        at += value.length;
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+    const buffer = await context.decodeAudioData(bytes.buffer);
+    if (Math.abs(buffer.duration - 4.938) > .005) throw new Error('Unsupported partial decode');
+    return buffer;
+  }
+
+  function audioError() {
+    if (playing) stop(position());
+    tracks = undefined;
+    playable = duration;
+    error.textContent = '试听加载失败，请检查网络或浏览器音频设置后重试。';
+  }
+
+  async function loadAudio(responses) {
+    // Read both versions from one HTTP response per stem. Decoders that need
+    // complete files and seeks beyond the intro use the original full mix.
+    const intro = offset < introEnd && Promise.all(responses.map(decodeIntro));
+    const full = Promise.all(responses.map(async response => {
+      const buffer = await context.decodeAudioData(await response.arrayBuffer());
+      if (buffer.duration < duration - .1) throw new Error('Incomplete audio');
+      return buffer;
+    }));
+    const buffers = await (intro ? Promise.race([intro.catch(() => full), full]) : full);
+    tracks = buffers.map((buffer, i) => {
+      const gain = context.createGain();
+      gain.connect(context.destination);
+      return { name: stems[i].dataset.stem, buffer, gain, sources: [] };
+    });
+    if (buffers[0].duration >= duration - .1) return;
+    playable = introEnd;
+    full.then(complete => {
+      tracks.forEach((track, i) => { track.buffer = complete[i]; });
+      playable = duration;
+      if (!playing) return;
+      if (startedAt == null) return start();
+      schedule(Math.max(context.currentTime, startedAt + introEnd), introEnd);
+    }).catch(audioError);
   }
 
   play.addEventListener('click', async () => {
-    if (playing) return stop(Math.min(duration, context.currentTime - startedAt));
+    if (playing) return stop(position());
     if (play.hasAttribute('aria-busy')) return;
+    requested = true;
     error.textContent = '';
     play.setAttribute('aria-busy', 'true');
     try {
       context ??= new AudioContext();
-      await context.resume();
-      tracks ??= await Promise.all(['guitar', 'bass', 'drums'].map(loadTrack));
-      start();
+      const ready = context.resume();
+      if (!tracks) {
+        const [, responses] = await Promise.all([ready, fetchAudio()]);
+        audioFiles = undefined;
+        await loadAudio(responses);
+      } else await ready;
+      if (requested) start();
     } catch {
-      error.textContent = '试听加载失败，请检查网络或浏览器音频设置后重试。';
+      audioError();
     } finally {
-      play.removeAttribute('aria-busy');
+      if (!playing) play.removeAttribute('aria-busy');
     }
   });
 
@@ -136,6 +252,7 @@
     if (offset < duration) start();
   });
   window.addEventListener('pagehide', () => {
-    if (playing) stop(Math.min(duration, context.currentTime - startedAt));
+    requested = false;
+    if (playing) stop(position());
   });
 })();

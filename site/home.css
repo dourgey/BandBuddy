@@ -135,6 +135,8 @@ svg { width: 1.3em; height: 1.3em; stroke-width: 1.65; stroke: currentColor; str
 .band { padding-block: clamp(56px,6.4vw,108px); border-top: 1px solid var(--rule); }
 .workbench { position: relative; margin-top: clamp(24px,3vw,50px); min-height: min(37vw,600px); display: flex; flex-direction: column; justify-content: center; }
 .workbench:has([open]) > img { display: none; }
+.workbench img[hidden] { display: none; }
+.workbench img[data-src] { visibility: hidden; aspect-ratio: 16 / 9; }
 .workbench details { width: 31.5%; border: 1px solid var(--rule); border-radius: 14px; }
 .workbench details + details { margin-top: clamp(10px,1vw,17px); }
 .workbench img {

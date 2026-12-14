@@ -24,7 +24,8 @@ python -m http.server 8766 --bind 127.0.0.1 --directory site
 | 项目 | 路径或版本 |
 | --- | --- |
 | 官网和工具箱根目录 | `/home/admin/apps/nginx/bandbuddy` |
-| 官网和工具箱当前版本 | `releases/20261214T021420Z-same-origin-tools` |
+| 官网和工具箱当前版本 | `releases/20261214T0316Z-web-perf-audio` |
+| 同域迁移完成时的版本 | `releases/20261214T021420Z-same-origin-tools` |
 | 迁移前的官网版本 | `releases/20261213T185639Z-toolbox-a9fbcacb967c` |
 | 迁移前的独立工具箱版本 | `bandbuddy-tools/releases/20261214T015510Z-toolbox-240528d` |
 | 备用权重 | `bandbuddy-tools/static/perceptual-fp16.safetensors`，通过主域名的 `/separate/models/perceptual-fp16.safetensors` 提供 |

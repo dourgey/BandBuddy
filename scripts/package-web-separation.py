@@ -1,6 +1,10 @@
 """Package BandBuddy's website and its standalone web tools."""
 import argparse
+from functools import cache
+import gzip
 import hashlib
+import posixpath
+import re
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
@@ -29,6 +33,7 @@ TOOLBOX_ASSETS = (
 )
 WEBSITE_ASSETS = (
     "index.html", "wiki.html", "privacy.html", "main.js", "home.js", "wiki.js", "privacy.js",
+    "stage.js", "assets/guitar-points.js",
     "styles.css", "home.css", "wiki.css", "robots.txt", "sitemap.xml",
     "assets/arsenal.webp", "assets/community-qr.webp", "assets/demo-bass.mp3",
     "assets/demo-drums.mp3", "assets/demo-guitar.mp3", "assets/icon.png", "assets/library.webp",
@@ -53,14 +58,45 @@ python -m http.server {port} --bind 127.0.0.1
 """
 
 
+# Static pages, CSS URLs and ES modules use quoted relative asset paths.
+# The separator maintains its own versioned offline cache and stays byte-exact.
+ASSET_URL = re.compile(r"""(["'])([\w./-]+\.(?:css|js|webp|png|mp3|glb|sf2))\1""")
+
+
+def website_files():
+    paths = (*WEBSITE_ASSETS, *TOOLBOX_ASSETS, *("guitar/" + name for name in GUITAR_ASSETS))
+
+    @cache
+    def render(path):
+        data = (SITE / path).read_bytes()
+        if not path.endswith((".html", ".css", ".js")) or path.startswith("guitar/vendor/"):
+            return data
+
+        def version(match):
+            quote, url = match.groups()
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), url))
+            if target not in paths:
+                raise ValueError(f"{path} references an unpackaged asset: {url}")
+            # Hash rendered dependencies so changing an image also updates its CSS URL.
+            digest = hashlib.sha256(render(target)).hexdigest()[:16]
+            return f"{quote}{url}?v={digest}{quote}"
+
+        return ASSET_URL.sub(version, data.decode("utf-8")).encode("utf-8")
+
+    for path in paths:
+        data = render(path)
+        yield path, data
+        # Keep the originals for clients without gzip support.
+        if path.startswith("guitar/") and len(data) >= 512 * 1024:
+            yield path + ".gz", gzip.compress(data, compresslevel=6, mtime=0)
+
+
 def package_website():
     output = ROOT / "output" / "BandBuddy-Website.zip"
     output.parent.mkdir(exist_ok=True)
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-        for path in (*WEBSITE_ASSETS, *TOOLBOX_ASSETS):
-            archive.write(SITE / path, path)
-        for name in GUITAR_ASSETS:
-            archive.write(SITE / "guitar" / name, "guitar/" + name)
+        for path, data in website_files():
+            archive.writestr(path, data, compress_type=ZIP_STORED if path.endswith(".gz") else ZIP_DEFLATED)
         for name in ASSETS:
             archive.write(SITE / "separate" / name, "separate/" + name)
         archive.write(ROOT / "LICENSE", "LICENSE")
