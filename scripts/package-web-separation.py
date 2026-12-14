@@ -3,8 +3,11 @@ import argparse
 from functools import cache
 import gzip
 import hashlib
+import io
+import json
 import posixpath
 import re
+import struct
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
@@ -20,7 +23,7 @@ ASSETS = (
 GUITAR_ASSETS = (
     "app.js", "backing.js", "demo.js", "guitar3d.js", "legacy-gtp.js", "music.js",
     "player.js", "reader.js", "score.js", "style.css", "views.js",
-    "drums3d.js", "models/prs.glb", "models/jem.glb", "models/bass.glb", "models/tama.glb",
+    "drums3d.js", "drum-score.js", "models/prs.glb", "models/jem.glb", "models/bass.glb", "models/tama.glb",
     "models/lp.glb", "models/tele.glb", "vendor/alphaTab.js", "vendor/icons.js",
     "vendor/sonivox.sf2", "vendor/three.js", "vendor/Apache-2.0.txt",
     "vendor/alphatab-LICENSE.txt", "vendor/lucide-LICENSE.txt",
@@ -63,12 +66,52 @@ python -m http.server {port} --bind 127.0.0.1
 ASSET_URL = re.compile(r"""(["'])([\w./-]+\.(?:css|js|webp|png|mp3|glb|sf2))\1""")
 
 
+def web_instrument(data):
+    """Repack the Blender GLBs for the web, preserving the source files."""
+    from PIL import Image
+
+    magic, version, size, length, kind = struct.unpack_from("<4sIII4s", data)
+    if (magic, version, size, kind) != (b"glTF", 2, len(data), b"JSON"):
+        raise ValueError("Expected a glTF 2 binary with an embedded JSON chunk")
+    doc = json.loads(data[20:20 + length])
+    source = memoryview(data)[28 + length:]
+    if len(doc["buffers"]) != 1 or struct.unpack_from("<I4s", data, 20 + length) != (len(source), b"BIN\0"):
+        raise ValueError("Expected a single embedded GLB buffer")
+    images = {image["bufferView"]: image for image in doc["images"]}
+    packed = bytearray()
+    for index, view in enumerate(doc["bufferViews"]):
+        offset = view.get("byteOffset", 0)
+        chunk = source[offset:offset + view["byteLength"]]
+        if index in images and images[index]["mimeType"] == "image/jpeg":
+            with Image.open(io.BytesIO(chunk)) as texture:
+                # Keep extra resolution for the close-up fretboard and inlays.
+                limit = 2304 if images[index].get("name") in {"board", "birds", "vine"} else 1024
+                texture.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+                encoded = io.BytesIO()
+                texture.save(encoded, "JPEG", quality=74, optimize=True)
+                if encoded.tell() < len(chunk):
+                    chunk = encoded.getvalue()
+        view.update(byteOffset=len(packed), byteLength=len(chunk))
+        packed.extend(chunk)
+        packed.extend(b"\0" * (-len(packed) % 4))
+    doc["buffers"][0]["byteLength"] = len(packed)
+    header = json.dumps(doc, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 4)
+    return (struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(packed), len(header), b"JSON")
+            + header + struct.pack("<I4s", len(packed), b"BIN\0") + packed)
+
+
+def public_asset(path):
+    data = (SITE / path).read_bytes()
+    return web_instrument(data) if path.endswith(".glb") else data
+
+
 def website_files():
     paths = (*WEBSITE_ASSETS, *TOOLBOX_ASSETS, *("guitar/" + name for name in GUITAR_ASSETS))
 
     @cache
     def render(path):
-        data = (SITE / path).read_bytes()
+        data = public_asset(path)
         if not path.endswith((".html", ".css", ".js")) or path.startswith("guitar/vendor/"):
             return data
 
@@ -87,7 +130,7 @@ def website_files():
         data = render(path)
         yield path, data
         # Keep the originals for clients without gzip support.
-        if path.startswith("guitar/") and len(data) >= 512 * 1024:
+        if path.startswith("guitar/") and (path.endswith(".glb") or len(data) >= 512 * 1024):
             yield path + ".gz", gzip.compress(data, compresslevel=6, mtime=0)
 
 
@@ -129,7 +172,7 @@ def package(bundled, toolbox=False):
                 archive.writestr(path, page.replace('href="../tool"', 'href="../"'))
             for name in GUITAR_ASSETS:
                 path = "guitar/" + name
-                archive.write(SITE / path, path)
+                archive.writestr(path, public_asset(path))
         else:
             archive.writestr("index.html", INDEX)
             archive.writestr("使用说明.txt", instructions(bundled).encode("utf-8-sig"))

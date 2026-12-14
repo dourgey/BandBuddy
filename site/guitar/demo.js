@@ -74,33 +74,43 @@ function bassLine() {
   })
 }
 function groove() {
-  return bars.flatMap(({ start }, i) => {
-    const notes = []
-    const hit = (slot,midi,velocity) => notes.push({
-      midi, velocity, program: 0, percussion: true, start: start + slot * .3125,
-      end: start + (slot + .4) * .3125,
-    })
+  const notes = []
+  const measures = bars.map((bar, i) => {
+    const drumBeats = []
+    function beat(voice, slot, duration, ...hits) {
+      const start = bar.start + slot * .3125
+      drumBeats.push({ voice, start, offset: slot / 2, duration, keys: hits.map(([key]) => key) })
+      for (const [midi, velocity] of hits) {
+        notes.push({ midi, velocity, program: 0, percussion: true, start, end: start + .125 })
+      }
+    }
     for (let s=0; s<8; s++) {
       if (i % 4 === 3 && s >= 5) {
-        hit(s, [48,45,43][s-5], .88)
-        hit(s+.5, [47,43,41][s-5], .72)
+        beat(0, s, 16, [[48,45,43][s-5], .88])
+        beat(0, s+.5, 16, [[47,43,41][s-5], .72])
         continue
       }
-      if (s === 0 && i % 4 === 0) hit(s, i % 8 ? 57 : 49, .8)
-      else hit(s, i >= 8 && i < 12 ? 51 : s === 7 ? 46 : 42, s % 2 ? .41 : .64)
-      if ([0,3,4].includes(s)) hit(s,36,.91)
-      if (s === 2 || s === 6) hit(s,38,.91)
+      const hits = [s === 0 && i % 4 === 0 ? [i % 8 ? 57 : 49, .8]
+        : [i >= 8 && i < 12 ? 51 : s === 7 ? 46 : 42, s % 2 ? .41 : .64]]
+      if (s === 2 || s === 6) hits.push([38,.91])
+      beat(0, s, 8, ...hits)
     }
-    return notes
+    beat(1, 0, 4, [36,.91])
+    beat(1, 2, 8)
+    beat(1, 3, 8, [36,.91])
+    beat(1, 4, 4, [36,.91])
+    beat(1, 6, 4)
+    return { ...bar, drumBeats }
   })
+  return section('drums', '鼓组', notes.sort((a,b) => a.start - b.start), undefined, measures)
 }
-function section(kind, name, notes, tuning) {
-  return { name, notes, volume: .78, visual: { kind, name, notes, tuning, bars, capo: 0, duration: 40 } }
+function section(kind, name, notes, tuning, measures = bars) {
+  return { name, notes, volume: .78, visual: { kind, name, notes, tuning, bars: measures, capo: 0, duration: 40 } }
 }
 
 export const demo = {
   title: 'Midnight Drive',
-  backing: [section('bass','电贝斯',bassLine(),bassTuning), section('drums','鼓组',groove())],
+  backing: [section('bass','电贝斯',bassLine(),bassTuning), groove()],
   tracks: [
     { name: '主音吉他', tuning, capo: 0, notes: lead(), bars, duration: 40 },
     { name: '节奏吉他', tuning, capo: 0, notes: rhythm(), bars, duration: 40 },

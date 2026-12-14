@@ -253,6 +253,10 @@ dialog input,dialog select{background:var(--bg);border:1px solid var(--line);pad
 @media(max-width:440px){
   #upload{width:var(--control);justify-content:center;padding:0}
   #upload span{display:none}
+  .tab-heading:has(#credit:not([hidden])){display:grid;grid-template-columns:max-content 1fr;height:44px;gap:0 6px;line-height:1.15}
+  .tab-heading:has(#credit:not([hidden])) .end{grid-column:2;grid-row:1/3}
+  .tab-heading:has(#credit:not([hidden])) #tab-name{align-self:end}
+  #credit{align-self:start}
 }
 @media(max-width:389px){
   :root{--unit:13px;--pad:9px;--control:32px}

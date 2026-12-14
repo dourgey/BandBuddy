@@ -248,7 +248,7 @@ export function createTab(canvas, seek) {
     previous = slide = null
     seek(nearest.time)
   })
-  return ({ track, time, active, index, playing, loop }) => {
+  return ({ track, time, active, index, playing, loop, drawDrumBar }) => {
     const { ctx, w, h } = prepare(canvas)
     const { accent, accentInk, text: foreground, muted, guide, background, staff, preview } = scoreColors
     hits = []
@@ -259,7 +259,10 @@ export function createTab(canvas, seek) {
     index = clamp(index, first, last)
     const left = clamp(w * .04, 40, 64), right = w - 12
     const height = h / 2
-    const top = height * .28, space = height * .62 / (track.tuning.length - 1)
+    const drums = track.kind === 'drums'
+    const lines = drums ? 5 : track.tuning.length
+    const space = drums ? height / 11.9 : height * .62 / (lines - 1)
+    const top = drums ? space * 4.85 : height * .28
     const row = s => top + (s - 1) * space
     const base = clamp(space * .92, 10.5, 22)
     if (layout?.measures !== measures || layout.w !== w || layout.h !== h || layout.first !== first || layout.last !== last) {
@@ -302,22 +305,27 @@ export function createTab(canvas, seek) {
     function drawBars({ start, count }, y, label) {
       const currentRow = label === '当前'
       const width = (right - left) / count
-      const heading = top * .35
+      const heading = height * .098
       ctx.font = font(clamp(base * .78, 12, 15), 600)
       ctx.fillStyle = currentRow ? accent : guide
       ctx.fillText(label, left / 2, heading, left - 6)
       ctx.font = font(Math.max(10, base * .82))
-      track.tuning.forEach((midi, i) => {
-        ctx.fillStyle = muted
-        ctx.fillText(track.kind === 'drums' ? midi : pitch(midi), left / 2, row(i + 1), left - 6)
-        line(ctx, staff, 1, left, row(i + 1), right, row(i + 1))
-      })
+      for (let i = 1; i <= lines; i++) {
+        if (!drums) {
+          ctx.fillStyle = muted
+          ctx.fillText(pitch(track.tuning[i - 1]), left / 2, row(i), left - 6)
+        }
+        line(ctx, staff, 1, left, row(i), right, row(i))
+      }
       for (const [i, bar] of measures.slice(start, start + count).entries()) {
         const a = left + width * i, b = a + width
         const span = bar.end - bar.start
-        const pad = Math.min(width * .08, 46)
-        const times = [...new Set([bar.start, ...bar.notes.map(n => n.start)])]
-        const unit = Math.min(base * 1.44, width * .72 / times.length)
+        const prev = measures[start + i - 1]
+        const meter = drums && (!i || bar.numerator !== prev.numerator || bar.denominator !== prev.denominator)
+        const pad = drums ? space * ((!i ? 2.7 : 0) + (meter ? 2.9 : 0) + 1.8) : Math.min(width * .08, 46)
+        const times = [...new Set([bar.start, ...(bar.drumBeats ?? bar.notes).map(n => n.start)])]
+        if (drums) times.sort((a, b) => a - b)
+        const unit = Math.min(base * 1.44, (drums ? width - pad : width) * .72 / times.length)
         const room = width - pad - unit * times.length
         // Reserve minimum separation even in a fast grace-note cluster.
         const coords = new Map(times.map((t, j) => [t, a + pad + room * (t - bar.start) / span + j * unit]))
@@ -333,15 +341,28 @@ export function createTab(canvas, seek) {
         ctx.font = font(Math.max(11, base * .75))
         ctx.fillStyle = muted
         ctx.fillText(bar.number, a + 12, heading, 24)
+        const final = !loop && start + i === last
+        if (final) line(ctx, staff, 1.2, b - 5, top, b - 5, row(lines))
+        line(ctx, staff, final ? 3 : 1.3, b, top, b, row(lines))
+        if (drums) {
+          if (currentRow && start + i === index) {
+            const cx = x(time)
+            ctx.globalAlpha = .2
+            ctx.fillStyle = accent
+            ctx.fillRect(cx - space * .85, space * .55, space * 1.7, height - space)
+            ctx.globalAlpha = 1
+            line(ctx, accent, 1.3, cx, space * .55, cx, height - space * .45)
+          }
+          drawDrumBar?.(ctx, { bar, x, left: a, right: b, top, space, clef: !i, meter,
+            ink: currentRow ? foreground : preview, accent, background, active: currentRow ? active : [] })
+          continue
+        }
         ctx.textAlign = 'left'
         ctx.font = font(Math.max(13, base * 1.06), 650)
         ctx.fillStyle = currentRow ? accent : preview
         const symbols = bar.chords?.length ? bar.chords : [{ name: (bar.inferred ? '≈ ' : '') + bar.chord, start: bar.start }]
         symbols.forEach(chord => ctx.fillText(chord.name, Math.max(a + 30, x(chord.start)), heading, width * .45))
         ctx.textAlign = 'center'
-        const final = !loop && start + i === last
-        if (final) line(ctx, staff, 1.2, b - 5, top, b - 5, row(track.tuning.length))
-        line(ctx, staff, final ? 3 : 1.3, b, top, b, row(track.tuning.length))
         if (currentRow && start + i === index) {
           const cx = x(time)
           ctx.shadowBlur = 16
@@ -359,7 +380,7 @@ export function createTab(canvas, seek) {
           const cx = x(note.start), cy = row(note.string)
           const on = currentRow && active.includes(note)
           const size = Math.max(8, Math.min(base, unit * .86))
-          const text = note.symbol ?? (note.dead ? '×' : String(note.fret))
+          const text = note.dead ? '×' : String(note.fret)
           ctx.font = font(size, 650)
           const dx = Math.min(unit * .48, ctx.measureText(text).width / 2 + (on ? 7 : 4))
           ctx.fillStyle = on ? accent : background

@@ -36,7 +36,7 @@ describe('guitar audio player', () => {
     player.load([], [demo.backing[1]])
     expect(player.track.kind).toBe('drums')
     expect(player.activeParts).toHaveLength(1)
-    expect(player.activeParts[0].track.notes).toBe(demo.backing[1].notes)
+    expect(player.activeParts[0]!.track.notes).toBe(demo.backing[1].notes)
   })
 
   it('keeps distortion on each guitar through mix changes and resets it for a new score', () => {
@@ -76,6 +76,7 @@ describe('guitar audio player', () => {
     const context = { state: 'running', currentTime: 10.5 }
     Object.assign(player, { playing: true, context, origin: 10 })
     const [bend, next] = player.track.notes
+    if (!bend || !next) throw new Error('Missing demo notes')
     const held = { note: bend, when: 10, retime: vi.fn() }
     const future = { note: next, when: 10 + next.start, source: { stop: vi.fn() } }
     player.voices.add(held)
@@ -95,7 +96,7 @@ describe('guitar audio player', () => {
 
   it('joins held accompaniment at the playhead and skips past percussion hits', () => {
     const player = createPlayer()
-    const bass = player.parts[2]
+    const bass = player.parts[2]!
     const drum = { start: .2, end: .6, percussion: true }
     const hit = { start: .5, end: .6, percussion: true }
     const drums = { track: { notes: [drum, hit] }, longest: .4 }

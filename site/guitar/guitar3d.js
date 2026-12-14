@@ -1,5 +1,5 @@
 import {
-  Box3, Color, CylinderGeometry, DataTexture, DirectionalLight, DoubleSide, DynamicDrawUsage, GLTFLoader,
+  Box3, Color, CylinderGeometry, DataTexture, DirectionalLight, DoubleSide, DynamicDrawUsage,
   LinearFilter, LinearMipmapLinearFilter, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, NeutralToneMapping,
   PerspectiveCamera, PCFShadowMap, PlaneGeometry, PMREMGenerator, RepeatWrapping,
   Scene, ShadowMaterial, Vector3, WebGLRenderer,
@@ -11,18 +11,18 @@ const wireX = (length, fret) => length * (1 - 2 ** (-fret / 12))
 const centerX = (length, fret) => fret >= 1
   ? (wireX(length, fret - 1) + wireX(length, fret)) / 2 : -6 + fret * (6 + wireX(length, 1) / 2)
 const specs = {
-  lp: [628, 390, 35, 52, './models/lp.glb'],
-  tele: [648, 320, 35, 52, './models/tele.glb'],
-  prs: [635, 254, 35, 52, './models/prs.glb'],
-  jem: [648, 400, 35, 54, './models/jem.glb'],
-  bass: [864, 241, 33, 57, './models/bass.glb'],
+  lp: [628, 390, 35, 52],
+  tele: [648, 320, 35, 52],
+  prs: [635, 254, 35, 52],
+  jem: [648, 400, 35, 54],
+  bass: [864, 241, 33, 57],
 }
 function dimensions(model) {
-  const [length, radius, nut, bridge, file] = specs[model]
+  const [length, radius, nut, bridge] = specs[model]
   const frets = modelFrets[model]
   const gauges = model === 'bass' ? [1.14, 1.65, 2.16, 2.66] : [.31, .39, .49, .68, .92, 1.17]
   const spacing = u => (nut + (bridge - nut) * u) / (gauges.length - 1)
-  return { length, radius, file, frets, gauges, spacing, stringY: (string, u) => ((gauges.length + 1) / 2 - string) * spacing(u) }
+  return { length, radius, frets, gauges, spacing, stringY: (string, u) => ((gauges.length + 1) / 2 - string) * spacing(u) }
 }
 const gold = '#ffd45c'
 const teal = '#89f2e5'
@@ -382,28 +382,7 @@ function lightStudio(renderer, scene, guitar, model) {
   return environment
 }
 
-// Decode embedded GLB images directly. The website's content security
-// policy allows same-origin requests but blocks fetching temporary blob URLs.
-export function embeddedTextures(parser) {
-  return {
-    name: 'BandBuddyEmbeddedTextures',
-    loadTexture(index) {
-      const { source } = parser.json.textures[index]
-      const image = parser.json.images[source]
-      if (image?.bufferView == null || typeof createImageBitmap !== 'function') return null
-      return parser.loadTextureImage(index, source, {
-        isImageBitmapLoader: true,
-        load(_url, resolve, _progress, reject) {
-          parser.getDependency('bufferView', image.bufferView)
-            .then(bytes => createImageBitmap(new Blob([bytes], { type: image.mimeType }), { colorSpaceConversion: 'none' }))
-            .then(resolve, reject)
-        },
-      })
-    },
-  }
-}
-
-export async function createGuitar(host, model, invalidate) {
+export async function createInstrument(host, { model, load, invalidate }) {
   const spec = dimensions(model)
   const canvas = document.createElement('canvas')
   const labels = document.createElement('canvas')
@@ -441,8 +420,7 @@ export async function createGuitar(host, model, invalidate) {
   }
   let bounds, strings, floor
   try {
-    const url = new URL(spec.file, import.meta.url)
-    const { scene: guitar } = await new GLTFLoader().register(embeddedTextures).loadAsync(url.href)
+    const { scene: guitar } = await load()
     scene.add(guitar)
     bounds = new Box3().setFromObject(guitar, true)
     environment = lightStudio(renderer, scene, guitar, model)

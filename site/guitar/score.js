@@ -128,7 +128,7 @@ function playback(score, backing = new Map()) {
     const point = changes[left]
     return Math.max(0, point.time + (position - point.tick) * point.secondsPerTick)
   }
-  return { lookup, seconds }
+  return { lookup, seconds, division: file.division }
 }
 
 function technique(note) {
@@ -152,7 +152,7 @@ function sourceBar(bar) {
   return bar
 }
 
-function collectBeats(staff, lookup, seconds) {
+function collectBeats(staff, { lookup, seconds, division }) {
   const bars = [], beats = []
   for (const occurrence of lookup.masterBars) {
     const master = occurrence.masterBar
@@ -161,6 +161,7 @@ function collectBeats(staff, lookup, seconds) {
     const from = occurrence.start
     const to = occurrence.end
     const chords = []
+    const drumBeats = staff.track.isPercussion ? [] : undefined
     for (const voice of source.voices) {
       if (voice.isEmpty) continue
       for (const beat of voice.beats) {
@@ -169,12 +170,21 @@ function collectBeats(staff, lookup, seconds) {
         const end = Math.min(to, from + (range?.endTick ?? beat.playbackStart + beat.playbackDuration))
         if (end <= start) continue
         if (beat.chord?.name) chords.push({ start: seconds(start), name: beat.chord.name })
-        beats.push({ beat, start, end, barLength: to - from })
+        // Keep written values separate from the length of the sounding sample.
+        // Repeats share the notation but have their own playback times.
+        if (drumBeats) {
+          drumBeats.push({
+            start: seconds(start), offset: beat.displayStart / division, voice: voice.index,
+            duration: beat.duration, dots: beat.dots, tuplet: beat.tupletNumerator,
+            keys: beat.isRest ? [] : beat.notes.map(note => note.realValue)
+          })
+        } else beats.push({ beat, start, end, barLength: to - from })
       }
     }
     chords.sort((a, b) => a.start - b.start)
     bars.push({
       number: master.index + 1,
+      drumBeats,
       start: bars.length ? seconds(from) : 0,
       end: seconds(to),
       bpm: occurrence.tempoChanges[0].tempo,
@@ -258,10 +268,10 @@ function mixer(track) {
   }
 }
 
-function guitarTrack({ name, staff }, { lookup, seconds }) {
-  const { bars, beats } = collectBeats(staff, lookup, seconds)
+function guitarTrack({ name, staff }, timing) {
+  const { bars, beats } = collectBeats(staff, timing)
   const tuning = staff.tuning.map(pitch => pitch - staff.transpositionPitch)
-  const notes = collectNotes(beats, tuning, seconds)
+  const notes = collectNotes(beats, tuning, timing.seconds)
   if (notes.length) return { ...mixer(staff.track), name, tuning, capo: staff.capo, duration: bars.at(-1).end, bars, notes }
 }
 
@@ -305,7 +315,7 @@ export function buildSong({ title, tracks, score }) {
     if (kind) {
       const staff = part.track.staves.find(s => s.tuning.length >= 4 && s.tuning.length <= 6) ?? part.track.staves[0]
       const tab = kind === 'bass' && staff.tuning.length ? guitarTrack({ name: sound.name, staff }, timing) : null
-      const bars = tab?.bars ?? collectBeats(staff, timing.lookup, timing.seconds).bars
+      const bars = tab?.bars ?? collectBeats(staff, timing).bars
       sound.visual = { kind, name: sound.name, bars, duration: bars.at(-1).end, capo: tab?.capo || 0,
         tuning: tab?.tuning, notes: tab?.notes ?? sound.notes }
     }

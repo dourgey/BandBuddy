@@ -1,8 +1,7 @@
 import {
-  Color, DirectionalLight, DoubleSide, GLTFLoader, Mesh, MeshBasicMaterial, NeutralToneMapping,
+  Color, DirectionalLight, DoubleSide, Mesh, MeshBasicMaterial, NeutralToneMapping,
   PCFShadowMap, PMREMGenerator, PerspectiveCamera, PlaneGeometry, Scene, Vector3, WebGLRenderer,
 } from './vendor/three.js'
-import { embeddedTextures } from './guitar3d.js'
 import { clamp, upperBound } from './music.js'
 
 // Coordinates in millimetres, in each instrument's local frame. The kick
@@ -113,7 +112,7 @@ function stickPose(stick, hand, strokes, time, point, reduced) {
   stick.quaternion.setFromUnitVectors(az, tip.sub(grip).normalize())
 }
 
-export async function createDrums(host) {
+export async function createInstrument(host, { load }) {
   const canvas = document.createElement('canvas')
   const hits = document.createElement('canvas')
   const ctx = hits.getContext('2d')
@@ -146,8 +145,7 @@ export async function createDrums(host) {
     if (!gl.isContextLost()) renderer.forceContextLoss()
   }
   try {
-    const url = new URL('./models/tama.glb', import.meta.url)
-    const { scene: kit } = await new GLTFLoader().register(embeddedTextures).loadAsync(url.href)
+    const { scene: kit } = await load()
     scene.add(kit)
     kit.traverse(obj => {
       if (!obj.material) return

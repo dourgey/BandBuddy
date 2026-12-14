@@ -11,7 +11,7 @@
 - GoDaddy：A `@` → `47.80.22.102`，旧子域的 `tool` 记录指向同一主机以保留跳转。两条记录 TTL 均为 600 秒。CNAME `www` → `bandbuddy.cn`。
 - Nginx：复用现有 Docker 容器 `nginx`，保留其余站点。
 - 网站版本目录：`/home/admin/apps/nginx/bandbuddy/releases/<UTC 时间戳>/`。
-- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261214T0316Z-web-perf-audio`。
+- 当前链接 `/home/admin/apps/nginx/bandbuddy/current` → `releases/20261214T1433Z-visualize-perf-01a27277`。
 - 站点配置：`/home/admin/apps/nginx/conf.d/bandbuddy.cn.conf`；仓库模板：`deploy/website/bandbuddy.cn.conf`。
 - 容器网站目录：`/usr/share/nginx/html/bandbuddy/current`。
 - 主机 `/etc/letsencrypt` 挂载为容器 `/etc/nginx/ssl/host-letsencrypt`。不要使用旧主机的容器证书路径。
@@ -30,6 +30,7 @@ python -m http.server 8766 --bind 127.0.0.1 --directory site
 检查桌面与手机的首屏、明暗模式、粒子动画、分轨试听、功能折叠面板、下载链接、隐私弹窗、Wiki 搜索及工具往返。用白名单打包官网和工具箱的公开文件。
 
 ```powershell
+python -m pip install Pillow
 python scripts/package-web-separation.py --website
 $siteStage = Join-Path $env:TEMP ('bandbuddy-site-' + [guid]::NewGuid().ToString('N'))
 Expand-Archive -LiteralPath output/BandBuddy-Website.zip -DestinationPath $siteStage
@@ -73,6 +74,7 @@ sha256sum "$site/current/index.html" /tmp/bandbuddy-live.html
 
 - `--website` 打包时会给 HTML、CSS 和脚本中带引号的相对资源路径加上 `?v=` 和文件 SHA-256 的前 16 位。依赖先处理，图片或模块改变时引用它的文件也会换版本。新资源使用固定相对路径，并同步更新打包白名单。
 - Nginx 对带上述版本的静态资源缓存 365 天。HTML、无版本文件和分离页离线资源仍需重新验证。分离页的 Service Worker 版本规则见[工具箱部署](TOOLBOX.md)。发布时使用完整的 `BandBuddy-Website.zip`，其中包含乐器模型、音色库和大型脚本的预压缩副本，Nginx 依据浏览器的 gzip 支持选择文件。
+- 乐器模型先压缩内嵌贴图，再按发布文件内容生成版本号和 gzip 副本。部署后核对发布包中的 GLB 哈希，仓库里的原始 GLB 保留制作分辨率。仅回退此次可视化更新时，将 `current` 原子切回 `releases/20261214T0316Z-web-perf-audio` 即可，Nginx 配置未改动。
 - 首页优先获取基础样式和舞台。双琴采样数据的更新方式见[粒子舞台](../deploy/website/hero-art.md)。练习室截图接近视口时加载。试听仅在用户操作后请求三个 MP3，每轨一个请求。支持分段解码时先播放前 4.5 秒，后续使用同一音频时钟衔接。更换音频后请复查三轨时长、首段和整轨的解码结果。
 - 在 Chrome 的网络面板启用缓存，清空站点数据后打开首页，再从空白页返回首页。首次静置不应请求 MP3、三维模型或分离权重。再次访问时检查静态文件能否直接复用，确认文档仍向服务器验证。用限速模式测试播放、切轨、跨过 4.5 秒、拖动进度和暂停。
 - 如需回退本次性能更新，将 `current` 指向 `releases/20261214T021420Z-same-origin-tools`，并从 `bandbuddy/backups/20261214T0308Z-web-perf-01a27277/bandbuddy.cn.conf` 恢复主站配置，按上文验证和重载。也可以仅将静态文件回退到 `releases/20261214T0308Z-web-perf-01a27277`，保留缓存优化和原来的整轨试听。

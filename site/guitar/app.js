@@ -20,11 +20,15 @@ let range = ['whole', 'neck'].includes(params.get('range')) ? params.get('range'
 if (['tele', 'prs', 'jem'].includes(params.get('model'))) $('model').value = params.get('model')
 const isKit = () => track.kind === 'drums'
 const currentModel = () => track.kind || $('model').value
+const modelFiles = {
+  lp: './models/lp.glb', tele: './models/tele.glb', prs: './models/prs.glb',
+  jem: './models/jem.glb', bass: './models/bass.glb', drums: './models/tama.glb',
+}
 let preferredMode = mode, stringRange = range, drumRange = range === 'whole' ? 'whole' : 'focus'
 let loadedModel, loadingModel, selecting = 0
 if (params.get('label') === 'play') $('label').value = 'play'
 let overlay = 'pentatonic', key = ''
-let track, index = 0, focus, guitar, modelRequest = 0
+let track, index = 0, focus, guitar, modelRequest, drawDrumBar
 let messageTimer, pending = false, mixing = false, redraw = true, lastTime, lastPlaying, animateUntil = 0
 
 function notify(message, duration = 4700) {
@@ -65,6 +69,34 @@ function canRender() {
   if (track.kind === 'bass') return track.tuning.length === 4 && track.lastFret <= modelFrets.bass
   return track.tuning.length === 6 && track.lastFret <= modelFrets[currentModel()]
 }
+
+// Decode embedded GLB images directly. The website's content security
+// policy allows same-origin requests but blocks fetching temporary blob URLs.
+function embeddedTextures(parser) {
+  return {
+    name: 'BandBuddyEmbeddedTextures',
+    loadTexture(index) {
+      const { source } = parser.json.textures[index]
+      const image = parser.json.images[source]
+      if (image?.bufferView == null || typeof createImageBitmap !== 'function') return null
+      return parser.loadTextureImage(index, source, {
+        isImageBitmapLoader: true,
+        load(_url, resolve, _progress, reject) {
+          parser.getDependency('bufferView', image.bufferView)
+            .then(bytes => createImageBitmap(new Blob([bytes], { type: image.mimeType }), { colorSpaceConversion: 'none' }))
+            .then(resolve, reject)
+        },
+      })
+    },
+  }
+}
+
+async function fetchModel(model, signal) {
+  const response = await fetch(new URL(modelFiles[model], import.meta.url), { signal, priority: 'low' })
+  if (!response.ok) throw new Error('模型下载失败，HTTP ' + response.status)
+  return response.arrayBuffer()
+}
+
 async function showMode(value) {
   if (value === '3d' && !canRender()) {
     notify('弦数或品位超出当前模型范围，已使用简洁指板。')
@@ -81,7 +113,8 @@ async function showMode(value) {
   setText('instrument-name', isKit() ? 'TAMA Starclassic' : 'Fender Precision Bass')
   showRange(isKit() ? drumRange : stringRange)
   if (mode === '3d' && loadingModel === model) return
-  const request = ++modelRequest
+  modelRequest?.abort()
+  modelRequest = null
   loadingModel = null
   if (mode === '3d' && loadedModel === model) {
     $('loading').hidden = true
@@ -106,11 +139,19 @@ async function showMode(value) {
   }
   const host = document.createElement('div')
   host.className = 'view'
+  const request = modelRequest = new AbortController()
   try {
-    const create = isKit() ? (await import('./drums3d.js')).createDrums : (await import('./guitar3d.js')).createGuitar
-    if (request !== modelRequest) return
-    const loaded = await create(host, model, () => { redraw = true })
-    if (request !== modelRequest) {
+    // Fetch only the selected GLB alongside its renderer and the shared Three.js
+    // dependency. No WebGL context is held during a slow download.
+    const [renderer, data, { GLTFLoader }] = await Promise.all([
+      isKit() ? import('./drums3d.js') : import('./guitar3d.js'),
+      fetchModel(model, request.signal),
+      import('./vendor/three.js'),
+    ])
+    if (request.signal.aborted) return
+    const load = () => new GLTFLoader().register(embeddedTextures).parseAsync(data, '')
+    const loaded = await renderer.createInstrument(host, { model, load, invalidate: () => { redraw = true } })
+    if (request.signal.aborted) {
       loaded.dispose()
       return
     }
@@ -123,10 +164,13 @@ async function showMode(value) {
     $('grid').hidden = true
     $('loading').hidden = true
     redraw = true
-  } catch {
-    if (request !== modelRequest) return
+  } catch (error) {
+    if (request.signal.aborted) return
+    console.warn('模型加载失败', error)
     showMode('grid')
-    notify('未能载入模型，已切换为简洁视图。请检查 WebGL 2 与硬件加速。')
+    notify('未能载入模型，已切换为简洁视图。请检查网络或 WebGL 2 支持。')
+  } finally {
+    if (modelRequest === request) modelRequest = null
   }
 }
 
@@ -134,7 +178,13 @@ function selectTrack(selected) {
   player.select(selected)
   track = player.track
   const drums = isKit()
-  const title = drums ? '鼓谱' : ({ 4:'四线谱', 5:'五线谱', 6:'六线谱', 7:'七线谱', 8:'八线谱' }[track.tuning.length] || '指法谱')
+  if (drums && !drawDrumBar) {
+    import('./drum-score.js').then(module => {
+      drawDrumBar = module.drawDrumBar
+      redraw = true
+    }).catch(() => notify('鼓谱加载失败，请刷新页面重试。'))
+  }
+  const title = drums ? '鼓组五线谱' : ({ 4:'四线谱', 5:'五线谱', 6:'六线谱', 7:'七线谱', 8:'八线谱' }[track.tuning.length] || '指法谱')
   setText('tab-name',title)
   $('tab').setAttribute('aria-label',title + '，上行演奏，下行预览。点击定位')
   document.querySelector('.tab').setAttribute('aria-label',title)
@@ -528,7 +578,7 @@ function render() {
   }
   if (!guitar) drums ? drumPads($('grid'), frame) : drawGrid(frame)
   if (redraw || time !== lastTime || playing !== lastPlaying) {
-    drawTab(frame)
+    drawTab({ ...frame, drawDrumBar })
     if (drums) {
       $('root-legend').hidden = $('scale-legend').hidden = true
       setText('detail', [...new Set(active.map(n => n.name))].join(' · ') || '休止')

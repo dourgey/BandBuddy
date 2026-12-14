@@ -15,7 +15,7 @@
 python -m http.server 8766 --bind 127.0.0.1 --directory site
 ```
 
-`python scripts/package-web-separation.py --website` 生成同域部署使用的 `output/BandBuddy-Website.zip`。单独分发工具箱时使用 `--toolbox`，生成可独立解压运行的 `output/BandBuddy-Toolbox.zip`。[官网部署](WEBSITE_DEPLOYMENT.md)
+先用 `python -m pip install Pillow` 安装模型贴图压缩依赖。`python scripts/package-web-separation.py --website` 生成同域部署使用的 `output/BandBuddy-Website.zip`。单独分发工具箱时使用 `--toolbox`，生成可独立解压运行的 `output/BandBuddy-Toolbox.zip`。[官网部署](WEBSITE_DEPLOYMENT.md)
 
 ## 线上配置与回退
 
@@ -24,7 +24,7 @@ python -m http.server 8766 --bind 127.0.0.1 --directory site
 | 项目 | 路径或版本 |
 | --- | --- |
 | 官网和工具箱根目录 | `/home/admin/apps/nginx/bandbuddy` |
-| 官网和工具箱当前版本 | `releases/20261214T0316Z-web-perf-audio` |
+| 官网和工具箱当前版本 | `releases/20261214T1433Z-visualize-perf-01a27277` |
 | 同域迁移完成时的版本 | `releases/20261214T021420Z-same-origin-tools` |
 | 迁移前的官网版本 | `releases/20261213T185639Z-toolbox-a9fbcacb967c` |
 | 迁移前的独立工具箱版本 | `bandbuddy-tools/releases/20261214T015510Z-toolbox-240528d` |
@@ -44,6 +44,9 @@ node scripts/prepare-web-separation.mjs
 python scripts/test-web-separation.py --live --modelscope
 python scripts/test-web-metronome.py --url https://bandbuddy.cn/metronome/ --channel chrome
 python scripts/test-web-metronome.py --url https://bandbuddy.cn/metronome/ --channel msedge
+python scripts/test-web-visualize.py --url https://bandbuddy.cn/visualize --channel chrome
 ```
+
+可视化检查需要先打包官网。省略 `--url` 时只校验模型传输体积、几何数据及版本号。提供线上地址后，再用手机视口检查简洁鼓垫、三维鼓组并行加载和回访缓存。
 
 首发验证覆盖两个权威 DNS、两个公共 DNS、HTTPS 及 HTTP 跳转、24 个发布文件逐字节比对、站点备用文件范围请求、主站桌面和手机菜单往返。节拍器以 48 kHz 离线渲染三组 5 秒音频并检查拍点、峰值和重拍，随后测试实时节奏指示、变速、拍号、音色、音量、测速、停止和重新启动。离线渲染结果不代表扬声器或蓝牙设备的硬件延迟。

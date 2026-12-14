@@ -70,31 +70,34 @@ function suggestChord(notes) {
   return ''
 }
 
-export const drumLanes = ['吊镲', '踩镲', '嗵鼓', '军鼓', '地嗵', '底鼓']
-// Map each GM event only once so the tab, pads and stick targets agree.
+// Staff steps count lines and spaces down from the top line (F5).
+// Use the same GM mapping for written hits, pads and the stick animation.
 const drumMap = new Map()
-function kit(keys, target, lane, name, symbol) {
-  for (const key of keys) drumMap.set(key, { target, string: lane, name, symbol })
+function kit(keys, target, step, name, symbol = '●') {
+  for (const key of keys) drumMap.set(key, { target, step, name, symbol })
 }
-kit([35, 36], 'Kick', 6, '底鼓', '●')
-kit([38, 39, 40], 'Snare', 4, '军鼓', '●')
-kit([37], 'Snare', 4, '边击', '×')
-kit([42], 'Hat', 2, '闭镲', '×')
-kit([44], 'Hat', 2, '脚踩镲', '+')
-kit([46], 'Hat', 2, '开镲', '○')
-kit([41, 43, 64, 66], 'Floor', 5, '地嗵', '●')
-kit([45, 47, 61, 63, 68], 'Low', 3, '中嗵', 'M')
-kit([48, 50, 60, 62, 65, 67], 'High', 3, '高嗵', 'H')
-kit([49, 55, 81], 'Crash', 1, '吊镲', '×')
-kit([52, 57, 58], 'China', 1, '右吊镲', '×')
-kit([51, 53, 56, 59, 80], 'Ride', 1, '叮叮镲', '◇')
-kit([54], 'Crash', 1, '铃鼓', '◆')
-const percussion = { target: 'Snare', string: 4, name: '打击乐', symbol: '◆' }
+kit([35, 36], 'Kick', 7, '底鼓')
+kit([38, 39, 40], 'Snare', 3, '军鼓')
+kit([37], 'Snare', 3, '边击', '×')
+kit([42], 'Hat', -1, '闭镲', '×')
+kit([44], 'Hat', 9, '脚踩镲', '×')
+kit([46], 'Hat', -1, '开镲', '×')
+kit([41], 'Floor', 6, '地嗵')
+kit([43, 64, 66], 'Floor', 5, '地嗵')
+kit([45, 47, 61, 63, 68], 'Low', 2, '中嗵')
+kit([48, 50, 60, 62, 65, 67], 'High', 1, '高嗵')
+kit([49, 55, 81], 'Crash', -2, '吊镲', '×')
+kit([52, 57, 58], 'China', -2, '右吊镲', '×')
+kit([51, 53, 56, 59, 80], 'Ride', 0, '叮叮镲', '×')
+kit([54], 'Crash', 0, '铃鼓', '◆')
+const percussion = { target: 'Snare', step: 3, name: '打击乐', symbol: '◆' }
+export const drumKey = midi => drumMap.get(midi) ?? percussion
 
 export function indexPerformance(part) {
   if (part.kind === 'drums') {
-    const notes = part.notes.map(n => ({ ...n, ...(drumMap.get(n.midi) ?? percussion), fret: 0 }))
-    return indexTrack({ ...part, notes, tuning: drumLanes })
+    const notes = part.notes.map(n => ({ ...n, ...drumKey(n.midi) }))
+    const measures = part.bars.map(bar => ({ ...bar, notes: notesInBar(notes, bar) }))
+    return { ...part, notes, measures }
   }
   if (part.tuning) return indexTrack(part)
   // A MIDI-only bass line has no fingering. Use the lowest feasible fret.
@@ -108,6 +111,10 @@ export function indexPerformance(part) {
   return indexTrack({ ...part, notes, tuning, inferredFingering: true })
 }
 
+function notesInBar(notes, bar) {
+  return notes.slice(upperBound(notes, bar.start - .00001), upperBound(notes, bar.end - .00001))
+}
+
 export function indexTrack(track) {
   const { tuning, notes, bars, capo } = track
   const strings = tuning.map(() => [])
@@ -117,8 +124,8 @@ export function indexTrack(track) {
     lastFret = Math.max(lastFret, capo + n.fret, capo + (n.slideTo || 0))
   }
   const measures = bars.map(bar => {
-    const section = notes.slice(upperBound(notes, bar.start - .00001), upperBound(notes, bar.end - .00001))
-    const chord = track.kind === 'drums' ? '' : bar.chord || suggestChord(section)
+    const section = notesInBar(notes, bar)
+    const chord = bar.chord || suggestChord(section)
     return { ...bar, notes: section, chord, inferred: !bar.chord && !!chord }
   })
   const standardIntervals = tuning.length === 6 && tuning.every((p, i) => p - standard[i] === tuning[0] - standard[0])
