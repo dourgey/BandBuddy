@@ -21,7 +21,7 @@
 
 主站导航的「工具箱」指向独立的 HTTPS 子域。只更新主站时，请保留子域的 Nginx 配置和版本目录。
 
-吉他谱可视化随工具箱发布。主站原有链接由 Nginx 转到工具箱内的页面。[吉他谱可视化](https://tool.bandbuddy.cn/guitar/)
+乐器可视化随工具箱发布。主站原有链接由 Nginx 转到工具箱内的页面。[乐器可视化](https://tool.bandbuddy.cn/guitar/)
 
 本地预览：
 
