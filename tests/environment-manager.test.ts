@@ -21,6 +21,20 @@ async function fixture(root?: string, safe = false, inspectAudio?: () => Promise
   return { manager, runtime, media, root, busy(value: boolean) { busy = value } }
 }
 describe('environment preparation and recovery', () => {
+  it('uses bundled CPU six on a fresh install and leaves Python installation to an explicit request', async () => {
+    const f = await fixture()
+    f.runtime.getInfo().nativeSix = true
+    const checkNativeSix = vi.fn(async () => {})
+    Object.assign(f.runtime, { nativeSixOnly: () => true, checkNativeSix })
+    await f.manager.startAutomatically()
+    expect(checkNativeSix).toHaveBeenCalledOnce()
+    expect(f.runtime.detect).not.toHaveBeenCalled()
+    expect(f.runtime.repair).not.toHaveBeenCalled()
+    expect(f.manager.get().capabilities).toMatchObject({ separation: 'ready', acceleration: 'unavailable' })
+    await f.manager.resume()
+    expect(f.runtime.repair).toHaveBeenCalledOnce()
+  })
+
   it('keeps a failed stream blocked until a user initiated stream actually opens', async () => {
     const f = await fixture(undefined, false, async () => ({ checks: [], issues: [] }))
     await f.manager.resume()

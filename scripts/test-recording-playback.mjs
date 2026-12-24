@@ -111,7 +111,18 @@ async function verify() {
       await engine.load(song); console.log('recording QA engine loaded');
       const analyser = engine.context.createAnalyser(); analyser.fftSize = 4096; engine.master.connect(analyser);
       const rms = () => {const a = new Float32Array(4096); analyser.getFloatTimeDomainData(a); return Math.sqrt(a.reduce((s,v)=>s+v*v,0)/a.length);};
-      const sample = async () => {await sleep(150); return rms();};
+      // The silent sink can advance in bursts. Wait for 150 ms of rendered
+      // audio (the 35 ms ramp and a full analyser window), with a wall-clock
+      // deadline so a stalled audio context still fails the test.
+      const sample = async () => {
+        const end = engine.context.currentTime + Math.max(.15, .035 + analyser.fftSize / engine.context.sampleRate);
+        const deadline = performance.now() + 1000;
+        while (engine.context.currentTime < end) {
+          if (performance.now() > deadline) throw new Error('Audio clock stalled before measurement');
+          await sleep(8);
+        }
+        return rms();
+      };
       let current = {...song,recordingTracks:[track],recordingTakes:[take]};
       const start = performance.now(); await engine.updateRecordingSources(current); const readyMs = performance.now()-start; console.log('recording QA stream ready '+readyMs);
       await engine.play(); while (rms()<.001 && performance.now()-start<3000) await sleep(10);

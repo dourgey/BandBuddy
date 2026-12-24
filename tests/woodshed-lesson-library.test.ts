@@ -11,29 +11,30 @@ const elements = (e: Element, tag: string) => Array.from(e.getElementsByTagName(
 const value = (e: Element, tag: string) => elements(e, tag)[0]?.textContent ?? ''
 
 describe('standalone textbook library', () => {
-  it('loads every indexed lesson with complete text, correct identity, media and instrument variants', async () => {
-    const indexed: string[] = []
-    for (const system of LEARNING_SYSTEMS) for (const node of system.stages.flatMap(s => s.nodes)) {
-      const doc = await loadLesson(node.document, node.id)
-      indexed.push(node.document)
-      expect(doc.title, node.id).toBe(node.title)
-      expect(doc.sections.length, node.id).toBeGreaterThanOrEqual(4)
-      expect(doc.sections.flatMap(s => s.paragraphs).join('').length, node.id).toBeGreaterThan(400)
-      expect(doc.objectives.length, node.id).toBeGreaterThanOrEqual(2)
-      expect(doc.steps.length, node.id).toBeGreaterThanOrEqual(3)
-      expect(doc.mistakes.length, node.id).toBeGreaterThanOrEqual(2)
-      expect(doc.checks.length, node.id).toBeGreaterThanOrEqual(2)
-      for (const view of ['shared', 'blues', 'ensemble'].includes(system.id) ? views : system.id === 'guitar' ? views.slice(0, 2) : []) {
-        expect(doc.contexts?.[view]?.paragraphs.join('').length, `${node.id}/${view}`).toBeGreaterThan(40)
-      }
-      for (const media of [...(doc.scores ?? []), ...(doc.diagrams ?? [])]) {
-        expect(media.src, node.id).toMatch(/^(scores|diagrams)\/[a-z0-9-]+\.(musicxml|svg)$/)
-        expect(existsSync(resolve(root, media.src)), `${node.id}/${media.src}`).toBe(true)
-      }
-      for (const score of doc.scores ?? []) expect(await loadLessonScore(score.src)).toContain('<score-partwise')
+  const lessons = LEARNING_SYSTEMS.flatMap(system =>
+    system.stages.flatMap(stage => stage.nodes.map(node => ({ systemId: system.id, node }))))
+  it.each(lessons)('loads complete text, media and variants for $node.id', async ({ systemId, node }) => {
+    const doc = await loadLesson(node.document, node.id)
+    expect(doc.title, node.id).toBe(node.title)
+    expect(doc.sections.length, node.id).toBeGreaterThanOrEqual(4)
+    expect(doc.sections.flatMap(s => s.paragraphs).join('').length, node.id).toBeGreaterThan(400)
+    expect(doc.objectives.length, node.id).toBeGreaterThanOrEqual(2)
+    expect(doc.steps.length, node.id).toBeGreaterThanOrEqual(3)
+    expect(doc.mistakes.length, node.id).toBeGreaterThanOrEqual(2)
+    expect(doc.checks.length, node.id).toBeGreaterThanOrEqual(2)
+    for (const view of ['shared', 'blues', 'ensemble'].includes(systemId) ? views : systemId === 'guitar' ? views.slice(0, 2) : []) {
+      expect(doc.contexts?.[view]?.paragraphs.join('').length, `${node.id}/${view}`).toBeGreaterThan(40)
     }
+    for (const media of [...(doc.scores ?? []), ...(doc.diagrams ?? [])]) {
+      expect(media.src, node.id).toMatch(/^(scores|diagrams)\/[a-z0-9-]+\.(musicxml|svg)$/)
+      expect(existsSync(resolve(root, media.src)), `${node.id}/${media.src}`).toBe(true)
+    }
+    for (const score of doc.scores ?? []) expect(await loadLessonScore(score.src)).toContain('<score-partwise')
+  })
+
+  it('indexes every lesson document', () => {
     const actual = readdirSync(resolve(root, 'documents'), { recursive: true }).filter(f => String(f).endsWith('.json')).map(f => `documents/${String(f).replaceAll('\\', '/')}`)
-    expect(new Set(actual)).toEqual(new Set(indexed))
+    expect(new Set(actual)).toEqual(new Set(lessons.map(({ node }) => node.document)))
   })
   it('rejects missing paths and mismatched documents instead of silently showing a guitar lesson', async () => {
     await expect(loadLesson('documents/shared/missing.json', 'missing')).rejects.toThrow('没有找到')

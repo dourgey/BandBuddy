@@ -9,11 +9,71 @@ import { remainingDownloadBytes } from '../src/main/environment-storage.js'
 const directories: string[] = []
 const bytes = Buffer.from('verified component 中文')
 const artifact: Artifact = { id: 'test', filename: 'test.whl', urls: ['https://one.example/component', 'https://two.example/component'], sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length }
+const model: Artifact = { ...artifact, filename: 'final0.ckpt', urls: ['https://modelscope.cn/weight', 'https://cloud.cp.jku.at/weight'] }
 async function destination(): Promise<string> { const root = await mkdtemp(path.join(os.tmpdir(), 'bb-download-')); directories.push(root); return path.join(root, artifact.filename) }
 afterEach(async () => { await Promise.all(directories.splice(0).map(root => rm(root, { recursive: true, force: true }))) })
 const signal = (): AbortSignal => new AbortController().signal
 
 describe('verified resumable downloads', () => {
+  it.each(['timeout', 'rate limit', 'hash mismatch'])('tries the upstream checkpoint before retrying a mirror after %s', async failure => {
+    const fetcher = vi.fn(async (url: string, options: RequestInit) => {
+      if (url === model.urls[1]) return new Response(bytes)
+      if (failure === 'rate limit') return new Response(null, { status: 429, headers: { 'retry-after': '30' } })
+      if (failure === 'hash mismatch') return new Response(Buffer.alloc(bytes.length))
+      return new Promise<Response>((_, reject) => options.signal!.addEventListener('abort', () => reject(options.signal!.reason), { once: true }))
+    })
+    const file = await destination(), downloader = new ArtifactDownloader(fetcher, { connect: 10, idle: 100 })
+    await downloader.download(model, file, AbortSignal.timeout(2000))
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(model.urls)
+    expect(await readFile(file)).toEqual(bytes)
+    expect(downloader.diagnostics().at(-1)).toMatchObject({ source: 'cloud.cp.jku.at', result: 'verified' })
+  })
+  it('resumes an interrupted model at the next source and keeps the same SHA-256 check', async () => {
+    const file = await destination()
+    const fetcher = vi.fn(async (url: string, options: RequestInit) => {
+      if (url === model.urls[0]) return new Response(bytes.subarray(0, 7))
+      expect(new Headers(options.headers).get('range')).toBe('bytes=7-')
+      return new Response(bytes.subarray(7), { status: 206, headers: { 'content-range': `bytes 7-${bytes.length - 1}/${bytes.length}` } })
+    })
+    await new ArtifactDownloader(fetcher).download(model, file, signal())
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(model.urls)
+    expect(await readFile(file)).toEqual(bytes)
+  })
+  it('retries a transient mirror only after testing the upstream, ignoring duplicate URLs', async () => {
+    const fetcher = vi.fn(async (_url: string) => new Response(bytes))
+      .mockRejectedValueOnce(new Error('ENOTFOUND'))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    await new ArtifactDownloader(fetcher).download({ ...model, urls: [...model.urls, ...model.urls] }, await destination(), signal())
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([...model.urls, model.urls[0]])
+  })
+  it('coalesces independent model services, rejects competing hashes and lets a waiter cancel', async () => {
+    const file = await destination(), controller = new AbortController()
+    const fetcher = vi.fn(async () => new Response(bytes))
+    const owner = new ArtifactDownloader(fetcher).download(model, file, signal())
+    const second = new ArtifactDownloader(fetcher)
+    const duplicate = second.download(model, file, signal())
+    const cancelled = second.download(model, file, controller.signal)
+    const conflict = second.download({ ...model, sha256: '0'.repeat(64) }, file, signal())
+    controller.abort()
+    await Promise.all([expect(cancelled).rejects.toMatchObject({ name: 'AbortError' }), expect(conflict).rejects.toThrow('ARTIFACT_DESTINATION_CONFLICT')])
+    await expect(Promise.all([owner, duplicate])).resolves.toEqual([file, file])
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(await readFile(file)).toEqual(bytes)
+  })
+  it('allows an independent service to resume when the original checkpoint request is cancelled', async () => {
+    const file = await destination(), controller = new AbortController()
+    const owner = new ArtifactDownloader(async () => new Response(bytes.subarray(0, 7)))
+    const first = owner.download(model, file, controller.signal, () => controller.abort())
+    const resume = vi.fn(async (_url: string, options: RequestInit) => {
+      expect(new Headers(options.headers).get('range')).toBe('bytes=7-')
+      return new Response(bytes.subarray(7), { status: 206, headers: { 'content-range': `bytes 7-${bytes.length - 1}/${bytes.length}` } })
+    })
+    const second = new ArtifactDownloader(resume).download(model, file, signal())
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(second).resolves.toBe(file)
+    expect(resume).toHaveBeenCalledOnce()
+    expect(await readFile(file)).toEqual(bytes)
+  })
   it.each([403, 404, 429, 503])('limits HTTP %s retries and switches the actual file source', async status => {
     const fetcher = vi.fn(async (url: string) => url.includes('one.example') ? new Response('', { status }) : new Response(bytes))
     const file = await destination(), downloader = new ArtifactDownloader(fetcher)

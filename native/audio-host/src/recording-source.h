@@ -24,7 +24,8 @@ class RecordingSource {
       : config_(config), input_(std::filesystem::u8path(config.at("path").get<std::string>())), rate_(rate),
         ratio_(config.value("rate", 1.)), offset_(config.value("offsetMs", 0.) / 1000),
         clock_(config.value("clockRatio", 1.)), pitch_(config.value("pitch", 0.)) {
-    if (rate < 8000 || rate > 192000 || !std::isfinite(ratio_) || ratio_ < .25 || ratio_ > 4
+    // This is the ratio between two independently valid speeds (0.2x–4x).
+    if (rate < 8000 || rate > 192000 || !std::isfinite(ratio_) || ratio_ < .2 / 4 || ratio_ > 4 / .2
         || !std::isfinite(clock_) || clock_ < .95 || clock_ > 1.05 || !std::isfinite(offset_)
         || !std::isfinite(pitch_) || std::abs(pitch_) > 24) throw std::runtime_error("RECORDING_SOURCE_CONFIG");
     const double duration = config.at("durationMs");

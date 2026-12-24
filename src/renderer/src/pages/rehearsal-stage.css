@@ -1,0 +1,37 @@
+.rehearsal-page.stage-mode { padding: 0; }
+.rehearsal-stage {
+  max-width: 1680px; margin: auto; min-height: calc(100dvh - 172px); display: grid;
+  grid-template-rows: auto 1fr auto; gap: 20px;
+  padding: clamp(20px, 4.5vh, 54px) clamp(24px, 5.5vw, 90px); font-variant-numeric: tabular-nums;
+}
+.rehearsal-stage header, .stage-next { display: flex; align-items: center; gap: 22px; }
+.rehearsal-stage header { padding-bottom: 20px; border-bottom: 1px solid var(--border); }
+.rehearsal-stage header button { flex: none; }
+.rehearsal-stage header strong, .stage-next strong { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rehearsal-stage header strong { font-size: 18px; }
+.rehearsal-stage header span, .stage-next span { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; color: var(--accent); }
+.rehearsal-stage header .stage-recording { color: var(--danger); }
+.stage-current { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4vw; }
+.stage-current p { font-size: clamp(15px, 1.5vw, 23px); color: var(--muted); line-height: 1.6; margin: 0; }
+.stage-current h1 { font-size: clamp(38px, 5.6vw, 86px); margin: .25em 0; font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.stage-time { text-align: right; }
+.stage-time strong { display: block; font-size: clamp(56px, 7.5vw, 116px); line-height: 1.2; color: var(--accent); font-weight: 630; }
+.stage-next { min-width: 0; border-top: 1px solid var(--border); padding-top: 24px; }
+.stage-next strong { font-size: clamp(24px, 2.4vw, 40px); }
+.stage-next span:last-child { color: var(--muted); }
+.stage-mode + .rehearsal-player { height: 116px; }
+.stage-mode + .rehearsal-player .rehearsal-transport { gap: clamp(10px, 2.2vw, 40px); }
+.stage-mode + .rehearsal-player .rehearsal-transport button { width: 46px; height: 46px; }
+.stage-mode + .rehearsal-player .rehearsal-transport button.primary { width: 60px; height: 60px; }
+.stage-mode + .rehearsal-player .rehearsal-transport button:last-child { border: 1px solid currentColor; border-radius: 10px; }
+.stage-mode + .rehearsal-player .rehearsal-transport button:last-child:hover { color: var(--danger); }
+.rehearsal-page .stage-toggle { float: right; margin-top: 12px; font-size: 13px; min-height: 32px; }
+@media (max-height: 620px) {
+  .rehearsal-stage { padding-block: 15px; gap: 10px; }
+  .stage-next { padding-top: 13px; }
+  .rehearsal-stage header { padding-bottom: 13px; }
+  .stage-current h1 { font-size: 38px; }
+}
+@media (max-width: 950px) {
+  .stage-mode + .rehearsal-player .rehearsal-transport { gap: 12px; }
+}

@@ -7,6 +7,7 @@
 #ifdef BANDBUDDY_PORTAUDIO_WASAPI
 #include <portaudio.h>
 #include <pa_win_wasapi.h>
+#include <mmdeviceapi.h>
 #endif
 
 #include <algorithm>
@@ -318,6 +319,8 @@ class WaveWriter {
     stream_.open(path, std::ios::binary | std::ios::trunc);
     if (!stream_) throw std::runtime_error("CAPTURE_OPEN_FAILED");
     writeHeader(0);
+    stream_.flush();
+    if (!stream_) throw std::runtime_error("CAPTURE_WRITE_FAILED");
     worker_ = std::thread([this] { run(); });
   }
   ~WaveWriter() { close(); }
@@ -330,7 +333,8 @@ class WaveWriter {
     if (closed_.exchange(true)) return;
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
-    stream_.seekp(0); writeHeader(samplesWritten_ * sizeof(float)); stream_.flush(); if (!stream_) failed_.store(true); stream_.close();
+    stream_.seekp(0); writeHeader(samplesWritten_ * sizeof(float)); stream_.flush(); stream_.close();
+    if (!stream_) failed_.store(true);
   }
   std::uint64_t framesWritten() const { return samplesWritten_ / channels_; }
   bool healthy() const {return !failed_.load();}
@@ -949,6 +953,26 @@ PaWasapiStreamInfo wasapiStreamInfo(bool exclusive) {
   return info;
 }
 
+std::string endpointIdUtf8(const wchar_t* id) {
+  if (!id || !*id) return {};
+  const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, nullptr, 0, nullptr, nullptr);
+  if (size <= 1) return {};
+  std::string result(size, '\0');
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, result.data(), size, nullptr, nullptr) != size) return {};
+  result.pop_back();
+  return result;
+}
+
+std::string wasapiEndpointId(PaDeviceIndex index) {
+  // PortAudio lends its IMMDevice without AddRef. Only the GetId string is ours.
+  void* device = nullptr;
+  if (PaWasapi_GetIMMDevice(index, &device) != paNoError || !device) return {};
+  LPWSTR rawId = nullptr;
+  if (FAILED(static_cast<IMMDevice*>(device)->GetId(&rawId))) return {};
+  const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(rawId, &CoTaskMemFree);
+  return endpointIdUtf8(id.get());
+}
+
 std::string portAudioError(const char* operation, PaError error) {
   std::string message = std::string(operation) + ":code=" + std::to_string(error) + ":" + (Pa_GetErrorText(error) ? Pa_GetErrorText(error) : "unknown");
   if (error == paUnanticipatedHostError) {
@@ -1011,6 +1035,7 @@ class Host {
       for (PaDeviceIndex index = 0; index < count; ++index) {
         const auto* info = Pa_GetDeviceInfo(index);
         if (!info || info->hostApi != hostApi || (info->maxInputChannels <= 0 && info->maxOutputChannels <= 0)) continue;
+        const auto endpointId = wasapiEndpointId(index);
         for (const bool exclusive : {false, true}) {
           auto streamInfo = wasapiStreamInfo(exclusive);
           PaStreamParameters input{};
@@ -1044,6 +1069,7 @@ class Host {
             {"defaultInput", hostInfo && hostInfo->defaultInputDevice == index},
             {"defaultOutput", hostInfo && hostInfo->defaultOutputDevice == index}
           });
+          if (!endpointId.empty()) devices.back()["endpointId"] = endpointId;
         }
       }
     }
@@ -1408,7 +1434,16 @@ class Host {
     try { if (session->inputAudio && session->inputAudio->isStreamRunning()) session->inputAudio->abortStream(); } catch (...) {}
     try { if (session->audio && session->audio->isStreamRunning()) session->audio->abortStream(); } catch (...) {}
     if (session->simulator.joinable()) session->simulator.join();
-    if (session->writer) session->writer->close();
+    if (session->writer) {
+      session->writer->close();
+      // Buffered I/O can fail on the final drain, even after successful
+      // callbacks. Leave the capture and journal for recovery in that case.
+      if (!session->writer->healthy()) {
+        session.reset();
+        if (emitFinished) emit({{"event", "error"}, {"data", {{"error", "CAPTURE_WRITE_FAILED"}, {"capture", nullptr}}}});
+        return nullptr;
+      }
+    }
     const auto frames = session->writer ? session->writer->framesWritten() : 0;
     double clockCorrectionRatio = 1.0;
     auto correctionOutputFrames = session->transportFrames.load();
@@ -1556,7 +1591,7 @@ class Host {
           event = {{"event", "meter"}, {"data", {
             {"diagnostics", session_->diagnostics.snapshot()},
             {"callbackRealtimePriority", session_->callbackRealtimePriority.load()},
-            {"timeline", session_->timeline ? session_->timeline->state() : json(nullptr)},
+            {"timeline", session_->timeline ? session_->timeline->state(true) : json(nullptr)},
             {"plugin", session_->plugin ? json{{"deadlineMisses", session_->plugin->misses.load()},
               {"queueOverflows", session_->plugin->overflows.load()}, {"invalidSamples", session_->plugin->invalid.load()},
               {"lastFaultPosition", session_->plugin->lastFaultPosition.load()}, {"latencyFrames", session_->plugin->latency()}} : json(nullptr)},
@@ -1701,6 +1736,10 @@ int runMain(int argc, char** argv) {
       {{"name", unicodeName}}, {{"name", invalidName}}, {{"name", "USB Audio"}}
     })}}));
     const bool deviceNameEncoding = encodedDevices["result"].size() == 3
+#ifdef BANDBUDDY_PORTAUDIO_WASAPI
+      && endpointIdUtf8(L"Apple: 麦克风 🎤") == unicodeName
+      && endpointIdUtf8(nullptr).empty() && endpointIdUtf8(L"\xD800").empty()
+#endif
       && encodedDevices["result"][0]["name"] == unicodeName
       && encodedDevices["result"][1]["name"] == "Microphone: \xEF\xBF\xBD"
       && encodedDevices["result"][2]["name"] == "USB Audio"

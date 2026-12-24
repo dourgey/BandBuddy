@@ -12,6 +12,13 @@ const outcomes = new WeakMap<ChildProcessWithoutNullStreams, { started: number; 
 export async function shutdownProcesses(): Promise<void> {
   closing = true
   await Promise.all([...activeProcesses].map(([child, abort]) => new Promise<void>(resolve => {
+    // A descendant may still hold an inherited pipe after the direct child
+    // exited. Its PID is no longer ours to signal.
+    if (child.exitCode != null || child.signalCode != null) {
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy()
+      resolve()
+      return
+    }
     child.once('close', () => resolve())
     abort()
   })))
@@ -56,18 +63,22 @@ export function spawnSafe(command: string, args: readonly string[], options: Run
   let escalation: NodeJS.Timeout | undefined
   let timeout: NodeJS.Timeout | undefined
   let stopping = false
+  const exited = (): boolean => child.exitCode != null || child.signalCode != null
   const terminate = (signal: NodeJS.Signals): void => {
-    if (!child.pid) return
+    if (!child.pid || exited()) return
     try { process.kill(-child.pid, signal) } catch { child.kill(signal) }
   }
   const abort = (): void => {
-    if (stopping) return
+    if (stopping || exited()) return
     stopping = true
     outcome.termination ??= closing ? 'interrupted' : options.signal?.reason?.code === 'SYSTEM_SUSPEND' ? 'interrupted' : 'cancelled'
     if (process.platform === 'win32' && child.pid) {
       const killer = spawn(path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, shell: false, stdio: 'ignore' })
-      killer.once('error', () => child.kill())
-      killer.once('exit', code => { if (code !== 0) child.kill() })
+      const fallback = (): void => { if (!exited() && !child.killed) child.kill() }
+      killer.once('error', fallback)
+      killer.once('exit', code => { if (code !== 0) fallback() })
+      escalation = setTimeout(fallback, options.killGraceMs ?? 2_000)
+      escalation.unref()
     } else {
       terminate('SIGTERM')
       escalation = setTimeout(() => terminate('SIGKILL'), options.killGraceMs ?? 2_000)

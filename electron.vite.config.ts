@@ -1,5 +1,6 @@
 import { resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
+import { cp } from 'node:fs/promises'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
@@ -7,6 +8,18 @@ import { build as buildVite, type Plugin } from 'vite'
 
 const sharedAlias = resolve('packages/shared/src')
 const mainDependencies = ['electron', ...Object.keys(JSON.parse(readFileSync(resolve('package.json'), 'utf8')).dependencies)]
+
+// Keep local practice samples available for source tests without shipping them.
+const desktopAssets: Plugin = {
+  name: 'bandbuddy-desktop-assets',
+  apply: 'build',
+  async writeBundle({ dir }) {
+    if (!dir) throw new Error('Renderer output directory is required')
+    const root = resolve('src/renderer/public')
+    const excluded = new Set([resolve(root, 'woodshed'), resolve(root, 'samples')])
+    await cp(root, dir, { recursive: true, filter: source => !excluded.has(source) })
+  }
+}
 
 // Sandboxed Electron preloads cannot require relative chunks. Each preload is
 // built as a self-contained entry, even when they share schemas or channels.
@@ -52,8 +65,9 @@ export default defineConfig({
   },
   renderer: {
     resolve: { alias: { '@shared': sharedAlias } },
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), desktopAssets],
     build: {
+      copyPublicDir: false,
       minify: true,
       sourcemap: true,
       rollupOptions: {

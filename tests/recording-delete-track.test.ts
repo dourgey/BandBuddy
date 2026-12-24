@@ -70,11 +70,32 @@ it('restores a staged take after a crash before commit and cleans a committed de
     await mkdir(directory, { recursive: true }); await writeFile(path.join(directory, 'source.wav'), 'audio')
   }
   const service = { recovering: false, active: null,
-    database: { getSettings: () => ({ libraryRoot: root }), listSongs: () => [{ id: 'song' }], getSong: () => ({ recordingTakes: [] }), getRecordingTake: (id: string) => id === retained ? { id } : null },
+    database: { getSettings: () => ({ libraryRoot: root }), listPlaybackSongs: () => [{ id: 'song' }], getRecordingTakes: () => [], getRecordingTake: (id: string) => id === retained ? { id } : null },
     paths: { songDirectory: () => root }, logger: { warn: vi.fn() } }
   try {
     await RecordingService.prototype.recoverInterruptedSessions.call(service as never)
     expect(await readFile(path.join(root, 'recordings', retained, 'source.wav'), 'utf8')).toBe('audio')
     await expect(readFile(path.join(root, 'recordings', `.deleted-${removed}-${nonce}`, 'source.wav'))).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it('recovers only opened songs, serializes concurrent requests and retries failed reads', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'bb-recovery-'))
+  const database = {
+    getSettings: () => ({ libraryRoot: root }),
+    listPlaybackSongs: vi.fn((id: string) => [{ id, durationMs: 1000 }]),
+    getRecordingTakes: vi.fn(() => [])
+  }
+  const service = new RecordingService({ songDirectory: (_root: string, id: string) => path.join(root, id) } as never,
+    database as never, {} as never, { onEvent: vi.fn() } as never, {} as never, vi.fn(), vi.fn(), vi.fn())
+  try {
+    await Promise.all(['one', 'two', 'one'].map(id => service.ensureSongRecovered(id)))
+    expect(database.listPlaybackSongs.mock.calls).toEqual([['one'], ['two']])
+    expect(database.getRecordingTakes.mock.calls).toEqual([['one'], ['two']])
+    database.listPlaybackSongs.mockImplementationOnce(() => { throw new Error('database unavailable') })
+    await expect(service.ensureSongRecovered('three')).rejects.toThrow('database unavailable')
+    await service.ensureSongRecovered('three')
+    expect(database.listPlaybackSongs.mock.calls.slice(2)).toEqual([['three'], ['three']])
+    expect(database.getRecordingTakes).toHaveBeenCalledTimes(3)
   } finally { await rm(root, { recursive: true, force: true }) }
 })

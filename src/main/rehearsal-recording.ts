@@ -4,7 +4,6 @@ import { readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   dbToGain,
-  isStemVisible,
   stemPlaybackGain,
   type AudioBackend,
   type RecordingAudioSettings,
@@ -13,7 +12,7 @@ import {
   type SongDetail,
   type TrackState
 } from '@shared/domain.js'
-import { practiceMix, recordingPitch, recordingPlaybackRate } from '@shared/practice-mix.js'
+import { mixSelection, practiceMix, recordingPitch, recordingPlaybackRate } from '@shared/practice-mix.js'
 import {
   buildRehearsalTimeline,
   createRehearsalRevisionSnapshot,
@@ -38,6 +37,7 @@ import type { AppPaths } from './paths.js'
 import { renderPitchedStemBus } from './pitch-shift.js'
 import { runProcess } from './process.js'
 import { buildClockCorrectionFilters, calculateTakeAlignmentOffset, repairWaveHeader } from './recording.js'
+import { managedCapture, saveRecordingJournal } from './recording-recovery.js'
 import type { RecordingPlaybackService } from './recording-playback.js'
 
 interface ResolvedDeviceConfiguration {
@@ -72,7 +72,9 @@ interface RehearsalSessionMetadata {
 
 interface ActiveRehearsalSession extends RehearsalSessionMetadata {
   sessionRoot: string
+  opening?: Promise<AudioHostStartResult>
   finalizing: Promise<RehearsalRecordingTake | null> | null
+  stopping?: Promise<RehearsalRecordingTake | null>
   cancelled: boolean
 }
 
@@ -106,6 +108,8 @@ export class RehearsalRecordingService {
   private preparationAbort: AbortController | null = null
   private readonly cancelledPreparations = new Set<string>()
   private recovering = false
+  private recovery?: Promise<void>
+  private closing = false
 
   constructor(
     private readonly paths: AppPaths,
@@ -124,12 +128,17 @@ export class RehearsalRecordingService {
   getState(): RehearsalRecordingState { return this.state }
   isActive(): boolean { return this.recovering || !['idle', 'failed'].includes(this.state.phase) }
 
-  async recoverInterruptedSessions(): Promise<void> {
-    if (this.recovering || this.active) return
+  recoverInterruptedSessions(): Promise<void> {
+    if (this.closing || this.active) return this.recovery ?? Promise.resolve()
+    return this.recovery ??= this.recoverSessions().finally(() => { this.recovery = undefined })
+  }
+
+  private async recoverSessions(): Promise<void> {
     this.recovering = true
     try {
       const settings = this.database.getSettings()
       for (const rehearsal of this.database.listRehearsals()) {
+        if (this.closing) return
         const root = path.join(
           this.paths.rehearsalDirectory(settings.libraryRoot, rehearsal.id),
           '.recording-sessions'
@@ -137,6 +146,7 @@ export class RehearsalRecordingService {
         let entries: string[] = []
         try { entries = await readdir(root) } catch { continue }
         for (const entry of entries) {
+          if (this.closing) return
           const sessionRoot = path.join(root, entry)
           try {
             const metadata = JSON.parse(
@@ -168,7 +178,7 @@ export class RehearsalRecordingService {
               cancelled: false
             }
             this.active = session
-            const recovered = await this.finalizeSession(session, {
+            const recovered = await this.beginFinalize(session, {
               frames: Math.round(probe.durationMs * metadata.device.sampleRate / 1000),
               sampleRate: probe.sampleRate ?? metadata.device.sampleRate,
               channels: probe.channels ?? metadata.device.settings.inputChannels.length,
@@ -275,13 +285,14 @@ export class RehearsalRecordingService {
   }
 
   async start(request: RehearsalRecordingStartRequest): Promise<{ sessionId: string }> {
-    if (this.isActive() || this.otherRecordingActive()) throw new Error('RECORDING_SESSION_BUSY')
+    if (this.closing || this.isActive() || this.otherRecordingActive()) throw new Error('RECORDING_SESSION_BUSY')
     await this.arsenal?.stopMonitor()
     const rehearsal = this.database.getRehearsal(request.rehearsalId, false)
     if (!rehearsal) throw new Error('REHEARSAL_NOT_FOUND')
     const track = this.database.getRehearsalRecordingTrack(request.recordingTrackId)
     if (!track || track.rehearsalId !== rehearsal.id) throw new Error('REHEARSAL_RECORDING_TRACK_NOT_FOUND')
     const songs = await this.resolveSongs(rehearsal.items)
+    if (this.closing || this.isActive() || this.otherRecordingActive()) throw new Error('RECORDING_SESSION_BUSY')
     const timeline = buildRehearsalTimeline(rehearsal.items, songs)
     if (!timeline.segments.length || timeline.totalDurationMs <= 0) throw new Error('REHEARSAL_EMPTY')
     if (timeline.unavailableItemIds.length) throw new Error('REHEARSAL_HAS_UNAVAILABLE_SONGS')
@@ -349,7 +360,8 @@ export class RehearsalRecordingService {
         host: null,
         createdAt: new Date().toISOString()
       }
-      await writeFile(path.join(sessionRoot, 'session.json'), JSON.stringify(metadata), 'utf8')
+      await saveRecordingJournal(sessionRoot, 'session.json', metadata)
+      if (this.cancelledPreparations.has(id)) throw new Error('RECORDING_CANCELLED')
       const session: ActiveRehearsalSession = {
         ...metadata,
         sessionRoot,
@@ -359,7 +371,7 @@ export class RehearsalRecordingService {
       this.active = session
       this.preparingId = null
       this.preparationAbort = null
-      const opened = await this.host.start({
+      session.opening = this.host.start({
         ...this.hostParameters(device),
         backingPath,
         capturePath,
@@ -371,8 +383,13 @@ export class RehearsalRecordingService {
         metronomeOffsetMs: 0,
         countInBeats: preRollBeats
       })
+      const opened = await session.opening
+      session.opening = undefined
+      if (session.cancelled) throw new Error('RECORDING_CANCELLED')
       session.host = opened
-      await writeFile(path.join(sessionRoot, 'session.json'), JSON.stringify(this.sessionMetadata(session)), 'utf8')
+      await saveRecordingJournal(sessionRoot, 'session.json', this.sessionMetadata(session))
+        .catch(error => this.logger.warn('rehearsal device metadata refresh failed', error))
+      if (this.active !== session || session.stopping || session.finalizing || session.cancelled) return { sessionId: id }
       this.patchState({
         phase: preRollBeats > 0 ? 'countIn' : 'armed',
         sampleRate: opened.sampleRate,
@@ -385,11 +402,14 @@ export class RehearsalRecordingService {
       return { sessionId: id }
     } catch (error) {
       const cancelled = this.cancelledPreparations.delete(id)
+      if (this.preparingId !== id && this.active?.id !== id) throw error
+      if (this.active?.id === id) await this.host.cancel().catch(() => undefined)
+      if (cancelled || !await managedCapture(capturePath).catch(() => true)) {
+        await rm(sessionRoot, { recursive: true, force: true }).catch(() => undefined)
+      }
       if (this.preparingId === id) this.preparingId = null
       this.preparationAbort = null
       this.active = null
-      await this.host.cancel().catch(() => undefined)
-      await rm(sessionRoot, { recursive: true, force: true }).catch(() => undefined)
       if (cancelled) this.setState(idleState())
       else this.fail(error)
       throw error
@@ -409,17 +429,38 @@ export class RehearsalRecordingService {
   }
 
   async stop(): Promise<RehearsalRecordingTake | null> {
-    if (this.state.phase === 'preparing') {
+    if (this.recovering) return null
+    if (this.preparingId) {
       await this.cancel()
       return null
     }
     const session = this.active
     if (!session) return null
     if (session.finalizing) return await session.finalizing
+    return session.stopping ??= this.stopSession(session)
+  }
+
+  private async stopSession(session: ActiveRehearsalSession): Promise<RehearsalRecordingTake | null> {
     this.patchState({ phase: 'stopping', message: '正在保留最后的尾音' })
+    if (session.opening) await session.opening
     await wait(250)
-    const result = await this.host.stop()
-    if (!result || result.frames <= 0) {
+    if (session.finalizing) return await session.finalizing
+    if (this.active !== session || session.cancelled) return null
+    let result: AudioHostStopResult | null
+    try {
+      result = await this.host.stop()
+      if (session.finalizing) return await session.finalizing
+      if (this.active !== session || session.cancelled) return null
+      if (!result) throw new Error('录音设备未返回保存结果，原始录音已保留，可重启应用恢复')
+    } catch (error) {
+      if (session.finalizing) return await session.finalizing
+      if (this.active === session && !session.cancelled) {
+        this.active = null
+        this.fail(error)
+      }
+      throw error
+    }
+    if (result.frames <= 0) {
       this.active = null
       await rm(session.sessionRoot, { recursive: true, force: true }).catch(() => undefined)
       this.setState(idleState())
@@ -439,11 +480,17 @@ export class RehearsalRecordingService {
       while (this.preparingId === preparingId) await wait(20)
       return
     }
-    if (session.finalizing) {
-      await session.finalizing
+    if (session.finalizing || session.stopping) {
+      await (session.finalizing ?? session.stopping)
       return
     }
+    if (session.cancelled) return
     session.cancelled = true
+    if (session.opening) {
+      this.cancelledPreparations.add(session.id)
+      while (this.active === session) await wait(20)
+      return
+    }
     await this.host.cancel().catch(() => undefined)
     this.active = null
     await rm(session.sessionRoot, { recursive: true, force: true }).catch(() => undefined)
@@ -451,6 +498,8 @@ export class RehearsalRecordingService {
   }
 
   async shutdown(save = true): Promise<void> {
+    this.closing = true
+    if (this.recovery) await this.recovery
     if (this.preparingId) await this.cancel()
     else if (this.active) {
       if (save) await this.stop().catch((error) => this.logger.error('rehearsal recording shutdown failed', error))
@@ -531,8 +580,8 @@ export class RehearsalRecordingService {
         file: this.paths.resolveLibraryPath(settings.libraryRoot, file.previewRelPath)
       }] : []
     })
-    const hasSolo = activeTakes.some(({ track }) => track.solo && !track.muted)
-    const audibleTakes = activeTakes.filter(({ track }) => !track.muted && (!hasSolo || track.solo))
+    const { solo: hasSolo, audible } = mixSelection(activeTakes.map(({ track }) => track))
+    const audibleTakes = activeTakes.filter(({ track }) => audible(track))
     const inputs = [
       ...(!hasSolo ? ['-i', base] : []),
       ...audibleTakes.flatMap(({ file }) => ['-i', file])
@@ -592,16 +641,13 @@ export class RehearsalRecordingService {
       const take = song.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
       return take ? [{ track, take }] : []
     })
-    const hasSolo = song.practice.tracks.some((track) =>
-      (song.sourceFormat === 'existing-stems' || isStemVisible(track.stemType, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled)) && track.solo && !track.muted
-    )
-      || activeRecordings.some(({ track }) => track.solo && !track.muted)
+    const { gains } = practiceMix(song, song.practice)
     const audibleStems = song.practice.tracks
-      .filter((track) => (song.sourceFormat === 'existing-stems' || isStemVisible(track.stemType, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled)) && !track.muted && (!hasSolo || track.solo))
+      .filter((track) => (gains.get(track.stemType) ?? 0) > 0)
       .map((state) => ({ state, file: files.find((file) => file.type === state.stemType) }))
       .filter((entry): entry is { state: TrackState; file: NonNullable<typeof entry.file> } => Boolean(entry.file))
     const audibleRecordings = activeRecordings
-      .filter(({ track }) => !track.muted && (!hasSolo || track.solo))
+      .filter(({ track }) => (gains.get(track.id) ?? 0) > 0)
       .flatMap(({ track, take }) => {
         const file = this.database.getRecordingTakeFile(take.id)
         return file ? [{ track, take, file }] : []
@@ -695,6 +741,15 @@ export class RehearsalRecordingService {
       labels.push(`[${label}]`)
       inputIndex += 1
     })
+    // The desktop transport routes the click outside the song master. Match
+    // that here, including a silent song with an audible metronome.
+    if (labels.length) {
+      filters.push(
+        `${labels.join('')}amix=inputs=${labels.length}:duration=longest:normalize=0,` +
+        `volume=${dbToGain(song.practice.masterGainDb).toFixed(8)}[music]`
+      )
+      labels.splice(0, labels.length, '[music]')
+    }
     if (song.practice.metronomeEnabled) {
       inputs.push('-f', 'lavfi', '-i', clickSource(
         song.practice.metronomeBpm * song.practice.playbackRate,
@@ -702,13 +757,12 @@ export class RehearsalRecordingService {
         sampleRate,
         (startPositionMs - song.practice.metronomeOffsetMs) / song.practice.playbackRate / 1000
       ))
-      filters.push(`[${inputIndex}:a]aformat=sample_fmts=fltp:channel_layouts=stereo[click]`)
+      const clickGain = dbToGain(song.practice.metronomeGainDb ?? 0)
+      filters.push(`[${inputIndex}:a]aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${clickGain.toFixed(8)}[click]`)
       labels.push('[click]')
     }
-    filters.push(
-      `${labels.join('')}amix=inputs=${labels.length}:duration=longest:normalize=0,` +
-      `volume=${dbToGain(song.practice.masterGainDb).toFixed(8)},alimiter=limit=0.98:level=disabled[out]`
-    )
+    const combine = labels.length > 1 ? `amix=inputs=${labels.length}:duration=longest:normalize=0,` : ''
+    filters.push(`${labels.join('')}${combine}alimiter=limit=0.98:level=disabled[out]`)
     const result = await runProcess(ffmpeg, [
       '-y', '-v', 'error', ...inputs, '-filter_complex', filters.join(';'), '-map', '[out]',
       '-t', durationSeconds.toFixed(6), '-map_metadata', '-1', '-vn',
@@ -880,7 +934,7 @@ export class RehearsalRecordingService {
 
   private handleHostEvent(event: AudioHostEvent): void {
     const session = this.active
-    if (!session) return
+    if (!session || session.cancelled || session.finalizing) return
     if (event.event === 'crashed') {
       this.active = null
       this.fail(new Error(event.data.error))
@@ -907,7 +961,7 @@ export class RehearsalRecordingService {
       sourcePositionMs: event.data.sourcePositionMs,
       recording: event.data.recording
     })
-    if (this.state.phase === 'paused' || event.data.paused) return
+    if (session.stopping || this.state.phase === 'paused' || event.data.paused) return
     const phase = event.data.countInRemaining > 0 ? 'countIn' : event.data.recording ? 'recording' : 'armed'
     this.patchState({
       phase,

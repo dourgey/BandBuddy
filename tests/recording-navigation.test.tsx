@@ -18,7 +18,6 @@ vi.mock('../src/renderer/src/audio-engine.js', () => ({ MultiTrackAudioEngine: c
   updateRecordingMix = audio.mix
 } }))
 vi.mock('../src/renderer/src/pages/PracticeRoom.js', () => ({ PracticeRoom: ({ onRecord, onRecordingTrack, song }: { onRecord(id: string): void; song: SongDetail; onRecordingTrack(id: string, patch: { muted: boolean }): void }) => <><button onClick={() => onRecord('record-track')}>启动录音</button>{song.recordingTracks.map(t => <button key={t.id} onClick={() => onRecordingTrack(t.id, { muted: !t.muted })}>静音 {t.id}</button>)}</> }))
-vi.mock('../src/renderer/src/pages/WoodshedPage.js', () => ({ default: () => <p>测试练功房</p> }))
 vi.mock('../src/renderer/src/pages/ArsenalPage.js', () => ({ ArsenalPage: () => <p>测试军火库</p> }))
 vi.mock('../src/renderer/src/pages/RehearsalRoom.js', () => ({ RehearsalRoom: () => <p>测试排练房</p> }))
 let state: RecordingState
@@ -50,6 +49,25 @@ describe('practice recording across navigation', () => {
     expect(usePlayerStore.getState().currentMs).toBe(1200)
     expect(usePlayerStore.getState().practice?.positionMs).toBe(1200)
   })
+  it('reveals the returned take when the library read is stalled, without waiting for playback to reopen', async () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.recordingTracks = [createDefaultRecordingTrackState(song.id, 'record-track')]
+    usePlayerStore.getState().loadSong(song)
+    state = { ...state, phase: 'recording', songId: song.id, recordingTrackId: 'record-track', sourcePositionMs: 12000 }
+    vi.spyOn(window.bandbuddy.library, 'get').mockImplementation(() => new Promise(() => {}))
+    vi.spyOn(window.bandbuddy.recording, 'stop').mockImplementation(async () => {
+      emit({ ...state, phase: 'idle', recordingTrackId: null })
+      return { id: 'fresh', recordingTrackId: 'record-track', name: 'Take 2', songId: song.id, startPositionMs: 3300 } as never
+    })
+    renderApp()
+    await screen.findByRole('complementary', { name: '全局录音控制' })
+    navigate('停止并保存录音')
+    await screen.findByText(/录音已保存.*Take 2/)
+    expect(usePlayerStore.getState().song?.recordingTracks[0]?.activeTakeId).toBe('fresh')
+    expect(usePlayerStore.getState().song?.recordingTakes[0]?.id).toBe('fresh')
+    expect(audio.seek).toHaveBeenCalledExactlyOnceWith(3300)
+  })
+
   it('rewinds a take that completes automatically at the end of the recording range', async () => {
     const song = fixtureDetail(fixtureSongs[0]!)
     song.recordingTracks = [createDefaultRecordingTrackState(song.id, 'record-track')]
@@ -153,7 +171,7 @@ describe('practice recording across navigation', () => {
       expect((within(globalControls).getByRole('button', { name: '停止并保存录音' }) as HTMLButtonElement).disabled).toBe(true)
       expect((within(globalControls).getByRole('button', { name: '放弃录音' }) as HTMLButtonElement).disabled).toBe(true)
     }
-    for (const page of ['练功房', '军火库', '排练房', '曲库']) navigate(page)
+    for (const page of ['军火库', '排练房', '曲库']) navigate(page)
     const search = await screen.findByRole('textbox', { name: '搜索歌曲或艺术家' })
     fireEvent.change(search, { target: { value: fixtureSongs[0]!.title } })
     await waitFor(() => expect((search as HTMLInputElement).value).toBe(fixtureSongs[0]!.title))

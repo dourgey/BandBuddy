@@ -37,7 +37,9 @@ describe('release target readiness', () => {
 
   it('publishes only the selected complete matrix and excludes Intel artifacts when disabled', async () => {
     const workflow = await readFile(path.join(directory, '.github/workflows/release.yml'), 'utf8')
-    expect(workflow).toContain("tags: ['v*']")
+    // The separately packaged Windows release must not be overwritten by the
+    // multi-platform workflow, which has no native Stream SDK or ONNX engine.
+    expect(workflow).toContain("tags: ['v*', '!v4.0.0']")
     expect(workflow).toContain('ENABLE_INTEL_MAC_RELEASE: ${{ vars.ENABLE_INTEL_MAC_RELEASE }}')
     expect(workflow).toContain('needs: [release-targets, windows-release, macos-release]')
     expect(workflow).toContain('if test "$INCLUDE_INTEL" = true; then')

@@ -18,6 +18,9 @@ const options = Object.fromEntries(process.argv.slice(2).map(argument => {
 const runs = Number(options.runs || 10)
 const sizes = (options.sizes || '0,1000,10000').split(',').map(Number)
 const selected = options.variant || 'both'
+const idleSeconds = Number(options['idle-seconds'] || 0)
+if (!Number.isInteger(idleSeconds) || idleSeconds < 0 || idleSeconds > 86400 || (idleSeconds && selected !== 'current'))
+  throw new Error('Idle sampling requires --variant=current --idle-seconds=1..86400')
 if (!Number.isInteger(runs) || runs < 1 || runs > 100 || sizes.some(size => !Number.isInteger(size) || size < 0 || size > 100_000)
   || !['baseline', 'current', 'both'].includes(selected)) throw new Error('Usage: node scripts/benchmark-startup.mjs --variant=both --runs=10 --sizes=0,1000,10000 --output=report.json')
 const variants = [
@@ -57,15 +60,16 @@ async function seed(directory, target, count) {
   } finally { database.close() }
 }
 
-async function measure(variant, target) {
+async function measure(variant, target, idle) {
   return new Promise((resolve, reject) => {
     const environment = { ...process.env, BANDBUDDY_BENCHMARK: '1', BANDBUDDY_TEST_ROOT: target }
+    environment.BANDBUDDY_BENCHMARK_IDLE_SECONDS = String(idle)
     for (const key of ['ELECTRON_RUN_AS_NODE', 'ELECTRON_RENDERER_URL', 'BANDBUDDY_SMOKE']) delete environment[key]
     const start = performance.now()
     const child = spawn(require('electron'), [variant.directory], { cwd: variant.directory, env: environment, stdio: ['ignore', 'pipe', 'pipe'] })
     const metrics = {}
     let partial = '', diagnostic = '', finished = false
-    const timeout = setTimeout(() => { child.kill('SIGKILL'); finish(new Error(`Startup timeout: ${variant.name}; phases=${JSON.stringify(metrics)}\n${diagnostic}`)) }, 60_000)
+    const timeout = setTimeout(() => { child.kill('SIGKILL'); finish(new Error(`Startup timeout: ${variant.name}; phases=${JSON.stringify(metrics)}\n${diagnostic}`)) }, 60_000 + idle * 1200)
     const finish = error => {
       if (finished) return
       finished = true
@@ -80,6 +84,7 @@ async function measure(variant, target) {
       for (const line of lines) {
         if (!line.startsWith('BAND_BUDDY_METRIC ')) continue
         const metric = JSON.parse(line.slice('BAND_BUDDY_METRIC '.length))
+        if (metric.phase === 'idle') metrics.idle = metric
         if (phases.includes(metric.phase) && metrics[metric.phase] === undefined) metrics[metric.phase] = Math.round((performance.now() - start) * 100) / 100
       }
     })
@@ -92,7 +97,7 @@ async function measure(variant, target) {
     })
     child.once('error', finish)
     child.once('close', (code, signal) => {
-      if (code !== 0 || !phases.every(phase => Number.isFinite(metrics[phase]))) finish(new Error(`Startup failed (${code ?? signal}): ${variant.name}; phases=${JSON.stringify(metrics)}\n${diagnostic}`))
+      if (code !== 0 || !phases.every(phase => Number.isFinite(metrics[phase])) || (idle && metrics.idle?.samples !== idle)) finish(new Error(`Startup failed (${code ?? signal}): ${variant.name}; phases=${JSON.stringify(metrics)}\n${diagnostic}`))
       else finish()
     })
   })
@@ -130,7 +135,7 @@ for (const songs of sizes) {
   }
   // Interleave variants to reduce drift from host temperature and background load.
   for (let iteration = 0; iteration <= runs; iteration++) for (const variant of variants) {
-    const metrics = await measure(variant, targets.get(variant.name))
+    const metrics = await measure(variant, targets.get(variant.name), iteration === runs ? idleSeconds : 0)
     records.push({ variant: variant.name, songs, iteration, warmup: iteration === 0, metrics })
     await save()
     console.log(`${variant.name} songs=${songs} ${iteration === 0 ? 'warmup' : `run=${iteration}`} ${JSON.stringify(metrics)}`)

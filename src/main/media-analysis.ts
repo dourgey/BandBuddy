@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads'
 import { spawn } from 'node:child_process'
+import { workerEntry } from './worker-entry.js'
 import type { MusicalKeyAnalysis, StemType } from '@shared/domain.js'
 import type { BpmAnalysis } from './bpm-detection.js'
 
@@ -17,7 +18,7 @@ export interface MediaAnalysisResults { peaks: PeaksAnalysis; bpm: BpmAnalysis |
 interface Waiter { start(): void; reject(error: Error): void; signal?: AbortSignal; abort(): void }
 
 /** A bounded worker queue prevents concurrent user actions from exhausting RAM. */
-export function createMediaAnalysisRunner(workerUrl = new URL('./analysis-worker.js', import.meta.url)) {
+export function createMediaAnalysisRunner(workerUrl = workerEntry('analysis-worker.js', import.meta.url)) {
   let active = 0
   const lifecycle = new AbortController()
   const stopped = new Set<() => void>()

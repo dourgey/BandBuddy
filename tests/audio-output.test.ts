@@ -103,4 +103,10 @@ describe('Web Audio output routing', () => {
     await expect(setAudioContextOutputDeviceOrDefault({ setSinkId }, 'disconnected-output'))
       .rejects.toThrow('No output')
   })
+
+  it('does not reroute the mix to speakers after permission or preparation failures', async () => {
+    const setSinkId = vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError'))
+    await expect(setAudioContextOutputDeviceOrDefault({ setSinkId }, 'headphones')).rejects.toThrow('Denied')
+    expect(setSinkId.mock.calls).toEqual([['headphones']])
+  })
 })

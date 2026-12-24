@@ -1,7 +1,9 @@
-import { Select } from '../components/ui/Select.js'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
+  CircleAlert,
+  ClipboardList,
+  X,
   ChevronLeft,
   ChevronDown,
   ChevronRight,
@@ -13,11 +15,15 @@ import {
   Music2,
   Play,
   Plus,
-  Search
+  Search,
+  Upload
 } from 'lucide-react'
-import { STEM_META, STEM_ORDER, type SongSummary } from '@shared/domain.js'
+import { STEM_META, type SongSummary } from '@shared/domain.js'
 import { formatDate, formatTime, statusLabel } from '../utils.js'
 import { Vinyl } from '../components/Vinyl.js'
+import { RecentRecords, recordStyle } from './RecentRecords.js'
+
+const filters = { all: '全部歌曲', favorite: '已收藏', processing: '处理中', recent: '最近练习' } as const
 
 export function LibraryPage({
   songs,
@@ -29,6 +35,7 @@ export function LibraryPage({
   onFilter,
   onLayout,
   onImport,
+  onDropFiles,
   onOpen,
   onPlay,
   onFavorite,
@@ -55,16 +62,19 @@ export function LibraryPage({
   onFilter(value: 'all' | 'favorite' | 'processing' | 'recent'): void
   onLayout(value: 'list' | 'grid'): void
   onImport(): void
+  onDropFiles?(files: File[]): void
   onOpen(song: SongSummary): void
   onPlay(song: SongSummary): void
   onFavorite(song: SongSummary): void
   onMenu(song: SongSummary): void
 }): React.JSX.Element {
   const recent = recentSongs ?? songs.slice(0, 3)
+  const empty = !error && !loading && !query && filter === 'all' && songs.length === 0 && !recent.length
   const resultTotal = total ?? songs.length
   const [search, setSearch] = useState(query)
+  const [draggingFiles, setDraggingFiles] = useState(false)
   const [composing, setComposing] = useState(false)
-  const [shortViewport, setShortViewport] = useState(() => window.innerHeight <= 600)
+  const [shortViewport, setShortViewport] = useState(() => window.innerHeight < 570)
   const [recentPreference, setRecentPreference] = useState<boolean | null>(() => {
     try { const saved = localStorage.getItem('bandbuddy.library.recentExpanded'); return saved === 'true' ? true : saved === 'false' ? false : null } catch { return null }
   })
@@ -74,7 +84,7 @@ export function LibraryPage({
   const onQueryRef = useRef(onQuery)
   onQueryRef.current = onQuery
   useEffect(() => {
-    const resize = (): void => setShortViewport(window.innerHeight <= 600)
+    const resize = (): void => setShortViewport(window.innerHeight < 570)
     window.addEventListener('resize', resize)
     return () => window.removeEventListener('resize', resize)
   }, [])
@@ -85,63 +95,90 @@ export function LibraryPage({
     const timer = window.setTimeout(() => onQueryRef.current(search), 150)
     return () => window.clearTimeout(timer)
   }, [search, query, composing])
-  return <main ref={page} className="page library-page">
-    <div className="library-decoration" aria-hidden><div className="record-lines" /><span>♩</span></div>
+  const clearSearch = (): void => { setSearch(''); onQueryRef.current('') }
+  // Only handle native file drops. Text drags and internal sorting gestures
+  // must keep their own browser behavior, including over the search field.
+  const acceptsFiles = (event: React.DragEvent): boolean => Boolean(onDropFiles &&
+    (event.dataTransfer.types?.includes('Files') || event.dataTransfer.files?.length))
+  return <main ref={page} className={`page library-page${draggingFiles ? ' receiving-files' : ''}`}
+    onDragOver={event => {
+      if (!acceptsFiles(event)) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'copy'
+      if (!draggingFiles) setDraggingFiles(true)
+    }}
+    onDragLeave={event => {
+      if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setDraggingFiles(false)
+    }}
+    onDrop={event => {
+      setDraggingFiles(false)
+      if (!acceptsFiles(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      onDropFiles?.(Array.from(event.dataTransfer.files))
+    }}>
+    {draggingFiles && <div className="library-drop-hint" role="status"><Upload size={22} />松开后确认导入一个音频或视频文件</div>}
     <section className="library-hero">
       <div><h1>曲库</h1></div>
-      <div className="library-tools">
-        <label className="search-box"><Search size={20} /><input aria-label="搜索歌曲或艺术家" value={search} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposing(true)} onCompositionEnd={(event) => { setSearch(event.currentTarget.value); setComposing(false) }} placeholder="搜索歌曲、艺术家…" /></label>
-        <button className="primary-button" onClick={onImport}><Plus size={20} />导入歌曲</button>
-      </div>
+      {!empty && <div className="library-tools">
+        <div className="search-box"><Search size={20} /><input maxLength={200} onKeyDown={event => { if (event.key === 'Escape' && !composing && !event.nativeEvent.isComposing) clearSearch() }} aria-label="搜索歌曲或艺术家" value={search} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposing(true)} onCompositionEnd={(event) => { setSearch(event.currentTarget.value); setComposing(false) }} placeholder="搜索歌曲、艺术家…" />{search && <button aria-label="清空歌曲搜索" onClick={clearSearch}><X size={16} /></button>}</div>
+        <button className="primary-button" onClick={onImport}><Upload size={18} />导入歌曲</button>
+      </div>}
     </section>
 
-    {recent.length > 0 && <section className={`recent-section ${recentExpanded ? '' : 'is-collapsed'}`}>
-        <div className="section-heading"><h2><button className="recent-toggle" aria-label={`${recentExpanded ? '收起' : '展开'}最近练习`} aria-expanded={recentExpanded} aria-controls={recentExpanded ? recentId : undefined} onClick={() => { const next = !recentExpanded; setRecentPreference(next); try { localStorage.setItem('bandbuddy.library.recentExpanded', String(next)) } catch { /* Storage limits must not prevent expanding the list. */ } }}><Clock3 size={23} />最近练习{recentExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</button></h2>{recentExpanded && <span><button aria-label="上一组" disabled={recentOffset === 0 || !onRecentPage} onClick={() => onRecentPage?.(Math.max(0, recentOffset - 3))}><ChevronLeft /></button><button aria-label="下一组" disabled={!onRecentPage || recentOffset + 3 >= (recentTotal ?? recent.length)} onClick={() => onRecentPage?.(recentOffset + 3)}><ChevronRight /></button></span>}</div>
-        {recentExpanded && <div id={recentId} className="recent-grid library-recent-strip">
-          {recent.map((song) => <SongCard key={song.id} song={song} onOpen={() => onOpen(song)} onPlay={() => onPlay(song)} onMenu={() => onMenu(song)} />)}
-        </div>}
+    {empty ? <EmptyLibrary onImport={onImport} /> : <>
+    {recent.length > 0 && filter === 'all' && <section className={`recent-section ${recentExpanded ? '' : 'is-collapsed'}`}>
+      <h2><button className="recent-toggle" aria-label={(recentExpanded ? '收起' : '展开') + '最近练习'}
+        aria-expanded={recentExpanded} aria-controls={recentExpanded ? recentId : undefined} onClick={() => {
+          const next = !recentExpanded
+          setRecentPreference(next)
+          try { localStorage.setItem('bandbuddy.library.recentExpanded', String(next)) } catch { /* Optional preference. */ }
+        }}>最近练习{recentExpanded ? <ChevronDown size={17} /> : <ChevronRight size={17} />}</button></h2>
+      {recentExpanded && <RecentRecords id={recentId} songs={recent} total={recentTotal ?? recent.length} offset={recentOffset}
+        onChange={onRecentPage} onPlay={onPlay} onOpen={onOpen} onMenu={onMenu} />}
       </section>}
       <section className="all-songs">
         <div className="section-heading all-heading">
-          <div><h2><Music2 size={24} />{filter === 'all' ? '全部歌曲' : filter === 'favorite' ? '已收藏' : filter === 'processing' ? '处理中' : '最近练习'}</h2><small className="library-result-count">{resultTotal} 首</small>
-            <Select value={filter} onChange={(event) => onFilter(event.target.value as typeof filter)} aria-label="筛选歌曲">
-              <option value="all">全部状态</option><option value="favorite">已收藏</option><option value="processing">处理中</option><option value="recent">最近练习</option>
-            </Select>
+          <div className="library-filters" role="group" aria-label="筛选歌曲">
+            {(Object.keys(filters) as Array<keyof typeof filters>).map(key =>
+              <button key={key} aria-pressed={filter === key} onClick={() => onFilter(key)}>
+                {filters[key]}{filter === key && !loading && !error && <span aria-hidden="true">{resultTotal}</span>}
+              </button>
+            )}
           </div>
           <span className="layout-toggle"><button aria-label="网格视图" aria-pressed={layout === 'grid'} className={layout === 'grid' ? 'active' : ''} onClick={() => onLayout('grid')}><Grid2X2 size={17} /></button><button aria-label="列表视图" aria-pressed={layout === 'list'} className={layout === 'list' ? 'active' : ''} onClick={() => onLayout('list')}><List size={18} /></button></span>
         </div>
-        {error ? <div className="library-error" role="alert"><p>{error}</p><button className="outline-button" onClick={onRetry}>重试</button></div> : loading ? <LibrarySkeleton /> : songs.length === 0 ? (query || filter !== 'all' ? <p className="library-no-results" role="status">没有找到匹配的歌曲，试试其他关键词或筛选条件。</p> : <EmptyLibrary onImport={onImport} />) : layout === 'list' ? <SongTable key={`${query}:${filter}:${offset}`} songs={songs} rowOffset={offset} rowCount={resultTotal} layoutRevision={recentExpanded} onOpen={onOpen} onPlay={onPlay} onFavorite={onFavorite} onMenu={onMenu} /> : <div className="song-grid">{songs.map((song) => <SongCard key={song.id} song={song} onOpen={() => onOpen(song)} onPlay={() => onPlay(song)} onMenu={() => onMenu(song)} />)}</div>}
-        <footer className="library-results-footer">
+        {error ? <div className="library-error" role="alert"><p>{error}</p><button className="outline-button" onClick={onRetry}>重试</button></div> : loading ? <LibrarySkeleton /> : songs.length === 0 ? <div className="library-no-results" role="status">
+          <p>{query ? '没有找到匹配的歌曲，试试其他关键词或筛选条件。' : filter === 'favorite' ? '点歌曲旁的爱心，就能在这里找到它。' : filter === 'processing' ? '没有正在处理的歌曲。' : '开始练习后，最近练过的歌曲会出现在这里。'}</p>
+          <button className="outline-button" onClick={() => { clearSearch(); onFilter('all') }}>查看全部歌曲</button>
+        </div> : layout === 'list' ? <SongTable key={`${query}:${filter}:${offset}`} songs={songs} rowOffset={offset} rowCount={resultTotal} layoutRevision={recentExpanded} onOpen={onOpen} onPlay={onPlay} onFavorite={onFavorite} onMenu={onMenu} /> : <div className="song-grid">{songs.map((song) => <SongCard key={song.id} song={song} onOpen={() => onOpen(song)} onPlay={() => onPlay(song)} onMenu={() => onMenu(song)} />)}</div>}
+        {resultTotal > pageSize && <footer className="library-results-footer">
           <span role="status">{resultTotal && songs.length ? `${offset + 1}–${Math.min(offset + songs.length, resultTotal)} / ${resultTotal} 首` : '0 首歌曲'}</span>
           <nav className="library-pagination" aria-label="曲库分页">
             <button className="outline-button" aria-label="上一页" disabled={!onPage || offset === 0 || loading} onClick={() => onPage?.(Math.max(0, offset - pageSize))}><ChevronLeft size={16} />上一页</button>
             <span>{Math.floor(offset / pageSize) + 1} / {Math.max(1, Math.ceil(resultTotal / pageSize))}</span>
             <button className="outline-button" aria-label="下一页" disabled={!onPage || offset + pageSize >= resultTotal || loading} onClick={() => onPage?.(offset + pageSize)}>下一页<ChevronRight size={16} /></button>
           </nav>
-        </footer>
+        </footer>}
       </section>
+    </>}
   </main>
 }
 
 function SongCard({ song, onOpen, onPlay, onMenu }: { song: SongSummary; onOpen(): void; onPlay(): void; onMenu(): void }): React.JSX.Element {
-  const processing = song.status === 'processing' || song.status === 'queued' || song.status === 'blockedRuntime'
+  const ready = song.status === 'ready'
   const artist = song.artist || '未知艺术家'
-  const phase = song.phase ?? '任务排队中'
-  return <article className="song-card" onDoubleClick={onOpen}>
+  const phase = song.phase || statusLabel(song.status)
+  return <article className="song-card" style={recordStyle(song.id)} onDoubleClick={event => { if (!(event.target as Element).closest('button')) onOpen() }}>
     <Vinyl artworkUrl={song.artworkUrl} size="medium" spinning={song.status === 'processing'} showFallbackText={false} />
     <div className="song-card-info">
       <button className="card-more" aria-label="歌曲菜单" onClick={(event) => { event.stopPropagation(); onMenu() }}><MoreHorizontal size={20} /></button>
-      <h3 className="card-metadata" title={song.title}>{song.title}</h3>
-      <p className="card-metadata" title={artist}>{artist}</p>
-      <span className="duration" title={song.resumeLabel}><Clock3 size={14} />{song.resumeLabel ?? formatTime(song.durationMs)}</span>
-      {processing ? <div className="card-progress">
-        <b>{statusLabel(song.status)} <em>{Math.round(song.progress * 100)}%</em></b>
-        <span><i style={{ width: `${song.progress * 100}%` }} /></span>
-        <small className="card-metadata" title={phase}>{phase}</small>
-      </div> : <>
-        <div className="stem-pills">{song.stemTypes.slice(0, 4).map((stem) => <i key={stem} title={song.stemNames?.[stem] || STEM_META[stem].label} style={{ '--pill': STEM_META[stem].color } as React.CSSProperties}>{song.stemNames?.[stem] || STEM_META[stem].shortLabel}</i>)}</div>
-        <button className="continue-button" onClick={onPlay}><Play size={15} fill="currentColor" />继续练习</button>
-      </>}
+      <h3 className="card-metadata" title={song.title}><button onClick={onOpen}>{song.title}</button></h3>
+      <p><span className="card-metadata" title={artist}>{artist}</span> · <span className="card-metadata" title={song.resumeLabel}>{song.resumeLabel ?? formatTime(song.durationMs)}</span></p>
+      {ready ? <button className="continue-button" onClick={onPlay}><Play size={15} fill="currentColor" />{song.lastPracticedAt ? '继续练习' : '开始练习'}</button>
+        : <button className="continue-button task-link" onClick={onOpen}>
+          <ClipboardList size={15} /><span className="card-metadata" title={phase}>{statusLabel(song.status)}{song.status === 'processing' && ` ${Math.round(song.progress * 100)}%`} · 查看任务</span>
+        </button>}
     </div>
   </article>
 }
@@ -182,13 +219,13 @@ function SongTable({ songs, rowOffset, rowCount, layoutRevision, onOpen, onPlay,
   return <div ref={table} className="song-table" role="table" aria-label="曲库歌曲" aria-rowcount={rowCount + 1} onFocusCapture={() => setFocused(true)} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false) }}>
     <div className="song-table-head" role="row" aria-rowindex={1}><span role="columnheader">歌曲</span><span role="columnheader">艺术家</span><span role="columnheader">时长</span><span role="columnheader">分轨</span><span role="columnheader">状态</span><span role="columnheader">最近练习</span><span role="columnheader" aria-label="操作" /></div>
     {start > 0 && <div className="song-window-spacer" aria-hidden="true" style={{ height: start * windowed.rowHeight }} />}
-    {songs.slice(start, end).map((song, index) => <div className="song-row" role="row" aria-rowindex={rowOffset + start + index + 2} key={song.id} onDoubleClick={() => onOpen(song)}>
-      <span role="cell" className="song-cell"><button aria-pressed={song.favorite} className={`heart ${song.favorite ? 'active' : ''}`} onClick={() => onFavorite(song)} aria-label="收藏"><Heart size={13} fill={song.favorite ? 'currentColor' : 'none'} /></button><Vinyl size="tiny" artworkUrl={song.artworkUrl} showFallbackText={false} /><b title={song.title}>{song.title}</b></span>
-      <span role="cell" title={song.artist || '—'}>{song.artist || '—'}</span><span role="cell"><Clock3 size={14} />{formatTime(song.durationMs)}</span>
-      <span role="cell" className="stem-pills compact" title={song.stemTypes.map(stem => song.stemNames?.[stem] || STEM_META[stem].label).join('、')}>{song.stemTypes.length ? song.stemTypes.map((stem) => <i key={stem} title={song.stemNames?.[stem] || STEM_META[stem].label} style={{ '--pill': STEM_META[stem].color } as React.CSSProperties}>{song.stemNames?.[stem] || STEM_META[stem].shortLabel}</i>) : STEM_ORDER.slice(0, 4).map((stem) => <i key={stem}>{song.stemNames?.[stem] || STEM_META[stem].shortLabel}</i>)}</span>
-      <span role="cell" className={`status-cell ${song.status}`}><CheckCircle2 size={16} />{statusLabel(song.status)}{song.status === 'processing' && ` ${Math.round(song.progress * 100)}%`}</span>
+    {songs.slice(start, end).map((song, index) => <div className="song-row" role="row" aria-rowindex={rowOffset + start + index + 2} key={song.id} style={recordStyle(song.id)} onDoubleClick={event => { if (!(event.target as Element).closest('button')) onOpen(song) }}>
+      <span role="cell" className="song-cell"><button aria-pressed={song.favorite} className={`heart ${song.favorite ? 'active' : ''}`} onClick={() => onFavorite(song)} aria-label="收藏"><Heart size={13} fill={song.favorite ? 'currentColor' : 'none'} /></button><Vinyl size="tiny" artworkUrl={song.artworkUrl} showFallbackText={false} /><button className="song-title" title={song.title} onClick={() => onOpen(song)}>{song.title}</button></span>
+      <span role="cell" title={song.artist || '—'}>{song.artist || '—'}</span><span role="cell">{formatTime(song.durationMs)}</span>
+      <span role="cell" title={song.stemTypes.map(stem => song.stemNames?.[stem] || STEM_META[stem].label).join('、')}>{song.stemTypes.length ? `${song.stemTypes.length} 轨` : '—'}</span>
+      <span role="cell" className={`status-cell ${song.status}`}>{song.status === 'ready' ? <CheckCircle2 size={16} /> : song.status === 'failed' ? <CircleAlert size={16} /> : <Clock3 size={16} />}{statusLabel(song.status)}{song.status === 'processing' && ` ${Math.round(song.progress * 100)}%`}</span>
       <span role="cell">{formatDate(song.lastPracticedAt)}</span>
-      <span role="cell" className="row-actions"><button aria-label={`播放 ${song.title}`} onClick={() => onPlay(song)}><Play size={15} fill="currentColor" /></button><button aria-label="歌曲菜单" onClick={() => onMenu(song)}><MoreHorizontal size={19} /></button></span>
+      <span role="cell" className="row-actions">{song.status === 'ready' ? <button aria-label={`播放 ${song.title}`} onClick={() => onPlay(song)}><Play size={15} fill="currentColor" /></button> : <button className="task-link" aria-label={`查看任务 ${song.title}`} onClick={() => onOpen(song)}><ClipboardList size={14} />任务</button>}<button aria-label="歌曲菜单" onClick={() => onMenu(song)}><MoreHorizontal size={19} /></button></span>
     </div>)}
     {end < songs.length && <div className="song-window-spacer" aria-hidden="true" style={{ height: (songs.length - end) * windowed.rowHeight }} />}
   </div>
@@ -197,7 +234,7 @@ function SongTable({ songs, rowOffset, rowCount, layoutRevision, onOpen, onPlay,
 function EmptyLibrary({ onImport }: { onImport(): void }): React.JSX.Element {
   return <section className="empty-library">
     <div className="empty-record"><Vinyl size="large" showFallbackText={false} /><span><Music2 size={28} /></span></div>
-    <h2>把第一首歌放进曲库</h2><p>导入歌曲后会一次生成基础六轨，以及木吉他、Lead 和 Rhythm 三条吉他细分轨。</p>
+    <h2>从一首想练的歌开始</h2><p>拖入或选择一首歌曲或视频，自动分离人声和乐器。已有分轨文件也可以直接导入。</p>
     <button className="primary-button" onClick={onImport}><Plus size={19} />导入歌曲</button>
     <small>所有音乐和分轨资源都保存在你的电脑上</small>
   </section>

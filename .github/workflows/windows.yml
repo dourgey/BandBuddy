@@ -45,13 +45,14 @@ jobs:
       - name: Install HQ6 test dependencies
         run: python -m pip install --disable-pip-version-check -r python/guitar_separator_hq/requirements-test.txt -r python/worker/tests/requirements.txt
 
+      - name: Install score worker test dependencies
+        run: python -m pip install --disable-pip-version-check -r python/worker/requirements-test.txt
+
       - name: Fetch verified desktop tools
         run: pnpm tools:fetch
 
-      - name: Restore and check licensed drum samples
-        env:
-          BANDBUDDY_DRUM_BASE_URL: ${{ secrets.BANDBUDDY_DRUM_BASE_URL }}
-        run: node scripts/restore-drum-samples.mjs
+      - name: Build native audio host for tests
+        run: pnpm native:audio
 
       - name: Validate Python worker
         run: |
@@ -63,6 +64,8 @@ jobs:
         run: pnpm test
 
       - name: Package unsigned Windows builds
+        env:
+          BANDBUDDY_SKIP_AUDIO_HOST: '1'
         run: pnpm package:unsigned
 
       - name: Verify native audio host

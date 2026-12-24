@@ -26,6 +26,10 @@ async function verifyBuild(relative = 'out') {
 }
 await verifyBuild()
 for (const file of ['app.asar', 'bin/uv.exe', 'bin/ffmpeg.exe', 'bin/ffprobe.exe', 'audio-host/win32-x64/bandbuddy-audio-host.exe', 'system-helper/win32-x64/bandbuddy-system-helper.exe', 'prerequisites/vc_redist.x64.exe', 'model-catalog.json', 'runtime-catalog/win32-x64-cpu.json', 'runtime-catalog/win32-x64-cu128.json', 'runtime-catalog/win32-x64-cu130.json', 'worker/worker.py']) await access(path.join(resources, file))
+for (const file of ['audio-host/win32-x64/bandbuddy-realtime-audio.dll', 'worker/realtime_worker.py',
+  'worker/realtime_model.py', 'worker/realtime_sprime.py', 'worker/realtime_demucs.py', 'worker/subroformer/model.py']) {
+  await access(path.join(resources, file))
+}
 const helper = path.join(resources, 'system-helper/win32-x64/bandbuddy-system-helper.exe')
 const self = spawnSync(helper, ['self-test'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
 if (self.status !== 0 || !JSON.parse(self.stdout).ok) throw new Error('PACKAGED_SYSTEM_HELPER_FAILED')
@@ -36,11 +40,14 @@ if (signature.status !== 0 || microsoft.status !== 'Valid' || !/(?:^|,\s*)(?:CN|
 async function smoke(executable, name) {
   const data = path.join(directory, 'qualification', `中文 ${name}-${randomUUID()}`)
   await mkdir(data, { recursive: true })
-  const environment = { ...process.env, BANDBUDDY_SMOKE: '1', BANDBUDDY_TEST_ROOT: data, ELECTRON_RENDERER_URL: '' }
+  const environment = { ...process.env, BANDBUDDY_SMOKE: '1', BANDBUDDY_VERIFY_MIXER: '1', BANDBUDDY_TEST_ROOT: data, ELECTRON_RENDERER_URL: '' }
+  // Isolated packaging checks must not probe ASIO drivers or play audio.
+  // The actual native binaries are checked separately in the packaged payload.
+  environment.BANDBUDDY_AUDIO_HOST = path.join(data, 'no-audio-host.exe')
   delete environment.ELECTRON_RUN_AS_NODE
   delete environment.BANDBUDDY_BENCHMARK
   const output = await new Promise((resolve, reject) => {
-    const child = spawn(executable, [], { cwd: data, env: environment, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(executable, ['--mute-audio', '--disable-audio-output', '--use-fake-device-for-media-stream'], { cwd: data, env: environment, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = '', stderr = ''
     child.stdout.on('data', bytes => { stdout = (stdout + bytes).slice(-128_000) })
     child.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-128_000) })
@@ -55,6 +62,14 @@ async function smoke(executable, name) {
   const line = output.stdout.split(/\r?\n/).find(value => value.startsWith('BAND_BUDDY_SMOKE '))
   const result = line ? JSON.parse(line.slice('BAND_BUDDY_SMOKE '.length)) : JSON.parse(await readFile(path.join(data, 'appdata/smoke-result.json'), 'utf8').catch(() => 'null'))
   if (result?.apiType !== 'object' || !result.ffmpegReady || result.songs !== 0 || result.environment?.startup !== 'ready' || !result.namespaces.includes('environment') || result.diagnostics?.schema !== 2 || !result.diagnostics.summaryAvailable || !result.recovery?.paused || !result.recovery.recheckPreservesPause || !result.recovery.mediaVerified) throw new Error(`PACKAGED_SMOKE_FAILED:${name}:${JSON.stringify(result)}`)
+  if (result.namespaces.includes('scores') || result.mixer.navigation.some(room => ['练功房', '藏经阁'].includes(room))) {
+    throw new Error('DISABLED_ROOM_PACKAGED')
+  }
+  const { retainedMixer, strips, controls, fixed, clean } = result.mixer
+  if (!retainedMixer || !fixed || !clean || controls !== 2 || strips.length !== 5 ||
+      !['人声', '贝斯', '鼓', '其他', '总输出'].every(track => strips.includes(track))) {
+    throw new Error('PACKAGED_STREAM_MIXER_INCOMPLETE')
+  }
   const diagnosticText = await readFile(path.join(data, 'appdata/diagnostics-smoke.json'), 'utf8')
   if (diagnosticText.includes(data.replaceAll('\\', '\\\\')) || /https?:\/\/[^"\s]+:[^"\s]+@/.test(diagnosticText)) throw new Error(`PACKAGED_DIAGNOSTIC_REDACTION_FAILED:${name}`)
   return { name, result }

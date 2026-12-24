@@ -1,6 +1,8 @@
 import { WheelNumberInput } from '../components/WheelNumberInput.js'
 import { createTempoWheel } from '../components/tempo-wheel.js'
-import { useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
+import { useContext, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
+import { WoodshedActive } from './activity.js'
+import type { LessonTempo } from './lesson-tempo.js'
 import { ChevronDown, Minus, Play, Plus, Settings, Square, Timer, X } from 'lucide-react'
 import { clampBpm, MetronomeEngine, readMetronome, type MetronomeSettings, type MetronomePulse } from './metronome-engine.js'
 import './metronome.css'
@@ -12,8 +14,12 @@ const marks = Array.from({ length: 33 }, (_, i) => {
 })
 const tempoName = (bpm: number): string => bpm < 60 ? 'LARGO' : bpm < 76 ? 'ADAGIO' : bpm < 108 ? 'ANDANTE' : bpm < 121 ? 'MODERATO' : bpm < 168 ? 'ALLEGRO' : bpm < 200 ? 'VIVACE' : 'PRESTO'
 
-export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string; onError: (message: string) => void }): React.JSX.Element {
-  const [config, setConfig] = useState(() => ({ ...readMetronome(), volume: 1 }))
+export function Metronome({ outputDeviceId, onError, lesson }: { outputDeviceId: string; onError: (message: string) => void; lesson?: LessonTempo }): React.JSX.Element {
+  const active = useContext(WoodshedActive)
+  const [config, setConfig] = useState(() => ({
+    ...readMetronome(), volume: 1,
+    ...(lesson && { accent: true, subdivision: 1, countIn: 0, speedStep: 0, silentBars: 0, ...lesson })
+  }))
   const [playing, setPlaying] = useState(false), [busy, setBusy] = useState(false)
   const [panel, setPanel] = useState<'settings' | 'meter' | null>(null)
   const [pulse, setPulse] = useState<MetronomePulse | null>(null)
@@ -22,6 +28,7 @@ export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string;
   const shell = useRef<HTMLDivElement>(null), body = useRef<HTMLElement>(null)
   const [scale, setScale] = useState(1)
   useLayoutEffect(() => {
+    if (!active) return
     const fit = (): void => {
       if (!shell.current || !body.current) return
       setScale(Math.min(1, shell.current.clientWidth / 1000, shell.current.clientHeight / body.current.offsetHeight))
@@ -31,7 +38,7 @@ export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string;
     if (shell.current) observer.observe(shell.current)
     if (body.current) observer.observe(body.current)
     fit(); return () => observer.disconnect()
-  }, [])
+  }, [active])
   const engine = useRef<MetronomeEngine | null>(null), rod = useRef<SVGGElement>(null)
   const knob = useRef<HTMLDivElement>(null), taps = useRef<number[]>([])
   const readout = useRef<SVGGElement>(null)
@@ -58,8 +65,9 @@ export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string;
   }, [outputDeviceId])
   useEffect(() => {
     engine.current?.update(config)
+    if (lesson) return
     try { localStorage.setItem('bandbuddy.metronome.v1', JSON.stringify(config)) } catch { /* session remains usable */ }
-  }, [config])
+  }, [config, lesson])
   useEffect(() => {
     const el = knob.current
     const display = readout.current
@@ -82,6 +90,7 @@ export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string;
   }, [])
   useEffect(() => {
     if (!playing) { setPulse(null); rod.current?.setAttribute('transform', 'rotate(0 500 478)'); return }
+    if (!active) return
     const reduced = matchMedia('(prefers-reduced-motion: reduce)')
     let animation = 0, last = -1
     const draw = (): void => {
@@ -97,13 +106,14 @@ export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string;
     }
     animation = requestAnimationFrame(draw)
     return () => cancelAnimationFrame(animation)
-  }, [playing])
+  }, [playing, active])
+  const stop = (): void => { desiredPlaying.current = false; engine.current?.stop(); setPlaying(false) }
   const toggle = async (): Promise<void> => {
     if (busy) return
-    if (playing) { desiredPlaying.current = false; engine.current?.stop(); setPlaying(false); return }
+    if (playing) { stop(); return }
     desiredPlaying.current = true; setBusy(true); setError('')
     try {
-      const started = await engine.current?.start(current.current)
+      const started = await engine.current?.start(current.current, stop)
       if (mounted.current && desiredPlaying.current && started) setPlaying(true)
     } catch (e) {
       engine.current?.stop()
@@ -122,15 +132,16 @@ export function Metronome({ outputDeviceId, onError }: { outputDeviceId: string;
   }
   const tapRef = useRef(tap); tapRef.current = tap
   useEffect(() => {
+    if (!active) { stopHold(); drag.current = null; return }
     const key = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setPanel(null)
-      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || (e.target as HTMLElement).closest('input,select,textarea,button,[role="slider"],[contenteditable="true"]')) return
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || (e.target instanceof Element && e.target.closest('input,select,textarea,button,[role="slider"],[contenteditable="true"],[role="dialog"]'))) return
       if (e.code === 'Space') { e.preventDefault(); void toggleRef.current() }
       if (e.code === 'KeyT') { e.preventDefault(); tapRef.current() }
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
-  }, [])
+  }, [active])
   const startHold = (direction: number): void => {
     stopHold(); repeats.current = 0
     const repeat = (): void => {

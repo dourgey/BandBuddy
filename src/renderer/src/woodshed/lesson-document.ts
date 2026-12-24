@@ -19,3 +19,11 @@ export interface LessonDocument {
   diagrams?: LessonDiagram[]
   references?: { title: string; url: string }[]
 }
+
+/** Some authored lessons also contain a prose recap of the structured example,
+ * steps and checks. Omit only complete recaps, keeping any extra explanation. */
+export function lessonSections(lesson: LessonDocument): LessonSection[] {
+  const recap = `实际操作顺序：${lesson.steps.join('；')}。这一例的结果要同时核对：${lesson.checks.join('；')}。`
+  return lesson.sections.filter(({ paragraphs }) =>
+    !(paragraphs.length === 2 && paragraphs[0] === lesson.example && paragraphs[1] === recap))
+}

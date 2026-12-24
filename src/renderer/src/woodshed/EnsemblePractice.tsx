@@ -1,12 +1,13 @@
 import { NotationBody } from './NotationBody.js'
+import { usePracticeFrames } from './activity.js'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight, Play, Square } from 'lucide-react'
 import { EnsembleAudio, type EnsemblePlayback } from './ensemble-audio.js'
 import { EnsembleScore } from './EnsembleScore.js'
 import { EnsembleKeyboard } from './EnsembleKeyboard.js'
-import { ENSEMBLE_INSTRUMENTS, ensembleKnowledgeSystem, type EnsembleExercise } from './ensemble-curriculum.js'
+import { ENSEMBLE_INSTRUMENTS, type EnsembleExercise } from './ensemble-curriculum.js'
 import { freshMaterial, measureBeats, type EnsembleScore as ScoreData } from './ensemble-material.js'
-import { LEARNING_SYSTEMS } from './knowledge.js'
+import { LESSON_BY_ID } from './knowledge.js'
 import type { LearningLocation } from './Learning.js'
 import './ensemble.css'
 
@@ -25,7 +26,8 @@ export function EnsemblePractice({ exercise, outputDeviceId, onError, onKnowledg
  const [hidden, setHidden] = useState(exercise.kind === 'listening'), [transfer, setTransfer] = useState(false)
  const [error, setError] = useState(''), [log, setLog] = useState(() => readLog(exercise.id))
  const [synth, setSynth] = useState({ attack: .008, decay: .2, sustain: .65, release: .12, cutoff: 8000, waveform: 'triangle' as OscillatorType, lfoRate: 3, lfoDepth: 0, lfoTarget: 'pitch' as 'pitch' | 'volume' | 'filter' })
- const engine = useRef<EnsembleAudio | null>(null), animation = useRef(0), token = useRef(0), host = useRef<HTMLDivElement>(null), clock = useRef<HTMLOutputElement>(null)
+ const engine = useRef<EnsembleAudio | null>(null), token = useRef(0), host = useRef<HTMLDivElement>(null), clock = useRef<HTMLOutputElement>(null)
+ const draw = usePracticeFrames(running)
  const [currentBar, setCurrentBar] = useState(1)
  const [generated, setGenerated] = useState<ScoreData | null>(null)
  const score = generated ?? exercise.variants[variantIndex]
@@ -35,10 +37,10 @@ export function EnsemblePractice({ exercise, outputDeviceId, onError, onKnowledg
  const activeScore = score ?? (isSynth ? synthScore : undefined)
  const timedTask: ScoreData = { name: '任务计时', description: '', meter: '4/4', beatUnit: 1, bars: 4, events: [] }
  const musical = !!activeScore || exercise.kind === 'performance'
- const stop = (): void => { token.current++; cancelAnimationFrame(animation.current); engine.current?.stop(); setRunning(false); setBusy(false); host.current?.querySelectorAll('.ensemble-active').forEach(n => n.classList.remove('ensemble-active')) }
+ const stop = (): void => { token.current++; draw.current = null; engine.current?.stop(); setRunning(false); setBusy(false); host.current?.querySelectorAll('.ensemble-active').forEach(n => n.classList.remove('ensemble-active')) }
  useEffect(() => {
   const audio = new EnsembleAudio(); engine.current = audio
-  return () => { token.current++; cancelAnimationFrame(animation.current); audio.destroy(); engine.current = null }
+  return () => { token.current++; audio.destroy(); engine.current = null }
  }, [outputDeviceId])
  useEffect(() => { setRunning(false); setBusy(false) }, [outputDeviceId])
  const save = (next: typeof log): void => {
@@ -52,13 +54,13 @@ export function EnsemblePractice({ exercise, outputDeviceId, onError, onKnowledg
   try {
    if (musical) {
     const options: EnsemblePlayback = { bpm, demo: (demo || isSynth) && !!activeScore, countIn, silentBars, clickEvery, ...synth }
-    if (!await audio.start(activeScore ?? timedTask, options, outputDeviceId) || ticket !== token.current) return
+    if (!await audio.start(activeScore ?? timedTask, options, outputDeviceId, stop) || ticket !== token.current) return
    }
    if (ticket !== token.current) return
    setRunning(true); setBusy(false)
    const began = performance.now()
    let previous = ''
-   const draw = (): void => {
+   draw.current = (): void => {
     if (ticket !== token.current) return
     const elapsed = Math.floor((performance.now() - began) / 1000)
     setSeconds(old => old === elapsed ? old : elapsed)
@@ -75,10 +77,9 @@ export function EnsemblePractice({ exercise, outputDeviceId, onError, onKnowledg
      }
      previous = identity
     }
-    if (clock.current) clock.current.textContent = !musical ? '任务进行中' : audio.silent ? '静音小节 · 内心数拍' : position < 0 ? '预备拍' : `第 ${Math.floor(local / length) + 1} 小节 · 第 ${Math.floor(local % length / data.beatUnit) + 1} 拍`
-    animation.current = requestAnimationFrame(draw)
+    const label = !musical ? '任务进行中' : audio.silent ? '静音小节 · 内心数拍' : position < 0 ? '预备拍' : `第 ${Math.floor(local / length) + 1} 小节 · 第 ${Math.floor(local % length / data.beatUnit) + 1} 拍`
+    if (clock.current && clock.current.textContent !== label) clock.current.textContent = label
    }
-   draw()
   } catch (e) { if (ticket === token.current) { stop(); const message = `无法开始：${e instanceof Error ? e.message : String(e)}`; setError(message); onError(message) } }
   finally { if (ticket === token.current) setBusy(false) }
  }
@@ -122,9 +123,8 @@ export function EnsemblePractice({ exercise, outputDeviceId, onError, onKnowledg
   </div></details>
   <details className="ensemble-log"><summary>本次复盘与下次复测</summary><label>条件、问题位置、证据位置和下一步<textarea aria-label="练习复盘" maxLength={4000} value={log.note} placeholder="例如：60 BPM，第三小节左手过重；录音文件…；下次先练左手长音，隔日复测。" onChange={e => save({ ...log, note: e.target.value })} /></label></details>
   <nav className="ensemble-related" aria-label="相关知识">{exercise.knowledge.map(id => {
-   const system = ensembleKnowledgeSystem(id) as LearningLocation['system']
-   const node = LEARNING_SYSTEMS.find(s => s.id === system)?.stages.flatMap(s => s.nodes).find(n => n.id === id)
-   return <button className="ws-knowledge-practice" key={id} onClick={() => onKnowledge?.({ system, node: id, view: exercise.instrument })}>知识：{node?.title ?? id}<ChevronRight size={14} /></button>
+   const entry = LESSON_BY_ID.get(id)
+   return entry && <button className="ws-knowledge-practice" key={id} onClick={() => onKnowledge?.({ system: entry.system.id, node: id, view: exercise.instrument })}>知识：{entry.node.title}<ChevronRight size={14} /></button>
   })}</nav>
  </NotationBody>
 }

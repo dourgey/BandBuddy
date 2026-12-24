@@ -4,7 +4,6 @@ import path from 'node:path'
 import os from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { x as extractTar } from 'tar'
 import type { Artifact } from './artifact-download.js'
 import { writeJsonAtomic } from './artifact-download.js'
 import { compareRuntimeVersions } from './windows-prerequisites.js'
@@ -60,6 +59,8 @@ export async function extractInterpreter(archive: string, root: string, artifact
   const executable = process.platform === 'win32' ? path.join(destination, 'python', 'python.exe') : path.join(destination, 'python', 'bin', 'python3.12')
   const marker = path.join(destination, '.complete.json')
   if (existsSync(executable) && existsSync(marker)) return executable
+  const { x: extractTar } = await import('tar')
+  signal.throwIfAborted()
   await mkdir(destination, { recursive: true })
   await extractTar({ file: archive, cwd: destination, strict: true, preservePaths: false, filter: name => {
     signal.throwIfAborted()

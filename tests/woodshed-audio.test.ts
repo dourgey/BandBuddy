@@ -1,6 +1,8 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../src/renderer/src/audio-engine.js', () => ({ setAudioContextOutputDevice: vi.fn(async () => {}) }))
 import { WoodshedAudio } from '../src/renderer/src/woodshed/audio.js'
+import { DrumAudio } from '../src/renderer/src/sample-drums/drum-audio.js'
+import { presetDraft } from '../src/renderer/src/sample-drums/drum-patterns.js'
 import { DEFAULT_EXERCISE } from '../src/renderer/src/woodshed/types.js'
 import type { GeneratedExercise } from '../src/renderer/src/woodshed/generator.js'
 import { defaultDrumDraft } from '../src/renderer/src/woodshed/drum-patterns.js'
@@ -10,6 +12,7 @@ class Parameter {
     this.value = value
   })
   linearRampToValueAtTime = vi.fn()
+  setTargetAtTime = vi.fn()
   exponentialRampToValueAtTime = vi.fn()
 }
 class Source {
@@ -80,6 +83,20 @@ afterEach(() => {
 })
 const melody = () => sources.filter((s) => s.frequency.value < 350 && s.frequency.value > 250)
 describe('woodshed audio clock and lifecycle', () => {
+  it('keeps only the current drum cursor while its page is hidden', async () => {
+    const audio = new DrumAudio()
+    const steps = vi.fn(), draft = presetDraft()
+    await audio.play(() => draft, [], '', steps)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(steps).toHaveBeenLastCalledWith(0)
+    audio.setVisualActive(false)
+    steps.mockClear()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(steps).not.toHaveBeenCalled()
+    audio.setVisualActive(true)
+    expect(steps).toHaveBeenCalledExactlyOnceWith(4)
+    audio.destroy()
+  })
   it('keeps audio scheduling while hidden and restores only the current visual cue', async () => {
     const audio = new WoodshedAudio()
     const frames = vi.fn()

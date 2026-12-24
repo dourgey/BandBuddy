@@ -9,7 +9,8 @@ import { z } from 'zod'
 import { createEffectModule, moduleChain, storeEffectChain, effectChainSchema, effectStructureKey, trackEffectsSchema, type ArsenalCommand, type ArsenalWorkspace, type ArsenalTake, type ArsenalMonitorState, type ArsenalPreset, type ArsenalState, type EffectChainSnapshot, type MonitorMode, type PreparedEffects, type ToneAsset, type TrackEffects } from '@shared/arsenal.js'
 import { factoryPresets } from '@shared/effect-catalog.js'
 import { recordingMonitorGain } from '@shared/practice-mix.js'
-import type { AudioBackend, PracticeState } from '@shared/domain.js'
+import type { RealtimeConfig } from '@shared/realtime-separation.js'
+import type { PracticeState } from '@shared/domain.js'
 import type { BandBuddyDatabase } from './database.js'
 import type { AppPaths } from './paths.js'
 import type { MediaService } from './media.js'
@@ -48,7 +49,28 @@ export function decodeIr(bytes: Buffer): { channels: number[][]; sampleRate: num
   if(!result.some(channel=>channel.some(v=>v!==0)))throw new Error('IR 为静音文件')
   return {channels:result,sampleRate:rate,bitDepth:bits,encoding:format===3?'float':'pcm'}
 }
+type RealtimeRoute = Pick<RealtimeConfig, 'source' | 'output'>
+type MonitorRoute = Pick<ArsenalMonitorState, 'backend' | 'outputEndpointId' | 'trackId'>
+
+function checkMonitorRoute(monitor: MonitorRoute, realtime: RealtimeRoute | null): void {
+  if (!realtime) return
+  if (monitor.trackId) throw new Error('请先关闭录音轨监听，再使用实时分轨和军火库监听')
+  const endpoint = monitor.outputEndpointId
+  if (!endpoint) return
+  if (endpoint === realtime.source) throw new Error('军火库监听输出不能与实时分轨的音频来源相同，请将监听输出设为耳机或音箱。')
+  if (monitor.backend === 'wasapi-exclusive' && endpoint === realtime.output) {
+    throw new Error('要让军火库和实时分轨共用输出设备，请在军火库选择 WASAPI 共享模式。')
+  }
+}
+
 export class ArsenalService {
+  private openingMonitor: MonitorRoute | null = null
+  get ownsMonitorSession(): boolean { return this.state.active || this.openingMonitor !== null }
+  get hasQuickCapture(): boolean { return this.currentTake !== null }
+  assertRealtimeCompatible(config: RealtimeRoute): void {
+    if (this.openingMonitor) checkMonitorRoute(this.openingMonitor, config)
+    if (this.state.active) checkMonitorRoute(this.state, config)
+  }
   readonly outputTransport = new ArsenalOutputTransport(packet => this.feed(packet))
   private readonly root: string
   private readonly bundledIrs: ReturnType<typeof loadBundledIrs>
@@ -59,11 +81,12 @@ export class ArsenalService {
   private decodedAssets = new Map<string,{model?:string;ir?:number[][]}>()
   private workspace: ArsenalWorkspace = {draft:null,takes:[],quick:{recording:false,looping:false,durationMs:0}}
   private currentTake: ArsenalTake | null = null
-  constructor(private paths:AppPaths,private db:BandBuddyDatabase,private media:MediaService,private host:AudioHostClient,private recording:RecordingService,private emit:(s:ArsenalMonitorState)=>void,private changed:()=>void,private occupied:()=>boolean) {
+  constructor(private paths:AppPaths,private db:BandBuddyDatabase,private media:MediaService,private host:AudioHostClient,private recording:RecordingService,private emit:(s:ArsenalMonitorState)=>void,private changed:()=>void,private occupied:()=>boolean,
+    private realtimeRoute: () => RealtimeRoute | null = () => null) {
     this.root=path.join(paths.dataRoot,'arsenal')
     this.bundledIrs=loadBundledIrs(paths.cabinetIrRoot?.())
     try {const saved=JSON.parse(readFileSync(path.join(this.root,'workspace.json'),'utf8'));this.workspace.favorites=saved.favorites??[];this.workspace.draft=saved.draft?{...saved.draft,chain:effectChainSchema.parse(saved.draft.chain)}:null;this.workspace.takes=(saved.takes??[]).map((t:ArsenalTake)=>({...t,chain:effectChainSchema.parse(t.chain)}));if(saved.pending){const t=saved.pending as ArsenalTake;const file=path.join(this.root,`${t.id}.dry.wav`);if(existsSync(file)){this.workspace.takes.unshift(this.recoverTake(t));}}}catch { /* A first launch has no workspace. Existing audio files remain untouched. */ }
-    host.onEvent(e=>{if(!this.state.active)return;if(e.event==='meter'){this.state={...this.state,peak:e.data.peak,outputPeak:e.data.diagnostics?.finalPeak??e.data.outputPeak??0,xruns:e.data.xruns,tunerActive:e.data.tunerActive,tunerHz:e.data.tunerHz,dspLoad:e.data.dspLoad,dspLatencyMs:e.data.dspLatencyMs,diagnostics:e.data.diagnostics,clock:e.data.clock,plugin:e.data.plugin,pcmUnderruns:e.data.pcmUnderruns};this.emit(this.state)}else if(e.event==='error'||e.event==='crashed'){this.state={...this.state,active:false,mode:'off',error:e.data.error};this.workspace.quick={recording:false,looping:false,durationMs:0};if(this.currentTake){const pending=this.currentTake;this.currentTake=null;const recovery=this.busy.catch(()=>undefined).then(async()=>{this.workspace.takes.unshift(this.recoverTake(pending));await this.persistWorkspace()});this.busy=recovery;void recovery.catch(()=>undefined)}this.emit(this.state)}})
+    host.onEvent(e=>{if(!this.state.active)return;if(e.event==='meter'){this.state={...this.state,peak:e.data.peak,outputPeak:e.data.diagnostics?.finalPeak??e.data.outputPeak??0,xruns:e.data.xruns,tunerActive:e.data.tunerActive,tunerHz:e.data.tunerHz,dspLoad:e.data.dspLoad,dspLatencyMs:e.data.dspLatencyMs,diagnostics:e.data.diagnostics,clock:e.data.clock,plugin:e.data.plugin,pcmUnderruns:e.data.pcmUnderruns};this.emit(this.state)}else if(e.event==='error'||e.event==='crashed'){this.state={...this.state,active:false,mode:'off',backend:undefined,outputEndpointId:undefined,outputName:undefined,trackId:null,error:e.data.error};this.workspace.quick={recording:false,looping:false,durationMs:0};if(this.currentTake){const pending=this.currentTake;this.currentTake=null;const recovery=this.busy.catch(()=>undefined).then(async()=>{this.workspace.takes.unshift(this.recoverTake(pending));await this.persistWorkspace()});this.busy=recovery;void recovery.catch(()=>undefined)}this.emit(this.state)}})
   }
   list(): ArsenalState {
     const assets = this.db.sqlite.prepare('SELECT json FROM tone_assets ORDER BY created_at DESC').all() as { json: string }[]
@@ -291,7 +314,7 @@ export class ArsenalService {
     let failure:unknown
     if(this.currentTake)try{await this.finishQuickTake()}catch(e){failure=e}
     await this.host.stopTest();this.workspace.quick={recording:false,looping:false,durationMs:0}
-    this.state={...this.state,active:false,mode:'off',peak:[],outputPeak:0,tunerActive:false,error:failure?String(failure):null};this.emit(this.state)
+    this.state={...this.state,active:false,mode:'off',backend:undefined,outputEndpointId:undefined,outputName:undefined,trackId:null,peak:[],outputPeak:0,tunerActive:false,error:failure?String(failure):null};this.emit(this.state)
     if(failure)throw failure
   }
   monitor(mode:MonitorMode,chain:EffectChainSnapshot,trackId?:string):Promise<ArsenalMonitorState> {
@@ -301,8 +324,37 @@ export class ArsenalService {
       if(this.recording.isActive()||this.occupied())throw new Error('录音或设备测试进行中，请使用录音轨监听控制')
       chain=effectChainSchema.parse(chain);this.validateReferences(chain)
       const structure=effectStructureKey(chain)
-      if(this.state.active) {await this.updateLive({mode:mode==='dry'?1:2,monitorGain:this.monitorGain(trackId),...(structure===this.structure?{chain}:{prepared:await this.prepare(chain)})});this.state={...this.state,mode}}
-      else {const config=await this.recording.arsenalDeviceConfiguration();const result=await this.host.startTest({...config,monitorMode:mode==='dry'?1:2,monitorGain:this.monitorGain(trackId),effects:await this.prepare(chain)});this.state={...this.state,...result,active:true,mode,redirectBrowserOutput:requiresBrowserOutputHandoff(config.backend as AudioBackend),error:null}}
+      const params = { mode: mode === 'dry' ? 1 : 2, monitorGain: this.monitorGain(trackId) }
+      if (this.state.active) {
+        const effects = structure === this.structure ? { chain } : { prepared: await this.prepare(chain) }
+        const route = { ...this.state, trackId: trackId ?? null }
+        checkMonitorRoute(route, this.realtimeRoute())
+        this.openingMonitor = route
+        try {
+          await this.updateLive({ ...params, ...effects })
+          this.state = { ...this.state, mode }
+        } finally { this.openingMonitor = null }
+      } else {
+        const config = await this.recording.arsenalDeviceConfiguration(this.realtimeRoute()?.output)
+        const effects = await this.prepare(chain)
+        const { backend, outputName, outputEndpointId } = config
+        const route = { backend, outputEndpointId, trackId: trackId ?? null }
+        if (this.recording.isActive() || this.occupied()) throw new Error('录音或设备测试进行中，请使用录音轨监听控制')
+        checkMonitorRoute(route, this.realtimeRoute())
+        // Expose the pending route as soon as the native host starts opening
+        // the device. A simultaneous realtime start must check this route too.
+        this.openingMonitor = route
+        try {
+          const result = await this.host.startTest({ ...config, monitorMode: params.mode, monitorGain: params.monitorGain, effects })
+          this.state = { ...this.state, ...result, ...route, active: true, mode, outputName,
+            redirectBrowserOutput: requiresBrowserOutputHandoff(backend), error: null }
+        } catch (error) {
+          if (this.realtimeRoute() && requiresBrowserOutputHandoff(backend)) {
+            throw new Error('军火库无法打开音频设备，请尝试 WASAPI 共享模式。' + String(error))
+          }
+          throw error
+        } finally { this.openingMonitor = null }
+      }
       this.state={...this.state,trackId:trackId??null};this.structure=structure;this.emit(this.state);return this.state
     });this.busy=next;return next
   }

@@ -8,6 +8,7 @@ export const IPC = {
   eventAppearanceChanged: 'event:appearance-changed',
   settingsReconcileAudio: 'settings:reconcile-audio',
   libraryListPage: 'library:list-page',
+  libraryPlaybackSongs: 'library:playback-songs',
   eventLibraryUpdated: 'event:library-updated',
   lanStatus: 'lan:status',
   lanSetEnabled: 'lan:set-enabled',

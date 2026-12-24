@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, mkdirSync } from 'node:fs'
-import { rename, rm } from 'node:fs/promises'
+import { readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { Notification } from 'electron'
 import {
+  FOUR_STEM_ORDER,
+  type SeparationMode,
   GUITAR_SPLIT_STEMS,
   VOCAL_SPLIT_STEMS,
   VOCAL_SEPARATION_PROFILES,
@@ -15,21 +17,23 @@ import {
   type StemStorageFormat,
   type StemType
 } from '@shared/domain.js'
+import { runNativeSix } from './native-six.js'
 import { prepareVocalModel } from './vocal-models.js'
 import { isVideoSource } from '@shared/media-formats.js'
 import type { BandBuddyDatabase, GuitarSplitJobPayload, VocalSplitJobPayload, StoredStemInput } from './database.js'
-import type { ExportService, RenderRequest } from './exporter.js'
+import type { ExportPayload, ExportService } from './exporter.js'
 import type { Logger } from './logger.js'
 import type { MediaService } from './media.js'
 import type { AppPaths } from './paths.js'
 import { RUNTIME_VERSIONS, type RuntimeManager } from './runtime.js'
 import { fallbackComputeDevice } from './runtime-device.js'
-import { classifyJobError } from './job-state.js'
+import { classifyJobError, finishedStatuses } from './job-state.js'
 import { ProgressCoalescer } from './progress-coalescer.js'
 import { diagnostics } from './diagnostics.js'
 import { DiagnosticError, errorEvidence } from './diagnostic-errors.js'
 
 interface SeparationPayload {
+  separationMode?: SeparationMode
   sourceRelPath: string
   storageFormat?: StemStorageFormat
   retry?: number
@@ -46,19 +50,8 @@ interface NormalizePayload {
   padMismatched: boolean
 }
 
-interface ExportPayload {
-  request: RenderRequest
-  outputPaths: string[]
-}
-
 export class JobScheduler {
   isBusy(): boolean { return this.active !== null || this.running }
-  private scores: import('./scores.js').ScoreService | null = null
-  setScores(scores: import('./scores.js').ScoreService): void { this.scores = scores }
-  async cancelAndWait(jobId: string): Promise<void> {
-    await this.cancel(jobId)
-    while (this.active?.id === jobId) await new Promise(resolve => setTimeout(resolve, 30))
-  }
   private running = false
   private stopping = false
   private drainTask: Promise<void> | null = null
@@ -70,9 +63,12 @@ export class JobScheduler {
   })
 
   private setJobState(...args: Parameters<BandBuddyDatabase['setJobState']>): void {
-    this.progress.cancel()
+    if (this.active?.id === args[0]) {
+      if (this.active.controller.signal.aborted && !finishedStatuses.includes(args[1])) return
+      this.progress.cancel()
+    }
     this.database.setJobState(...args)
-    if (['completed', 'failed', 'cancelled', 'interrupted'].includes(args[1])) this.changed(args[0])
+    if (finishedStatuses.includes(args[1])) this.changed(args[0])
   }
 
   private reportProgress(...args: Parameters<BandBuddyDatabase['setJobState']>): void {
@@ -94,7 +90,7 @@ export class JobScheduler {
   ) {
     runtime.onChange((info) => {
       if (info.status === 'ready') {
-        database.unblockRuntimeJobs()
+        if (database.unblockRuntimeJobs()) this.libraryChanged()
         this.kick()
         changed()
       }
@@ -123,34 +119,40 @@ export class JobScheduler {
         if (live) this.runtime.releaseIdleWorker?.()
         const job = this.database.nextQueuedJob(live)
         if (!job) break
+        if (this.skipStaleRefinement(job)) continue
         // Detection can itself launch probes; defer it before live capture too.
-        if (['separate', 'guitarSplit', 'vocalSplit', 'transcribe'].includes(job.type) && this.liveAudioActive()) break
-        if (job.type === 'separate' || job.type === 'guitarSplit' || job.type === 'vocalSplit') {
-          try { await this.runtime.ensureDetected() }
-          catch (error) {
-            if (this.stopping) break
-            this.logger.warn('runtime detection failed before job', error)
-            if (this.database.getJob(job.id)?.status === 'queued') {
-              this.database.setJobState(job.id, 'blockedRuntime', '运行环境检测失败，请在设置中重新检测', 0)
-              this.changed()
-            }
+        if (['separate', 'guitarSplit', 'vocalSplit'].includes(job.type) && this.liveAudioActive()) break
+        const mode = job.type === 'separate' ? (job.payload as SeparationPayload).separationMode ?? 'auto' : undefined
+        const canFallback = mode === 'auto' && !!this.runtime.getInfo().nativeSix
+        let native = mode === 'onnx' || (canFallback && !existsSync(this.runtime.pythonExecutable()))
+        if (!native && (mode || job.type === 'guitarSplit' || job.type === 'vocalSplit')) {
+          let ready = false
+          try {
+            await this.runtime.ensureDetected()
+            ready = this.runtime.getInfo().status === 'ready'
+          }
+          catch (error) { this.logger.warn('runtime detection failed before job', error) }
+          if (this.stopping) break
+          if (this.database.getJob(job.id)?.status !== 'queued') continue
+          native = !ready && canFallback
+          if (!ready && !native) {
+            this.setJobState(job.id, 'blockedRuntime', '等待安装本地分离环境', 0)
+            this.changed()
+            this.libraryChanged()
             continue
           }
         }
         if (this.stopping) break
         if (this.database.getJob(job.id)?.status !== 'queued') continue
-        if ((job.type === 'separate' || job.type === 'guitarSplit' || job.type === 'vocalSplit') && this.runtime.getInfo().status !== 'ready') {
-          this.setJobState(job.id, 'blockedRuntime', '等待安装本地分离环境', 0)
-          this.changed()
-          continue
-        }
-        if (['separate', 'guitarSplit', 'vocalSplit', 'transcribe'].includes(job.type) && this.liveAudioActive()) break
+        if (['separate', 'guitarSplit', 'vocalSplit'].includes(job.type) && this.liveAudioActive()) break
         const controller = new AbortController()
         this.active = { id: job.id, songId: job.songId, controller }
         try {
-          await diagnostics.withScope({ jobId: job.id }, () => this.runJob(job, controller.signal))
+          await diagnostics.withScope({ jobId: job.id }, () => this.runJob(job, controller.signal, native))
         } catch (error) {
-          if (!this.stopping) await this.handleFailure(job, error, controller.signal.aborted)
+          if (this.database.getJob(job.id)?.status === 'completed') {
+            this.logger.warn('job completed but follow-up failed', { jobId: job.id, error })
+          } else if (!this.stopping) await this.handleFailure(job, error, controller.signal.aborted)
         } finally {
           this.progress.cancel()
           this.active = null
@@ -164,46 +166,65 @@ export class JobScheduler {
     }
   }
 
-  private async runJob(job: JobRecord & { payload: unknown }, signal: AbortSignal): Promise<void> {
-    if (job.type === 'transcribe') {
-      if (!this.scores) throw new Error('SCORE_SERVICE_NOT_READY')
-      await this.scores.run(job, signal, (status, phase, progress) => {
-        if (status === 'completed') this.setJobState(job.id, status, phase, progress)
-        else this.reportProgress(job.id, status, phase, progress)
-      })
-      return
-    }
-    if (!job.songId && job.type !== 'runtimeInstall') throw new Error('JOB_SONG_MISSING')
-    if (job.type === 'separate') await this.runSeparation(job.id, job.songId!, job.payload as SeparationPayload, signal)
+  private skipStaleRefinement(job: JobRecord & { payload: unknown }): boolean {
+    if (!job.songId || (job.type !== 'guitarSplit' && job.type !== 'vocalSplit')) return false
+    const { baseSeparationId: base, candidate } = job.payload as GuitarSplitJobPayload | VocalSplitJobPayload
+    if (base && (candidate ? this.database.versionFiles(job.songId, base).length > 0
+      : this.database.getSongRow(job.songId)?.active_separation_id === base)) return false
+    this.setJobState(job.id, 'cancelled', '原分轨已更新，已跳过旧任务', 0, 'STALE_REFINEMENT')
+    this.libraryChanged()
+    return true
+  }
+
+  private async runJob(job: JobRecord & { payload: unknown }, signal: AbortSignal, native: boolean): Promise<void> {
+    if (!job.songId) throw new Error('JOB_SONG_MISSING')
+    if (job.type === 'separate') await this.runSeparation(job.id, job.songId!, job.payload as SeparationPayload, signal, native)
     else if (job.type === 'vocalSplit') await this.runVocalSplit(job.id, job.songId!, job.payload as VocalSplitJobPayload, signal)
     else if (job.type === 'guitarSplit') await this.runGuitarSplit(job.id, job.songId!, job.payload as GuitarSplitJobPayload, signal)
     else if (job.type === 'normalizeStems') await this.runNormalize(job.id, job.songId!, job.payload as NormalizePayload, signal)
     else if (job.type === 'export') {
       if (!this.exporter) throw new Error('EXPORT_SERVICE_NOT_READY')
       const payload = job.payload as ExportPayload
-      if (!payload.request.snapshot) throw new Error('旧导出任务没有保存混音参数，请重新选择导出')
+      if (!payload.snapshot && !payload.request.snapshot) throw new Error('旧导出任务没有保存混音参数，请重新选择导出')
       this.setJobState(job.id, 'preparing', '准备导出', 0.01)
       await this.exporter.run(payload.request, payload.outputPaths, signal, (progress, phase) => {
         this.reportProgress(job.id, 'postprocessing', phase, progress)
-      })
+      }, payload)
       this.setJobState(job.id, 'completed', '导出完成', 1)
       this.notify('导出完成', this.database.getSong(job.songId!)?.title ?? 'BandBuddy')
-    }
+    } else throw new Error('UNSUPPORTED_JOB_TYPE')
   }
 
-  private async commitDirectory(prepared: string, destination: string, signal: AbortSignal, commit: () => void): Promise<void> {
+  // Move only fully prepared stems into a new version. Publication is synchronous,
+  // so cancellation cannot slip between the final signal check and the DB commit.
+  private async publishStems<T>(
+    libraryRoot: string, songRoot: string, preparedRoot: string,
+    encoded: { stored: StoredStemInput[]; extension: 'flac' | 'mp3' },
+    signal: AbortSignal, commit: () => T
+  ): Promise<T> {
     signal.throwIfAborted()
-    await rename(prepared, destination)
+    const finalRoot = path.join(songRoot, 'versions', randomUUID())
+    mkdirSync(path.dirname(finalRoot), { recursive: true })
+    await rename(preparedRoot, finalRoot)
     try {
       signal.throwIfAborted()
-      commit()
+      for (const stem of encoded.stored) {
+        stem.relPath = this.paths.toLibraryRelative(libraryRoot, path.join(finalRoot, `${stem.type}.${encoded.extension}`))
+        stem.peaksRelPath = this.paths.toLibraryRelative(libraryRoot, path.join(finalRoot, `${stem.type}.peaks.json`))
+      }
+      this.progress.cancel()
+      return commit()
     } catch (error) {
-      await rm(destination, { recursive: true, force: true }).catch(cleanup => this.logger.warn('version cleanup failed', { cleanup }))
+      await this.cleanupDirectory(finalRoot)
       throw error
     }
   }
 
-  private async runSeparation(jobId: string, songId: string, payload: SeparationPayload, signal: AbortSignal): Promise<void> {
+  private async cleanupDirectory(directory: string): Promise<void> {
+    await rm(directory, { recursive: true, force: true }).catch(error => this.logger.warn('job cleanup failed', error))
+  }
+
+  private async runSeparation(jobId: string, songId: string, payload: SeparationPayload, signal: AbortSignal, native: boolean): Promise<void> {
     const settings = this.database.getSettings()
     const source = this.paths.resolveLibraryPath(settings.libraryRoot, payload.sourceRelPath)
     const songRoot = this.paths.songDirectory(settings.libraryRoot, songId)
@@ -236,62 +257,83 @@ export class JobScheduler {
     const preparationProgress = videoSource ? 0.12 : 0.01
     // Jobs queued by 1.x did not include a format snapshot and always produced FLAC.
     const storageFormat: StemStorageFormat = payload.storageFormat ?? 'flac24'
-    const worker = await this.runStemWorker(
-      jobId,
-      { ...payload, storageFormat },
-      'separate-demucs',
-      separationSource,
-      workerRoot,
-      settings.modelRoot,
-      preparationProgress,
-      '正在生成基础分轨',
-      signal
+    const four = payload.separationMode === 'subroformer'
+    if (four) {
+      this.setJobState(jobId, 'preparing', '准备高质量四轨模型', preparationProgress)
+      await this.runtime.prepareOfflineFour(settings.modelRoot, signal, message => {
+        this.reportProgress(jobId, 'preparing', message, preparationProgress)
+      })
+    }
+    const nativeWorker = async () => {
+      this.setJobState(jobId, 'preparing', '正在校验内置六轨模型', preparationProgress)
+      this.changed()
+      const result = await runNativeSix(this.paths, separationSource, workerRoot, signal, fraction => {
+        this.reportProgress(jobId, 'separating', '正在生成六轨 · ONNX CPU', preparationProgress + fraction * (0.82 - preparationProgress))
+      })
+      return { selected: 'cpu' as const, result }
+    }
+    const fallbackSix = async () => {
+      signal.throwIfAborted()
+      native = true
+      await rm(workerRoot, { recursive: true, force: true })
+      mkdirSync(workerRoot, { recursive: true })
+      return nativeWorker()
+    }
+    const worker = native ? await nativeWorker() : await this.runStemWorker(
+      jobId, { ...payload, storageFormat }, four ? 'separate-subroformer' : 'separate-demucs',
+      separationSource, workerRoot, settings.modelRoot, preparationProgress,
+      four ? '正在生成高质量四轨' : '正在生成基础分轨', signal,
+      !four && this.runtime.getInfo().nativeSix ? fallbackSix : undefined
     )
     const encoded = await this.encodeWorkerStems(
       jobId,
-      LEGACY_STEM_ORDER,
+      four ? FOUR_STEM_ORDER : LEGACY_STEM_ORDER,
       worker.result,
       preparedRoot,
       storageFormat,
-      '正在完成基础分轨',
+      four ? '正在完成高质量四轨' : '正在完成基础分轨',
       signal, undefined, 1, undefined, true
     )
-    const versionId = randomUUID()
-    const finalRoot = path.join(songRoot, 'versions', versionId)
-    mkdirSync(path.dirname(finalRoot), { recursive: true })
-    for (const stem of encoded.stored) {
-      stem.relPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.${encoded.extension}`))
-      stem.peaksRelPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.peaks.json`))
-    }
-    this.progress.cancel()
-    let published!: ReturnType<BandBuddyDatabase['publishBaseSeparationAndQueueGuitar']>
-    await this.commitDirectory(preparedRoot, finalRoot, signal, () => {
-      published = this.database.publishBaseSeparationAndQueueGuitar(
-        songId, jobId, RUNTIME_VERSIONS.modelRevision, worker.selected, encoded.stored,
-        {
-          sourceRelPath: payload.sourceRelPath,
-          storageFormat, baseEncodingGain: encoded.encodingGain,
-          targetDurationMs: encoded.targetDurationMs,
-          guitarQuality: payload.guitarQuality ?? 'high',
-          retry: 0, enableGuitarSplitOnSuccess: payload.enableGuitarSplitOnSuccess ?? false
-        }
-      )
-    })
-    try {
-      const input = this.database.versionFiles(songId, published.separationId).find(stem => stem.type === 'vocals')
-      if (input) {
-        this.database.queueVocalSplit(songId, await this.fileHash(this.paths.resolveLibraryPath(settings.libraryRoot, input.relPath)), payload.vocalModelId ?? VOCAL_SEPARATION_PROFILES.fast.modelId, storageFormat, false, published.activated ? undefined : published.separationId)
+    const baseModelRevision = worker.result.result.modelRevision
+    const published = await this.publishStems(settings.libraryRoot, songRoot, preparedRoot, encoded, signal, () => {
+      if (native || four) {
+        return this.database.publishBaseVersion(songId, jobId,
+          four ? 'subroformer-base-perceptual-fp16-c0ac06e4' : 'htdemucs-6s-onnx-23b89985',
+          worker.selected, encoded.stored, four ? 'four' : 'six')
       }
-    } catch (error) { this.logger.warn('optional vocal split queue failed; base stems remain ready', error) }
+      const revision = typeof baseModelRevision === 'string' && /^bandbuddy-local-six:[0-9a-f]{64}$/.test(baseModelRevision)
+        ? baseModelRevision : RUNTIME_VERSIONS.modelRevision
+      return this.database.publishBaseSeparationAndQueueGuitar(songId, jobId, revision, worker.selected, encoded.stored, {
+        sourceRelPath: payload.sourceRelPath,
+        storageFormat,
+        baseEncodingGain: encoded.encodingGain,
+        targetDurationMs: encoded.targetDurationMs,
+        guitarQuality: ('guitarQuality' in payload ? payload.guitarQuality : undefined) ?? 'high',
+        retry: 0,
+        enableGuitarSplitOnSuccess: payload.enableGuitarSplitOnSuccess ?? false
+      })
+    })
+    // CPU-only and four-track versions are complete at publication. Refinements remain opt-in.
+    if (!four && !native) {
+      try {
+        const input = this.database.versionFiles(songId, published.separationId).find(stem => stem.type === 'vocals')
+        if (input && !signal.aborted) {
+          const hash = await this.fileHash(this.paths.resolveLibraryPath(settings.libraryRoot, input.relPath), signal)
+          if (!signal.aborted) this.database.queueVocalSplit(songId, hash, payload.vocalModelId ?? VOCAL_SEPARATION_PROFILES.fast.modelId, storageFormat, false, published.activated ? undefined : published.separationId)
+        }
+      } catch (error) {
+        if (!signal.aborted) this.logger.warn('optional vocal split queue failed; base stems remain ready', error)
+      }
+    }
     this.changed()
-    await rm(taskRoot, { recursive: true, force: true }).catch(error => this.logger.warn('task cleanup deferred', { error }))
+    await this.cleanupDirectory(taskRoot)
     const song = this.database.getSong(songId)
-    this.notify(published.activated ? '基础分轨完成' : '新版本已生成，原分轨保留', `${song?.title ?? 'BandBuddy'} 已可进入练习室`)
+    this.notify(published.activated ? (four ? '高质量四轨完成' : '基础分轨完成') : '新版本已生成，原分轨保留', `${song?.title ?? 'BandBuddy'} 已可进入练习室`)
   }
 
-  private async fileHash(file: string): Promise<string> {
+  private async fileHash(file: string, signal: AbortSignal): Promise<string> {
     const hash = createHash('sha256')
-    for await (const chunk of createReadStream(file)) hash.update(chunk)
+    for await (const chunk of createReadStream(file, { signal })) hash.update(chunk)
     return hash.digest('hex')
   }
 
@@ -299,10 +341,9 @@ export class JobScheduler {
     const settings = this.database.getSettings()
     this.database.assertVocalSplitInput(songId, payload)
     const source = this.paths.resolveLibraryPath(settings.libraryRoot, payload.sourceRelPath)
-    if (await this.fileHash(source) !== payload.inputSha256) throw new Error('STALE_VOCAL_SPLIT')
+    if (await this.fileHash(source, signal) !== payload.inputSha256) throw new Error('STALE_VOCAL_SPLIT')
     const songRoot = this.paths.songDirectory(settings.libraryRoot, songId)
     const taskRoot = path.join(songRoot, '.tasks', jobId), workerRoot = path.join(taskRoot, 'worker'), preparedRoot = path.join(taskRoot, 'prepared')
-    let finalRoot: string | null = null, published = false
     mkdirSync(workerRoot, { recursive: true }); mkdirSync(preparedRoot, { recursive: true })
     try {
       this.setJobState(jobId, 'preparing', '准备主唱与和声模型', .01)
@@ -329,24 +370,16 @@ export class JobScheduler {
       if (verified.code !== 0) throw new Error(verified.error ?? 'VOCAL_ENCODING_VERIFY_FAILED')
       signal.throwIfAborted()
       this.database.assertVocalSplitInput(songId, payload)
-      if (await this.fileHash(source) !== payload.inputSha256) throw new Error('STALE_VOCAL_SPLIT')
-      signal.throwIfAborted()
-      finalRoot = path.join(songRoot, 'versions', randomUUID())
-      mkdirSync(path.dirname(finalRoot), { recursive: true }); await rename(preparedRoot, finalRoot)
-      signal.throwIfAborted()
-      for (const stem of encoded.stored) {
-        stem.relPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.${encoded.extension}`))
-        stem.peaksRelPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.peaks.json`))
-      }
+      if (await this.fileHash(source, signal) !== payload.inputSha256) throw new Error('STALE_VOCAL_SPLIT')
       const { files: _files, stats: _stats, ...inference } = worker.result.result
-      this.progress.cancel()
-      const result = this.database.completeVocalSplit(songId, jobId, payload, encoded.stored, { ...inference, encodingGain: encoded.encodingGain, storageFormat: payload.storageFormat, encodedVerification: verified.result })
-      published = true
+      const result = await this.publishStems(settings.libraryRoot, songRoot, preparedRoot, encoded, signal, () =>
+        this.database.completeVocalSplit(songId, jobId, payload, encoded.stored, {
+          ...inference, encodingGain: encoded.encodingGain, storageFormat: payload.storageFormat, encodedVerification: verified.result
+        }))
       this.changed(); this.libraryChanged(); if (!payload.candidate) this.vocalSplitCompleted(result)
       this.notify('主唱与和声已就绪', this.database.getSong(songId)?.title ?? 'BandBuddy')
     } finally {
-      await rm(taskRoot, { recursive: true, force: true }).catch(error => this.logger.warn('task cleanup deferred', { error }))
-      if (finalRoot && !published) await rm(finalRoot, { recursive: true, force: true })
+      await this.cleanupDirectory(taskRoot)
     }
   }
 
@@ -398,15 +431,7 @@ export class JobScheduler {
       payload.baseEncodingGain,
       this.database.versionFiles(songId, payload.baseSeparationId).find(stem => stem.type === 'guitar')?.numFrames, true
     )
-    const versionId = randomUUID()
-    const finalRoot = path.join(songRoot, 'versions', versionId)
-    mkdirSync(path.dirname(finalRoot), { recursive: true })
-    for (const stem of encoded.stored) {
-      stem.relPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.${encoded.extension}`))
-      stem.peaksRelPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.peaks.json`))
-    }
-    this.progress.cancel()
-    await this.commitDirectory(preparedRoot, finalRoot, signal, () => this.database.completeGuitarSplit(
+    await this.publishStems(settings.libraryRoot, songRoot, preparedRoot, encoded, signal, () => this.database.completeGuitarSplit(
       songId,
       jobId,
       payload,
@@ -415,7 +440,7 @@ export class JobScheduler {
       encoded.stored
     ))
     this.changed()
-    await rm(taskRoot, { recursive: true, force: true }).catch(error => this.logger.warn('task cleanup deferred', { error }))
+    await this.cleanupDirectory(taskRoot)
     if (!payload.candidate) this.guitarSplitCompleted(songId)
     this.notify('吉他分轨完成', this.database.getSong(songId)?.title ?? 'BandBuddy')
   }
@@ -423,26 +448,38 @@ export class JobScheduler {
   private async runStemWorker(
     jobId: string,
     payload: SeparationPayload | GuitarSplitJobPayload | VocalSplitJobPayload,
-    command: 'separate-demucs' | 'separate-guitar' | 'separate-vocals',
+    command: 'separate-demucs' | 'separate-subroformer' | 'separate-guitar' | 'separate-vocals',
     source: string,
     workerRoot: string,
     modelRoot: string,
     preparationProgress: number,
     phase: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    fallbackSix?: () => Promise<{ result: Awaited<ReturnType<RuntimeManager['runWorker']>>; selected: 'cpu' }>
   ): Promise<{
     result: Awaited<ReturnType<RuntimeManager['runWorker']>>
     selected: 'cuda' | 'mps' | 'cpu'
   }> {
     let selected = payload.deviceOverride ?? this.runtime.getInfo().selectedDevice
     let workerErrorCode: string | null = null
+    // The user can enable a pending refinement while a worker is running.
+    // Preserve that choice when persisting a recovery attempt.
+    const persistRecovery = (updates: Pick<SeparationPayload, 'deviceOverride' | 'retry' | 'environmentRepairs'>): void => {
+      const latest = this.database.getJob(jobId)?.payload
+      payload = { ...payload, ...(latest as object), ...updates }
+      this.database.updateJobPayload(jobId, payload)
+    }
     const execute = async (): Promise<Awaited<ReturnType<RuntimeManager['runWorker']>>> => {
+      signal.throwIfAborted()
       workerErrorCode = null
       this.setJobState(jobId, 'preparing', phase, preparationProgress)
       this.changed()
       const workerArgs = [
         command, '--input', source, '--output', workerRoot, '--model-root', modelRoot, '--device', selected
       ]
+      if (command === 'separate-demucs' && 'storageFormat' in payload && payload.storageFormat === 'flac24') {
+        workerArgs.push('--practice-dir', path.join(workerRoot, `playback-${randomUUID()}`))
+      }
       if (command === 'separate-vocals') workerArgs.push('--model-id', (payload as VocalSplitJobPayload).modelId)
       if (command === 'separate-guitar') {
         workerArgs.push('--quality', ('guitarQuality' in payload ? payload.guitarQuality : undefined) ?? 'high')
@@ -466,10 +503,15 @@ export class JobScheduler {
     }
 
     let result = await execute()
+    const environmentFailure = /PYTHON_MISSING|MODEL_.*(?:MISSING|HASH|SIZE|INVALID)|DEPENDENCIES_INCOMPLETE|DLL|WinError|WINDOWS_NATIVE|3221225781|3221225794|3221225477|-1073741819/i.test([workerErrorCode, result.error, result.failure?.code].join(':'))
+    if (result.code !== 0 && !signal.aborted && fallbackSix &&
+        (environmentFailure || fallbackComputeDevice(selected, process.platform, workerErrorCode))) {
+      diagnostics.record({ component: 'compute', stage: 'native-six-fallback', jobId, diagnosticId: result.diagnosticId, result: 'retrying-cpu' })
+      return fallbackSix()
+    }
     if (result.code !== 0 && !(command === 'separate-vocals' && /VOCAL_(MODEL|CONFIG)/.test(workerErrorCode ?? result.error ?? '')) && !signal.aborted && (payload.environmentRepairs ?? 0) < 1
-      && /PYTHON_MISSING|MODEL_.*(?:MISSING|HASH|SIZE|INVALID)|DEPENDENCIES_INCOMPLETE|DLL|WinError|WINDOWS_NATIVE|3221225781|3221225794|3221225477|-1073741819/i.test(`${workerErrorCode ?? ''}:${result.error ?? ''}`)) {
-      payload = { ...payload, environmentRepairs: 1 }
-      this.database.updateJobPayload(jobId, payload)
+      && environmentFailure) {
+      persistRecovery({ environmentRepairs: 1 })
       this.setJobState(jobId, 'preparing', '正在恢复分轨组件，任务会自动继续', preparationProgress)
       const nativeFailure = /DLL|WinError|WINDOWS_NATIVE|3221225781|3221225794|3221225477|-1073741819/i.test(result.error ?? '')
       const repaired = await this.runtime.recoverWorker?.(nativeFailure && selected !== 'cpu')
@@ -483,8 +525,7 @@ export class JobScheduler {
     while (result.code !== 0 && fallback && !signal.aborted) {
       selected = fallback
       diagnostics.record({ component: 'compute', stage: 'task-cpu-fallback', jobId, diagnosticId: result.diagnosticId, result: 'retrying-cpu', details: { cause: result.failure ?? result.error, quality: 'guitarQuality' in payload ? payload.guitarQuality : undefined } })
-      this.database.updateJobPayload(jobId, {
-        ...payload,
+      persistRecovery({
         deviceOverride: selected,
         retry: (payload.retry ?? 0) + 1
       })
@@ -540,6 +581,39 @@ export class JobScheduler {
         || (result.result.channels !== undefined && result.result.channels !== 2)) throw new Error('INVALID_STEM_FORMAT')
       exactFrames ??= requestedDurationMs === undefined ? declared : Math.round(requestedDurationMs * 44.1)
     }
+    const ready = result.result.practice as { version?: number; folder?: string; gain?: number; frames?: number; durationMs?: number } | undefined
+    if (ready && storageFormat === 'flac24' && stems === LEGACY_STEM_ORDER) {
+      const frames = result.result.frames
+      if (typeof frames !== 'number' || !Number.isSafeInteger(frames) || frames <= 0 ||
+          ready.version !== 1 || typeof ready.folder !== 'string' || !/^playback-[0-9a-f-]{36}$/.test(ready.folder)) {
+        throw new Error('INVALID_PRACTICE_FILES')
+      }
+      const durationMs = Math.floor((frames * 1000 + 22050) / 44100)
+      const storedFrames = Math.floor((durationMs * 44100 + 500) / 1000) || frames
+      if (ready.durationMs !== durationMs || ready.frames !== storedFrames ||
+          typeof ready.gain !== 'number' || !Number.isFinite(ready.gain) || Math.abs(ready.gain - encodingGain) > 1e-10) {
+        throw new Error('INVALID_PRACTICE_FILES')
+      }
+      const folder = path.join(path.dirname(files.vocals!), ready.folder)
+      const stored = await Promise.all(stems.map(async (stem): Promise<StoredStemInput> => {
+        const audio = path.join(folder, stem + '.flac')
+        const probe = await this.media.probe(audio)
+        const peaks = JSON.parse(await readFile(path.join(folder, stem + '.peaks.json'), 'utf8'))
+        if (probe.sampleRate !== 44100 || probe.channels !== 2 || probe.durationMs !== durationMs ||
+            peaks.version !== 1 || peaks.sampleRate !== 44100 || peaks.min?.length !== 1800 || peaks.max?.length !== 1800) {
+          throw new Error(`STEM_FORMAT_VERIFY_FAILED:${stem}`)
+        }
+        return { id: randomUUID(), type: stem, relPath: '', peaksRelPath: null, durationMs,
+          sampleRate: 44100, channels: 2, numFrames: ready.frames, encodingGain: compensateGain ? encodingGain : 1 }
+      }))
+      if (signal.aborted) throw new Error('JOB_CANCELLED')
+      for (const stem of stems) {
+        for (const file of [stem + '.flac', stem + '.peaks.json']) {
+          await rename(path.join(folder, file), path.join(preparedRoot, file))
+        }
+      }
+      return { stored, targetDurationMs: durationMs, encodingGain, extension }
+    }
     const targetDurationMs = exactFrames !== undefined ? exactFrames / 44.1 : requestedDurationMs
       ?? Math.max(...(await Promise.all(stems.map(stem => this.media.probe(files[stem]!)))).map(probe => probe.durationMs))
     const stored: StoredStemInput[] = []
@@ -573,11 +647,12 @@ export class JobScheduler {
     for (let index = 0; index < payload.files.length; index += 1) {
       if (signal.aborted) throw new Error('JOB_CANCELLED')
       const file = payload.files[index]!
-      this.setJobState(jobId, 'postprocessing', `标准化 ${file.type}`, index / payload.files.length)
+      this.setJobState(jobId, 'postprocessing', `正在整理音轨 ${index + 1}/${payload.files.length} · ${file.name || file.type}`, index / payload.files.length)
       this.changed()
       const input = this.paths.resolveLibraryPath(settings.libraryRoot, file.relPath)
       const output = path.join(preparedRoot, `${file.type}.flac`)
       const probe = await this.media.normalize(input, path.join(preparedRoot, `${file.type}.part.flac`), output, payload.targetDurationMs, 'flac24', 1, undefined, signal)
+      signal.throwIfAborted()
       const peakFile = path.join(preparedRoot, `${file.type}.peaks.json`)
       await this.media.generatePeaks(output, peakFile, probe.durationMs, 1800, signal)
       stored.push({
@@ -585,17 +660,10 @@ export class JobScheduler {
         durationMs: probe.durationMs, sampleRate: probe.sampleRate ?? 44100, channels: probe.channels ?? 2
       })
     }
-    const versionId = randomUUID()
-    const finalRoot = path.join(songRoot, 'versions', versionId)
-    mkdirSync(path.dirname(finalRoot), { recursive: true })
-    for (const stem of stored) {
-      stem.relPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.flac`))
-      stem.peaksRelPath = this.paths.toLibraryRelative(settings.libraryRoot, path.join(finalRoot, `${stem.type}.peaks.json`))
-    }
-    this.progress.cancel()
-    await this.commitDirectory(preparedRoot, finalRoot, signal, () => this.database.activateSeparation(songId, jobId, 'imported-stems', 'cpu', stored))
+    await this.publishStems(settings.libraryRoot, songRoot, preparedRoot, { stored, extension: 'flac' }, signal, () =>
+      this.database.activateSeparation(songId, jobId, 'imported-stems', 'cpu', stored))
     this.changed()
-    await rm(taskRoot, { recursive: true, force: true }).catch(error => this.logger.warn('task cleanup deferred', { error }))
+    await this.cleanupDirectory(taskRoot)
     this.notify('分轨导入完成', this.database.getSong(songId)?.title ?? 'BandBuddy')
   }
 
@@ -610,7 +678,7 @@ export class JobScheduler {
     const isCancelled = classified.cancelled
     const code = classified.code
     const issue = isCancelled ? null : diagnostics.report(error, job.type === 'separate' || job.type === 'guitarSplit' || job.type === 'vocalSplit' ? 'separation' : 'media', { component: 'task', stage: job.phase, jobId: job.id })
-    this.setJobState(job.id, isCancelled ? 'cancelled' : 'failed', isCancelled ? '已取消' : job.type === 'transcribe' ? '转谱未完成，可重试；已有乐谱仍可使用' : issue?.message ?? this.humanError(code), 0, code, job.type === 'transcribe' ? text.slice(0, 1200) : issue ? `诊断编号：${issue.diagnosticId}；${issue.message}` : text.slice(0, 1200))
+    this.setJobState(job.id, isCancelled ? 'cancelled' : 'failed', isCancelled ? '已取消' : issue?.message ?? this.humanError(code), 0, code, issue ? `诊断编号：${issue.diagnosticId}；${issue.message}` : text.slice(0, 1200))
     if (job.songId) {
       const settings = this.database.getSettings()
       const taskRoot = path.join(this.paths.songDirectory(settings.libraryRoot, job.songId), '.tasks', job.id)
@@ -639,45 +707,47 @@ export class JobScheduler {
 
   async cancel(jobId: string): Promise<void> {
     const job = this.database.getJob(jobId)
-    if (!job) return
-    if (['cancelled', 'completed', 'failed', 'interrupted'].includes(job.status)) return
+    if (!job || job.type === 'transcribe' || finishedStatuses.includes(job.status)) return
     if (this.active?.id === jobId) {
       this.setJobState(jobId, 'cancelling', '正在取消', job.progress)
       this.changed()
       this.active.controller.abort()
       return
     }
-    if (['queued', 'blockedRuntime'].includes(job.status)) this.setJobState(jobId, 'cancelled', '已取消', job.progress, 'CANCELLED', null)
+    if (['queued', 'blockedRuntime'].includes(job.status)) {
+      this.setJobState(jobId, 'cancelled', '已取消', job.progress, 'CANCELLED', null)
+      if (job.songId) this.libraryChanged()
+    }
     this.changed()
   }
 
   async cancelSongJobs(songId: string): Promise<void> {
-    const jobs = this.database.listJobs().filter((job) => job.songId === songId && !['completed', 'cancelled', 'failed'].includes(job.status))
-    for (const job of jobs) await this.cancel(job.id)
-    if (this.active?.songId === songId) {
-      await new Promise<void>((resolve, reject) => {
-        const started = Date.now()
-        const timer = setInterval(() => {
-          if (this.active?.songId !== songId || Date.now() - started > 5_000) {
-            clearInterval(timer)
-            if (this.active?.songId === songId) reject(new Error('后台任务尚未退出，已保留歌曲，请稍后重试'))
-            else resolve()
-          }
-        }, 50)
-      })
+    const jobs = this.database.activeSongJobIds(songId)
+    // A committed base may still be hashing vocals for the next task.
+    if (this.active?.songId === songId && !jobs.includes(this.active.id)) {
+      this.active.controller.abort()
+    }
+    await Promise.all(jobs.map(id => this.cancel(id)))
+    const started = Date.now()
+    while (this.active?.songId === songId) {
+      if (Date.now() - started > 5_000) throw new Error('歌曲仍在处理中，请等任务停止后再删除。')
+      await new Promise(resolve => setTimeout(resolve, 50))
     }
   }
 
   retry(jobId: string, useCpu = false): void {
     const job = this.database.getJob(jobId)
-    if (!job) return
-    if (job.type === 'transcribe') { this.scores?.retry(job, useCpu); return }
+    if (!job || job.type === 'transcribe' || !['failed', 'cancelled', 'interrupted'].includes(job.status)) return
+    if (this.skipStaleRefinement(job)) return
+    if (job.songId && (job.type === 'separate' || job.type === 'guitarSplit' || job.type === 'vocalSplit')
+      && !(job.payload as GuitarSplitJobPayload).candidate && this.database.activeSeparationJob(job.songId, job.type)) return
     if (useCpu && (job.type === 'separate' || job.type === 'guitarSplit' || job.type === 'vocalSplit')) {
       const payload = job.payload as SeparationPayload | GuitarSplitJobPayload
       this.database.updateJobPayload(jobId, { ...payload, deviceOverride: 'cpu', retry: 0 })
     }
     this.database.retryJob(jobId)
     this.changed()
+    if (job.songId) this.libraryChanged()
     this.kick()
   }
 
@@ -688,7 +758,7 @@ export class JobScheduler {
     if (!this.active) return
     const job = this.database.getJob(this.active.id)
     this.active.controller.abort()
-    if (job) this.setJobState(job.id, 'interrupted', '应用退出，任务可重试', job.progress, 'APP_INTERRUPTED', '应用在任务完成前退出')
+    if (job && !finishedStatuses.includes(job.status)) this.setJobState(job.id, 'interrupted', '应用退出，任务可重试', job.progress, 'APP_INTERRUPTED', '应用在任务完成前退出')
   }
 
   async shutdown(): Promise<void> {

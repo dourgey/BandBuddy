@@ -12,7 +12,7 @@ CHECKSUM = "ab8ad67d615a227551bb202962c43492ee6d13bfdc5bd74a96668c53a79e4638"
 FILENAME = "sprime_v2_f16.gguf"
 LIBRARY = "bandbuddy-sprime.dll" if sys.platform == "win32" else "libbandbuddy-sprime.dylib"
 # Step and maximum device latency in milliseconds. Lookahead lives in the DSP.
-LIMITS = {"lowLatency": (80, 300), "smooth": (160, 500), "buffered": (240, 850)}
+LIMITS = {"lowLatency": (80, 300), "balanced": (80, 400), "smooth": (160, 500), "buffered": (240, 850)}
 
 
 class StreamingSeparator:

@@ -1,16 +1,10 @@
 import { StartupCoordinator, readStartupAppearance } from './startup.js'
-import { RealtimeSeparationService } from './realtime-separation.js'
-import { REALTIME_EVENT, REALTIME_LEVELS } from '@shared/realtime-separation.js'
-import { databaseNeedsPreparation, startDatabasePreparation } from './database-preparation.js'
+import type {
+  AiService, BandBuddyDatabase, BeatThisService, DatabasePreparation, DesktopLyricsWindow, EnvironmentManager,
+  JobScheduler, LanService, Logger, MediaService, RealtimeSeparationService, RecordingService,
+  RehearsalRecordingService, RuntimeManager
+} from './startup-services.js'
 import { normalizeAppearance, resolveTheme, themeBackground, type Appearance } from '@shared/appearance.js'
-import { ArsenalService } from './arsenal.js'
-import { NativeAudioService } from './native-audio.js'
-import { RecordingPlaybackService } from './recording-playback.js'
-import { AiService } from './ai-service.js'
-import { AiInformationReader } from './ai-information.js'
-import { AI_EVENT } from '@shared/ai.js'
-import { NATIVE_AUDIO_EVENT } from '@shared/native-audio.js'
-import { ARSENAL_MONITOR_EVENT } from '@shared/arsenal.js'
 import { join } from 'node:path'
 import { readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -21,6 +15,7 @@ import {
   nativeImage,
   nativeTheme,
   net,
+  Notification,
   safeStorage,
   screen,
   protocol,
@@ -30,34 +25,15 @@ import {
 } from 'electron'
 import { IPC } from '@shared/channels.js'
 import { APP_ICON_DATA_URL } from './app-icon.js'
-import { BandBuddyDatabase } from './database.js'
-import { ExportService } from './exporter.js'
-import { LanService } from './lan.js'
-import { ImportService } from './imports.js'
-import { registerIpc } from './ipc.js'
-import { JobScheduler } from './jobs.js'
-import { Logger } from './logger.js'
-import { MediaService } from './media.js'
-import { BeatThisService } from './beat-this.js'
 import { AppPaths } from './paths.js'
-import { AudioHostClient } from './audio-host.js'
-import { RecordingService } from './recording.js'
-import { RehearsalService } from './rehearsals.js'
-import { RehearsalRecordingService } from './rehearsal-recording.js'
-import { DesktopLyricsWindow } from './desktop-lyrics.js'
-import { RuntimeManager } from './runtime.js'
-import { EnvironmentManager } from './environment.js'
-import { ENVIRONMENT_CHANGED } from '@shared/environment.js'
 import { StartupRecovery } from './startup-recovery.js'
 import { diagnostics } from './diagnostics.js'
 import { DiagnosticError } from './diagnostic-errors.js'
-import { checkEnvironmentStorage } from './environment-storage.js'
+import { checkStartupStorage } from './startup-storage.js'
 import { applyDatabaseRecovery } from './database-recovery.js'
-import { ensureSystemRuntime } from './system-runtime-recovery.js'
 import { shutdownProcesses } from './process.js'
-import { ScoreService } from './scores.js'
-import { SCORES_CHANGED } from '@shared/scores.js'
 import { shutdownMediaAnalysis } from './media-analysis.js'
+import { ApplicationExit } from './application-exit.js'
 import { isTrustedRendererUrl } from './security.js'
 import { WindowState, type WindowSize } from './window-state.js'
 
@@ -74,7 +50,12 @@ function benchmarkMetric(phase: string): void {
   if (!benchmarkMode || benchmarkPhases.has(phase)) return
   benchmarkPhases.add(phase)
   process.stdout.write(`BAND_BUDDY_METRIC ${JSON.stringify({ phase })}\n`)
-  if (['window-visible', 'library-interactive', 'backend-ready'].every(value => benchmarkPhases.has(value))) setTimeout(() => app.quit(), 50)
+  if (['window-visible', 'library-interactive', 'backend-ready'].every(value => benchmarkPhases.has(value))) {
+    const seconds = Number(process.env.BANDBUDDY_BENCHMARK_IDLE_SECONDS)
+    if (developmentTestRoot && Number.isInteger(seconds) && seconds > 0 && seconds <= 86400) {
+      void import('./idle-benchmark.js').then(module => module.sampleIdleProcesses(seconds))
+    } else setTimeout(() => app.quit(), 50)
+  }
 }
 const developmentTestRoot = smokeMode || !app.isPackaged ? process.env.BANDBUDDY_TEST_ROOT : undefined
 app.setPath('userData', developmentTestRoot ? join(developmentTestRoot, 'appdata') : join(app.getPath('appData'), 'BandBuddy'))
@@ -101,11 +82,7 @@ let environmentManager: EnvironmentManager | null = null
 let recording: RecordingService | null = null
 let rehearsalRecording: RehearsalRecordingService | null = null
 let desktopLyrics: DesktopLyricsWindow | null = null
-let shutdownTask: Promise<void> | null = null
 let ai: AiService | null = null
-let scores: ScoreService | null = null
-let shutdownComplete = false
-let startupRecoveries: Promise<unknown> = Promise.resolve()
 let applicationIcon: NativeImage | null = null
 let windowState: WindowState | null = null
 const startupStarted = performance.now()
@@ -122,7 +99,7 @@ function loadApplication(window: BrowserWindow): Promise<void> {
     : window.loadFile(join(currentDirectory, '../renderer/index.html'))
 }
 let startup: StartupCoordinator | null = null
-let databasePreparation: ReturnType<typeof startDatabasePreparation> | null = null
+let databasePreparation: DatabasePreparation | null = null
 
 const MIN_WINDOW_SIZE = { width: 800, height: 500 }
 const DEFAULT_WINDOW_SIZE: WindowSize = { width: 1440, height: 960, maximized: false }
@@ -185,6 +162,7 @@ function createWindow(paths: AppPaths): BrowserWindow {
     logger?.capture(logLevel, 'renderer console', { message, line, sourceId })
   })
   window.webContents.on('preload-error', (_event, preloadPath, error) => {
+    if (!quitting) startupRecovery.fail('startup')
     logger?.capture('error', 'renderer preload failed', { preloadPath, error })
   })
   let rendererRecoveryAttempted = false
@@ -200,6 +178,7 @@ function createWindow(paths: AppPaths): BrowserWindow {
   window.webContents.on('unresponsive', () => logger?.capture('warn', 'renderer became unresponsive'))
   state.track(window)
   window.once('ready-to-show', () => {
+    if (quitting || window.isDestroyed()) return
     if (restored.maximized) window.maximize()
     window.show()
     startupTiming('window-visible')
@@ -211,30 +190,18 @@ function createWindow(paths: AppPaths): BrowserWindow {
   window.webContents.on('render-process-gone', () => { void realtimeSeparation?.stop() })
   window.on('maximize', () => emit(IPC.eventWindowMaximizedChanged, true))
   window.on('unmaximize', () => emit(IPC.eventWindowMaximizedChanged, false))
-  window.on('close', (event) => {
-    if (quitting) return
-    if (realtimeSeparation?.active) {
-      event.preventDefault()
-      void realtimeSeparation.stop().then(() => window.close()).catch(() => window.show())
-      return
-    }
-    if (recording?.isActive() || rehearsalRecording?.isActive()) {
-      event.preventDefault()
-      const finish = rehearsalRecording?.isActive()
-        ? rehearsalRecording.stop()
-        : recording?.finishForTransition()
-      void finish?.then(() => window.close()).catch(() => window.show())
-      return
-    }
-    const shouldStay = Boolean(database?.hasActiveJobs() && database.getSettings().closeToTrayWhileWorking)
-    if (shouldStay) {
-      event.preventDefault()
-      window.hide()
-      tray?.displayBalloon?.({ title: 'BandBuddy 仍在工作', content: '音频任务会在后台继续运行。' })
-    }
+  window.on('close', event => applicationExit.closeWindow(event))
+  window.on('closed', () => {
+    if (mainWindow !== window) return
+    mainWindow = null
+    if (!quitting) app.quit()
   })
-  window.on('closed', () => { mainWindow = null })
-  void loadApplication(window)
+  void loadApplication(window).catch(error => {
+    if (quitting || window.isDestroyed()) return
+    startupRecovery.fail('startup')
+    logger?.error('application window load failed', error)
+    diagnostics.report(error, 'startup', { component: 'startup', stage: '加载启动页面' })
+  })
   // Interactive smoke runs use the same isolated storage, with the test driver controlling shutdown.
   if (smokeMode && process.env.BANDBUDDY_SMOKE_INTERACTIVE !== '1') {
     window.webContents.on('preload-error', (_event, preloadPath, error) => {
@@ -269,7 +236,41 @@ function createWindow(paths: AppPaths): BrowserWindow {
              environment: { phase: environment.phase, startup: environment.capabilities.startup },
            desktopLyrics
          }))
-      })()`).then(async (result: { apiType?: string; diagnostics?: unknown; recovery?: unknown }) => {
+      })()`).then(async (result: { apiType?: string; diagnostics?: unknown; recovery?: unknown; mixer?: unknown }) => {
+        if (developmentTestRoot && process.env.BANDBUDDY_VERIFY_MIXER === '1') {
+          // Exercise the packaged streaming mixer and navigation in the
+          // isolated smoke profile. This does not start an audio session.
+          result.mixer = await window.webContents.executeJavaScript(`(async () => {
+            const waitFor = async (read) => {
+              for (let i = 0; i < 160; i++) {
+                const value = read()
+                if (value) return value
+                await new Promise(resolve => setTimeout(resolve, 50))
+              }
+              throw new Error('MIXER_SMOKE_TIMEOUT')
+            }
+            const rooms = () => Array.from(document.querySelectorAll('nav.top-nav button'))
+            const tab = await waitFor(() => rooms().find(button => button.textContent.trim() === '实时分轨' && !button.disabled))
+            const navigation = rooms().map(button => button.textContent.trim())
+            tab.click()
+            const page = await waitFor(() => document.querySelector('.realtime-page'))
+            const mixer = await waitFor(() => page.querySelector('.mix-strips'))
+            const strips = [...mixer.querySelectorAll('fieldset')].map(strip => strip.getAttribute('aria-label'))
+            const controls = page.querySelectorAll('select').length
+            const config = (await window.bandbuddy.realtimeSeparation.state()).config
+            const fixed = config.model === 'sprime-v2' && config.rate === 48000 && config.backend === 'auto'
+            const clean = !page.querySelector('.rt-arsenal,.realtime-advanced,.realtime-model,.realtime-help')
+            page.querySelector('button[aria-label="性能测试说明"]').click()
+            const close = await waitFor(() => document.querySelector('[role="dialog"] button'))
+            close.click()
+            await waitFor(() => !document.querySelector('[role="dialog"]'))
+            rooms().find(button => button.textContent.trim() === '军火库').click()
+            await waitFor(() => page.hidden && page.isConnected && !page.getClientRects().length && document.querySelector('.arsenal-page'))
+            tab.click()
+            await waitFor(() => !page.hidden && page.isConnected && page.getClientRects().length && !document.querySelector('.arsenal-page'))
+            return { navigation, strips, controls, fixed, clean, retainedMixer: document.querySelector('.mix-strips') === mixer }
+          })()`)
+        }
         if (environmentManager) {
           const destination = join(app.getPath('userData'), 'diagnostics-smoke.json')
           await environmentManager.exportDiagnostics(destination)
@@ -282,7 +283,10 @@ function createWindow(paths: AppPaths): BrowserWindow {
         await writeFile(join(app.getPath('userData'), 'smoke-result.json'), JSON.stringify(result))
         process.stdout.write(`BAND_BUDDY_SMOKE ${JSON.stringify(result)}\n`)
         if (result.apiType !== 'object') process.exitCode = 1
-        setTimeout(() => app.quit(), 50)
+        // Let the Windows integration test close the real main window after
+        // the lyrics window has been created and hidden. A stuck test still exits.
+        const waitForClose = developmentTestRoot && process.env.BANDBUDDY_SMOKE_TASKBAR_CLOSE === '1'
+        setTimeout(() => app.quit(), waitForClose ? 30_000 : 50).unref()
       }).catch(async (error: unknown) => {
         await writeFile(join(app.getPath('userData'), 'smoke-result.json'), JSON.stringify({ error: String(error) })).catch(() => {})
         process.stderr.write(`BAND_BUDDY_SMOKE_FAILED ${String(error)}\n`)
@@ -296,35 +300,44 @@ function createWindow(paths: AppPaths): BrowserWindow {
 
 function createTray(paths: AppPaths): void {
   if (tray) return
+  const show = (): void => {
+    if (quitting) return
+    if (!mainWindow) mainWindow = createWindow(paths)
+    mainWindow.show()
+  }
   tray = new Tray(getApplicationIcon().resize({ width: 20, height: 20 }))
   tray.setToolTip('BandBuddy')
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '显示 BandBuddy', click: () => { if (!mainWindow) mainWindow = createWindow(paths); else mainWindow.show() } },
-    { label: '查看任务', click: () => { if (!mainWindow) mainWindow = createWindow(paths); mainWindow.show(); emit(IPC.eventTasksChanged) } },
+    { label: '显示 BandBuddy', click: show },
+    { label: '查看任务', click: () => { show(); if (!quitting) emit(IPC.eventTasksChanged) } },
     { type: 'separator' },
-    { label: '退出', click: () => { quitting = true; app.quit() } }
+    { label: '退出', click: () => app.quit() }
   ]))
-  tray.on('double-click', () => { if (!mainWindow) mainWindow = createWindow(paths); else mainWindow.show() })
+  tray.on('double-click', show)
 }
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 else {
   app.on('second-instance', () => {
-    if (!mainWindow) return
+    if (quitting || !mainWindow) return
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
   })
 
   void app.whenReady().then(async () => {
+    if (quitting) return
     startupRecovery.begin()
     const paths = new AppPaths()
     startup = new StartupCoordinator(readStartupAppearance(paths.databasePath), () => mainWindow, trustedRendererUrl, {
       safeMode: startupRecovery.safeMode, success: () => startupRecovery.success(), clear: () => startupRecovery.clear(),
       repairSystem: async () => {
         if (process.platform !== 'win32') throw new Error('请使用同版本安装包修复软件，曲库数据会保留。')
-        try { await ensureSystemRuntime(paths, new AbortController().signal, { manual: true, onStage: message => startup?.setState({ message }) }) }
+        try {
+          const { ensureSystemRuntime } = await import('./system-runtime-recovery.js')
+          await ensureSystemRuntime(paths, new AbortController().signal, { manual: true, onStage: message => startup?.setState({ message }) })
+        }
         catch (error) {
           const issue = diagnostics.report(error, 'startup', { component: 'system-runtime', stage: '启动页系统组件修复' })
           startup?.setState({ message: issue.message, issue, error: issue.evidence?.message }); throw error
@@ -353,12 +366,20 @@ else {
     await startup.firstPaint
     if (quitting) return
     paths.ensure()
-    await checkEnvironmentStorage([
-      { directory: paths.dataRoot, bytes: 0, purpose: '曲库数据库与备份' },
-      { directory: paths.cacheRoot, bytes: 0, purpose: '临时文件与下载缓存' },
-      { directory: paths.jobsRoot, bytes: 0, purpose: '任务中间结果' }
-    ], 0)
+    const [services] = await Promise.all([
+      import('./startup-services.js'),
+      checkStartupStorage(paths)
+    ])
+    if (quitting) return
+    const {
+      databaseNeedsPreparation, startDatabasePreparation, BandBuddyDatabase, Logger, MediaService, RuntimeManager,
+      BeatThisService, DesktopLyricsWindow, JobScheduler, ExportService, ImportService, AudioHostClient, RecordingService,
+      ArsenalService, ARSENAL_MONITOR_EVENT, RecordingPlaybackService, RehearsalService, RehearsalRecordingService,
+      LanService, EnvironmentManager, ENVIRONMENT_CHANGED, AiService, AiInformationReader, AI_EVENT, NativeAudioService,
+      NATIVE_AUDIO_EVENT, RealtimeSeparationService, REALTIME_EVENT, REALTIME_LEVELS, desktopRealtimeConfig, registerIpc
+    } = services
     await applyDatabaseRecovery(paths.dataRoot, paths.databasePath)
+    if (quitting) return
     if (databaseNeedsPreparation(paths)) {
       databasePreparation = startDatabasePreparation(paths)
       try { await databasePreparation.ready }
@@ -391,12 +412,9 @@ else {
     const emitLibrary = (): void => emit(IPC.eventLibraryChanged)
     const emitGuitarSplitCompleted = (songId: string): void => emit(IPC.eventGuitarSplitCompleted, songId)
     const emitTasks = (jobId?: string): void => {
-      emit(SCORES_CHANGED)
-      const row = jobId ? database?.getJob(jobId) : null
-      if (row) {
-        const { payload: _payload, ...job } = row
-        emit(IPC.eventTasksChanged, job)
-      } else emit(IPC.eventTasksChanged)
+      const job = jobId ? database?.listTaskSummaries(jobId)[0] : null
+      if (job) emit(IPC.eventTasksChanged, job)
+      else emit(IPC.eventTasksChanged)
     }
     const emitSettings = (): void => emit(IPC.eventSettingsChanged, database?.getSettings())
     const emitAppearance = (appearance: Appearance): void => {
@@ -411,17 +429,14 @@ else {
     let liveMonitor = false
     scheduler = new JobScheduler(paths, database, runtime, media, applicationLogger, emitTasks, emitLibrary, emitGuitarSplitCompleted,
       result => emit(IPC.eventVocalSplitCompleted, result), () => Boolean(recording?.isActive() || rehearsalRecording?.isActive() || liveMonitor || realtimeSeparation?.active))
+    if (runtime.getInfo().nativeSix) database.unblockBaseJobs()
     const kickJobs = (): void => {
       scheduler?.kick()
-      if (database?.listJobs().some(job => job.status === 'blockedRuntime')) {
+      if (database?.hasBlockedSeparationJobs()) {
         void runtime.ensureDetected().catch(error => applicationLogger.error('runtime detection failed', error))
       }
     }
     const exporter = new ExportService(paths, database, media, applicationLogger, emitTasks, () => scheduler?.kick())
-    scores = new ScoreService(paths, database, media, runtime, () => { emit(SCORES_CHANGED); emitTasks() }, () => scheduler?.kick())
-    scheduler.setScores(scores)
-    scores.unblock()
-    scores.setCancel(id => scheduler!.cancelAndWait(id))
     scheduler.setExporter(exporter)
     const imports = new ImportService(paths, database, media, runtime, applicationLogger, () => { emitLibrary(); emitTasks() }, kickJobs)
     const audioHost = new AudioHostClient(paths, applicationLogger)
@@ -433,9 +448,19 @@ else {
       applicationLogger,
       (state) => { emit(IPC.eventRecordingState, state); if (state.phase === 'preparing') environmentManager?.deferForLiveAudio(); if (['idle', 'failed'].includes(state.phase)) scheduler?.kick() },
       (meter) => emit(IPC.eventRecordingMeter, meter),
-      emitLibrary
+      emitLibrary,
+      (title, count, failed) => {
+        if (quitting || smokeMode || benchmarkMode) return
+        try {
+          if (!Notification.isSupported()) return
+          const body = [count ? `已恢复 ${count} 段录音，可在练习室的录音轨中回放。` : '',
+            failed ? `${failed} 段录音未能恢复，已保留现场文件。重新打开歌曲可重试。` : ''].join('')
+          new Notification({ title: `录音恢复 · ${title}`, body, silent: true }).show()
+        } catch (error) { applicationLogger.warn('recording recovery notification unavailable', error) }
+      }
     )
-    const arsenal = new ArsenalService(paths, database, media, audioHost, recording, state => { liveMonitor = state.active; emit(ARSENAL_MONITOR_EVENT, state); if (state.active) environmentManager?.deferForLiveAudio(); else scheduler?.kick() }, emitLibrary, () => rehearsalRecording?.isActive() ?? false)
+    const arsenal = new ArsenalService(paths, database, media, audioHost, recording, state => { liveMonitor = state.active; emit(ARSENAL_MONITOR_EVENT, state); if (state.active) environmentManager?.deferForLiveAudio(); else scheduler?.kick() }, emitLibrary, () => rehearsalRecording?.isActive() ?? false,
+      () => realtimeSeparation?.activeRoute ?? null)
     const recordingPlayback = new RecordingPlaybackService(paths, database, media, arsenal, audioHost)
     media.arsenalOutput = request => arsenal.outputTransport.response(request)
     media.recordingPlayback = (request, takeId, pitch) => recordingPlayback.response(request, takeId, pitch)
@@ -476,7 +501,7 @@ else {
     }
     let topologyCheck: Promise<void> | null = null
     const devicesChanged = (): Promise<void> => {
-      void realtimeSeparation?.invalidate('音频设备已变化，请确认来源和输出设备')
+      realtimeSeparation?.devicesChanged()
       if (topologyCheck) return topologyCheck
       if (startupRecovery.safeMode || !(recording?.isActive() || rehearsalRecording?.isActive() || arsenal.monitorState().active)) return Promise.resolve()
       topologyCheck = (async () => {
@@ -497,21 +522,25 @@ else {
       application: () => ({ name: app.getName(), version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, safeMode: startupRecovery.safeMode }),
       settings: () => database!.getSettings(),
       devices: () => recording!.devices(),
-      separation: () => ({ runtime: runtime.getInfo(), environment: environmentManager!.get(), jobs: database!.listJobs() }),
+      separation: () => ({ runtime: runtime.getInfo(), environment: environmentManager!.get(), jobs: database!.listTaskSummaries(undefined, false, 20) }),
       diagnostics: () => diagnostics.snapshot(), logsRoot: paths.logsRoot,
       flushLogs: () => applicationLogger.flush()
     }))
-    const nativeAudio = new NativeAudioService(paths, database, media, audioHost, arsenal, state => emit(NATIVE_AUDIO_EVENT, state))
+    let nativePlaying = false
+    const nativeAudio = new NativeAudioService(paths, database, media, audioHost, arsenal, state => {
+      nativePlaying = state.playing
+      emit(NATIVE_AUDIO_EVENT, state)
+    })
     realtimeSeparation = new RealtimeSeparationService(paths, database, runtime,
       state => { emit(REALTIME_EVENT, state); if (state.phase !== 'idle' && state.phase !== 'failed') environmentManager?.deferForLiveAudio() },
-      () => Boolean(recording?.isActive() || rehearsalRecording?.isActive() || liveMonitor || audioHost.isTestSession()),
+      () => Boolean(recording?.isActive() || rehearsalRecording?.isActive() || (audioHost.isTestSession() && !arsenal.ownsMonitorSession)),
       () => Boolean(scheduler?.isBusy() || media.isModelBusy()), () => scheduler?.kick(),
-      levels => { if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) emit(REALTIME_LEVELS, levels) })
+      levels => { if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) emit(REALTIME_LEVELS, levels) },
+      config => arsenal.assertRealtimeCompatible(config), desktopRealtimeConfig)
     powerMonitor.on('suspend', () => { void realtimeSeparation?.invalidate('系统已休眠，恢复后请确认音频设备') })
     recording.beforeDeleteTake = takeId => nativeAudio.releaseRecording(takeId)
     registerIpc({
       realtimeSeparation,
-      scores,
       ai,
       environment: environmentManager,
       devicesChanged,
@@ -544,10 +573,15 @@ else {
     servicesReady = true
     startupTiming('services-ready')
     benchmarkMetric('backend-ready')
+    if (!startupRecovery.safeMode) {
+      recording.startBackgroundRecovery(() => Boolean(quitting || rehearsalRecording?.isActive() || liveMonitor || realtimeSeparation?.active
+        || (nativePlaying && audioHost.hasActiveTimeline())))
+    }
     kickJobs()
     applicationLogger.info('application ready', { version: app.getVersion(), packaged: app.isPackaged })
   }).catch(error => {
     if (quitting) return
+    startupRecovery.fail('startup')
     const message = error instanceof Error ? error.message : String(error)
     logger?.error('application startup failed', error)
     process.stderr.write(`BAND_BUDDY_STARTUP_FAILED ${message}\n`)
@@ -566,52 +600,64 @@ app.on('activate', () => {
   } else mainWindow.show()
 })
 
-app.on('window-all-closed', () => {
-  if (!database?.hasActiveJobs() || !database.getSettings().closeToTrayWhileWorking) app.quit()
+const applicationExit = new ApplicationExit({
+  quit: () => app.quit(),
+  exit: () => app.exit(typeof process.exitCode === 'number' ? process.exitCode : 0),
+  keepInTray: () => Boolean(tray && !tray.isDestroyed() && database?.hasActiveJobs() && database.getSettings().closeToTrayWhileWorking),
+  stopForTray: async () => {
+    if (realtimeSeparation?.active) await realtimeSeparation.stop()
+    if (recording?.arsenal?.ownsMonitorSession) await recording.arsenal.stopMonitor()
+    if (rehearsalRecording?.isActive()) await rehearsalRecording.stop()
+    if (recording?.isActive()) await recording.finishForTransition()
+  },
+  hideInTray: () => {
+    mainWindow?.hide()
+    tray?.displayBalloon?.({ title: 'BandBuddy 仍在工作', content: '音频任务会在后台继续运行。' })
+  },
+  begin: () => { quitting = true },
+  capturing: () => Boolean(recording?.isActive() || rehearsalRecording?.isActive() || recording?.arsenal?.hasQuickCapture),
+  early: {
+    window: () => mainWindow?.hide(),
+    bounds: () => windowState?.flush(),
+    lyrics: () => desktopLyrics?.destroy(),
+    startup: () => startup?.cancelWait(),
+    launchCounter: () => { if (startup?.snapshot().phase !== 'failed') startupRecovery.cancelLaunch() },
+    scheduler: () => scheduler?.interruptForExit(),
+    installation: () => runtimeManager?.cancelInstall(),
+    preparation: () => databasePreparation?.cancel(),
+    realtime: () => realtimeSeparation?.shutdown()
+  },
+  audio: {
+    monitor: () => recording?.arsenal?.ownsMonitorSession ? recording.arsenal.stopMonitor() : undefined,
+    rehearsal: () => rehearsalRecording?.shutdown(true),
+    recording: () => recording?.shutdown(true)
+  },
+  workers: {
+    lan: () => lan?.setEnabled(false),
+    environment: () => environmentManager?.shutdown(),
+    runtime: () => runtimeManager?.shutdown(),
+    jobs: () => scheduler?.shutdown(),
+    beatThis: () => beatThis?.shutdown(),
+    analysis: shutdownMediaAnalysis,
+    processes: shutdownProcesses,
+    ai: () => ai?.shutdown()
+  },
+  flush: { logs: () => logger?.flush(), diagnostics: () => diagnostics.flush() },
+  release: {
+    services: () => {
+      lan = null
+      rehearsalRecording = null
+      recording = null
+      runtimeManager = null
+      databasePreparation = null
+    },
+    lyrics: () => { desktopLyrics?.destroy(); desktopLyrics = null },
+    database: () => { database?.close(); database = null },
+    tray: () => { tray?.destroy(); tray = null }
+  },
+  report: (stage, error) => logger?.error(`shutdown failed: ${stage}`, error)
 })
 
-app.on('before-quit', (event) => {
-  windowState?.flush()
-  desktopLyrics?.destroy()
-  if (shutdownComplete) return
-  event.preventDefault()
-  if (shutdownTask) return
-  quitting = true
-  startup?.cancelWait()
-  scheduler?.interruptForExit()
-  runtimeManager?.cancelInstall()
-  shutdownTask = (async () => {
-    await realtimeSeparation?.shutdown()
-    await databasePreparation?.cancel().catch(error => logger?.error('database preparation cancellation failed', error))
-    databasePreparation = null
-    // Finalize recordings before disabling subprocess creation. Recovery also
-    // writes the database, so it must finish before will-quit closes SQLite.
-    await startupRecoveries
-    // Both recording services share one native host; finish rehearsal captures
-    // before RecordingService closes that host.
-    for (const stop of [() => rehearsalRecording?.shutdown(true), () => recording?.shutdown(true)]) {
-      try { await stop() } catch (error) { logger?.error('recording shutdown failed', error) }
-    }
-    const workers = await Promise.allSettled([
-      lan?.setEnabled(false), environmentManager?.shutdown(), runtimeManager?.shutdown(), scheduler?.shutdown(), scores?.runtime.shutdown(),
-      Promise.resolve(beatThis?.shutdown()), shutdownMediaAnalysis(), shutdownProcesses(), ai?.shutdown()
-    ])
-    for (const result of workers) if (result.status === 'rejected') logger?.error('worker shutdown failed', result.reason)
-    await logger?.flush()
-    await diagnostics.flush()
-  })().finally(() => { shutdownComplete = true; app.quit() })
-  void shutdownTask.catch(error => { logger?.error('application shutdown failed', error) })
-})
-
-app.on('will-quit', () => {
-  lan = null
-  rehearsalRecording = null
-  recording = null
-  runtimeManager = null
-  desktopLyrics?.destroy()
-  desktopLyrics = null
-  database?.close()
-  database = null
-  tray?.destroy()
-  tray = null
-})
+app.on('window-all-closed', () => { if (!quitting) app.quit() })
+app.on('before-quit', event => applicationExit.beforeQuit(event))
+app.on('will-quit', () => applicationExit.willQuit())

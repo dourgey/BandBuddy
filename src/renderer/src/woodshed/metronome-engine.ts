@@ -62,10 +62,10 @@ export class MetronomeEngine {
     this.settings = { ...settings }
     if (this.master && this.context) this.master.gain.setTargetAtTime(settings.volume, this.context.currentTime, 0.01)
   }
-  async start(settings: MetronomeSettings): Promise<boolean> {
+  async start(settings: MetronomeSettings, onInterrupt = () => this.stop()): Promise<boolean> {
     this.stop()
     if (this.disposed || !allowAudioAction()) return false
-    this.audioSession = claimAudioSession('woodshed', '节拍器', () => this.stop())
+    this.audioSession = claimAudioSession('woodshed', '节拍器', onInterrupt)
     const token = this.generation
     if (!this.context) {
       this.context = new AudioContext({ latencyHint: 'interactive' })

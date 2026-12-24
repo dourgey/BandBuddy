@@ -38,7 +38,8 @@ beforeEach(() => {
     artist: '测试乐队'
   })
   const byId = new Map(summaries.map((song) => [song.id, song]))
-  vi.spyOn(window.bandbuddy.library, 'list').mockResolvedValue(summaries)
+  vi.spyOn(window.bandbuddy.library, 'list')
+  vi.spyOn(window.bandbuddy.library, 'listPlaybackSongs').mockResolvedValue(summaries)
   vi.spyOn(window.bandbuddy.library, 'get').mockImplementation(async (id) => {
     const song = byId.get(id)
     return song ? fixtureDetail(song) : null
@@ -67,13 +68,100 @@ describe('large rehearsal material palette', () => {
     const countRows = () => container.querySelectorAll('.rehearsal-song-asset').length
     expect(countRows()).toBeGreaterThan(0)
     expect(countRows()).toBeLessThanOrEqual(20)
-    expect(window.bandbuddy.library.list).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByRole('button', { name: '收起曲库素材' }))
     expect(countRows()).toBe(0)
     fireEvent.click(screen.getByRole('button', { name: '展开曲库素材' }))
     expect(countRows()).toBeGreaterThan(0)
     expect(countRows()).toBeLessThanOrEqual(20)
-    expect(window.bandbuddy.library.list).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.list).not.toHaveBeenCalled()
+  })
+
+  it('waits to load the material list until the room is active and the palette is expanded', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 900 })
+    const listSets = vi.spyOn(window.bandbuddy.rehearsals, 'list')
+    const { rerender } = render(<RehearsalRoom {...props} active={false} />)
+    expect(listSets).not.toHaveBeenCalled()
+    expect(window.bandbuddy.library.get).not.toHaveBeenCalled()
+    rerender(<RehearsalRoom {...props} active />)
+    await screen.findByText('排练队列')
+    expect(window.bandbuddy.library.listPlaybackSongs).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '展开曲库素材' }))
+    await screen.findByText('10000 首可用')
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.list).not.toHaveBeenCalled()
+  })
+
+  it('coalesces hidden updates and shows the refreshed song and artwork on return', async () => {
+    let libraryChanged!: () => void
+    let setsChanged!: () => void
+    vi.spyOn(window.bandbuddy.library, 'onChanged').mockImplementation(callback => {
+      libraryChanged = callback
+      return () => {}
+    })
+    vi.spyOn(window.bandbuddy.rehearsals, 'onChanged').mockImplementation(callback => {
+      setsChanged = callback
+      return () => {}
+    })
+    const { rerender, palette } = await openPalette()
+    rerender(<RehearsalRoom {...props} active={false} />)
+    const listSets = vi.spyOn(window.bandbuddy.rehearsals, 'list')
+    vi.mocked(window.bandbuddy.library.get).mockClear()
+    const artworkUrl = `bandbuddy-media://song/${summaries[0]!.id}/artwork`
+    vi.mocked(window.bandbuddy.library.listPlaybackSongs).mockResolvedValueOnce([
+      { ...summaries[0]!, title: '新排练素材', artworkUrl }
+    ])
+    await act(async () => {
+      libraryChanged()
+      setsChanged()
+      libraryChanged()
+      setsChanged()
+    })
+    expect(listSets).not.toHaveBeenCalled()
+    expect(window.bandbuddy.library.get).not.toHaveBeenCalled()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledOnce()
+    rerender(<RehearsalRoom {...props} active />)
+    await within(palette).findByRole('button', { name: '将 新排练素材 加入队列' })
+    expect(palette.querySelector('img')?.getAttribute('src')).toBe(artworkUrl)
+    expect(listSets).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledTimes(2)
+    expect(window.bandbuddy.library.list).not.toHaveBeenCalled()
+  })
+
+  it('keeps the queue usable and retries only the material list after a failed read', async () => {
+    const listSets = vi.spyOn(window.bandbuddy.rehearsals, 'list')
+    vi.mocked(window.bandbuddy.library.listPlaybackSongs).mockRejectedValueOnce(new Error('read failed'))
+    const { container } = render(<RehearsalRoom {...props} />)
+    const retry = await screen.findByRole('button', { name: '重新加载曲库素材' })
+    expect(container.querySelectorAll('.rehearsal-queue-item')).toHaveLength(3)
+    expect(screen.queryByText('没有匹配的已就绪歌曲')).toBeNull()
+    fireEvent.click(retry)
+    await screen.findByText('10000 首可用')
+    expect(listSets).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledTimes(2)
+  })
+
+  it('can recover from a failed set list without fetching the palette twice', async () => {
+    const listSets = vi.spyOn(window.bandbuddy.rehearsals, 'list').mockRejectedValueOnce(new Error('read failed'))
+    render(<RehearsalRoom {...props} />)
+    fireEvent.click(await screen.findByRole('button', { name: '重新打开排练房' }))
+    await screen.findByText('排练队列')
+    expect(listSets).toHaveBeenCalledTimes(2)
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledOnce()
+  })
+
+  it('ignores an old material list that arrives after returning to the room', async () => {
+    let finish!: (songs: SongSummary[]) => void
+    vi.mocked(window.bandbuddy.library.listPlaybackSongs).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { rerender } = render(<RehearsalRoom {...props} />)
+    await screen.findByText('排练队列')
+    rerender(<RehearsalRoom {...props} active={false} />)
+    rerender(<RehearsalRoom {...props} active />)
+    await screen.findByText('10000 首可用')
+    await act(async () => { finish([]) })
+    expect(screen.getByText('10000 首可用')).toBeTruthy()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledTimes(2)
   })
 
   it('can append a song around row one thousand after scrolling without mounting the preceding rows', async () => {
@@ -118,6 +206,7 @@ describe('large rehearsal material palette', () => {
     expect(input.value).toBe('')
     expect(within(palette).getByRole('button', { name: `将 ${fixtureSongs[0]!.title} 加入队列` })).toBeTruthy()
     expect(palette.querySelectorAll('.rehearsal-song-asset').length).toBeLessThanOrEqual(20)
-    expect(window.bandbuddy.library.list).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.listPlaybackSongs).toHaveBeenCalledOnce()
+    expect(window.bandbuddy.library.list).not.toHaveBeenCalled()
   })
 })

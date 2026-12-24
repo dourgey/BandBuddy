@@ -1,13 +1,15 @@
 import { createContext, memo, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent } from 'react'
-import { AudioLines, Drum, Guitar, Headphones, MicVocal, RotateCcw, Undo2 } from 'lucide-react'
-import { defaultChannels, defaultMaster, REALTIME_STEMS, type MixerStrip, type RealtimeLevels, type RealtimeMix } from '@shared/realtime-separation.js'
+import { AudioLines, Drum, Guitar, Headphones, MicVocal, Piano, RotateCcw, Undo2 } from 'lucide-react'
+import { defaultChannels, defaultMaster, DEMUCS_STEMS, REALTIME_STEMS, type MixerStrip, type RealtimeLevels, type RealtimeMix } from '@shared/realtime-separation.js'
 import type { RealtimeMixController } from './realtime-mix.js'
 
-type Stem = typeof REALTIME_STEMS[number]
+type Stem = typeof DEMUCS_STEMS[number]
 const tracks = {
   vocals: { name: '人声', icon: MicVocal },
   bass: { name: '贝斯', icon: Guitar },
   drums: { name: '鼓', icon: Drum },
+  guitar: { name: '吉他', icon: Guitar },
+  piano: { name: '钢琴', icon: Piano },
   other: { name: '其他', icon: AudioLines },
   master: { name: '总输出' }
 }
@@ -112,7 +114,7 @@ const MixControl = memo(function MixControl({ control, stem, value, mix }: Contr
   return <label className={fader ? 'mix-fader' : 'mix-knob'} title={label + ' · 双击或按 0 归零，按住 Shift 拖动微调'}>
     <span>{label}</span>
     {fader ? input : <span className="mix-knob-face" style={{ '--knob-angle': (value / max * 135) + 'deg' } as CSSProperties}>{input}</span>}
-    <span className="mix-value" aria-hidden="true">{formatted}</span>
+    <span className="mix-value" aria-hidden="true">{fader ? formatted : formatted.replace(' ', '')}</span>
   </label>
 })
 
@@ -170,7 +172,7 @@ const Master = memo(function Master({ mix, master, original, canCompare, reset }
         const current = mix.get()
         mix.change({ ...current, master: { ...current.master, mute: !current.master.mute } }, true)
       }}>静音</button>
-      <button disabled={!canCompare} aria-pressed={original} title={canCompare ? '在同一播放位置对比采集原声与四轨混音' : '运行性能测试或开始分轨后可对比原声'}
+      <button disabled={!canCompare} aria-pressed={original} title={canCompare ? '在同一播放位置对比采集原声与当前混音' : '运行性能测试或开始分轨后可对比原声'}
         onClick={() => {
           const current = mix.get()
           mix.change({ ...current, original: !current.original }, true)
@@ -185,7 +187,15 @@ const Master = memo(function Master({ mix, master, original, canCompare, reset }
   </fieldset>
 })
 
-const MixerControls = memo(function MixerControls({ mix, live, monitoring }: { mix: RealtimeMixController; live: boolean; monitoring: boolean }): React.JSX.Element {
+interface MixerProps {
+  mix: RealtimeMixController
+  live: boolean
+  monitoring: boolean
+  sixStem: boolean
+}
+
+const MixerControls = memo(function MixerControls({ mix, live, monitoring, sixStem }: MixerProps): React.JSX.Element {
+  const stems = sixStem ? DEMUCS_STEMS : REALTIME_STEMS
   const current = useSyncExternalStore(mix.subscribe, mix.get)
   const { channels, master } = current
   const original = monitoring || current.original
@@ -195,34 +205,37 @@ const MixerControls = memo(function MixerControls({ mix, live, monitoring }: { m
   }, [live, mix])
   const reset = useCallback((stem?: Stem | 'master') => {
     const before = mix.get()
-    const after = !stem ? { ...before, channels: defaultChannels, master: defaultMaster }
-      : stem === 'master' ? { ...before, master: defaultMaster }
-      : { ...before, channels: { ...before.channels, [stem]: defaultChannels[stem] } }
+    // Preserve guitar and piano while they are hidden on a four-stem model.
+    const next = { ...before.channels }
+    if (stem !== 'master') {
+      for (const name of stem ? [stem] : stems) next[name] = defaultChannels[name]
+    }
+    const after = { ...before, channels: next, master: !stem || stem === 'master' ? defaultMaster : before.master }
     setUndo({ before, after })
     mix.change(after, true)
-  }, [mix])
-  const solo = REALTIME_STEMS.some(stem => channels[stem].solo)
-  const silent = REALTIME_STEMS.every(stem => channels[stem].mute || (solo && !channels[stem].solo))
+  }, [mix, stems])
+  const solo = stems.some(stem => channels[stem].solo)
+  const silent = stems.every(stem => channels[stem].mute || (solo && !channels[stem].solo))
   function clearSolo(): void {
     const next = { ...channels }
-    for (const stem of REALTIME_STEMS) if (next[stem].solo) next[stem] = { ...next[stem], solo: false }
+    for (const stem of stems) if (next[stem].solo) next[stem] = { ...next[stem], solo: false }
     mix.change({ ...current, channels: next }, true)
   }
   return <section className="realtime-panel realtime-mixer" aria-labelledby="realtime-stems" onPointerUp={mix.flush} onKeyUp={mix.flush}>
     <div className="realtime-section-head">
-      <h2 id="realtime-stems">四轨调音台</h2>
+      <h2 id="realtime-stems">{sixStem ? '六轨' : '四轨'}调音台</h2>
       {master.mute ? <span className="mix-silent" role="status">总输出已静音</span>
-        : monitoring ? <span className="mix-comparing" role="status">试听来源时，仅总输出生效</span>
-        : original ? <span className="mix-comparing" role="status">正在听原声，四轨调整在返回混音后生效</span>
+        : monitoring ? <span className="mix-comparing" role="status">来源试听中</span>
+        : original ? <span className="mix-comparing" role="status">原声对比中</span>
         : silent ? <span className="mix-silent" role="status">{solo ? '独奏轨均已静音' : '所有轨道已静音'}</span>
-        : <span className="mix-hint">双击归零 · 按住 Shift 拖动微调</span>}
+        : null}
       <div className="mix-actions">
         <button disabled={!solo} onClick={clearSolo}>清除独奏</button>
         {undo?.after === current && <button onClick={() => { mix.change(undo.before, true); setUndo(null) }}><Undo2 size={14} />撤销重置</button>}
-        <button disabled={!master.gain && !master.mute && REALTIME_STEMS.every(stem => isNeutral(channels[stem]))} onClick={() => reset()}><RotateCcw size={14} />重置全部</button>
+        <button disabled={!master.gain && !master.mute && stems.every(stem => isNeutral(channels[stem]))} onClick={() => reset()}><RotateCcw size={14} />重置全部</button>
       </div>
     </div>
-    <div className="mix-strips" data-original={original}>{REALTIME_STEMS.map(stem =>
+    <div className="mix-strips" data-original={original} data-stems={stems.length}>{stems.map(stem =>
       <Strip key={stem} stem={stem} strip={channels[stem]} excluded={solo && !channels[stem].solo} mix={mix} reset={reset} />
     )}
       <Master mix={mix} master={master} original={original} canCompare={live && !monitoring} reset={reset} />
@@ -230,11 +243,6 @@ const MixerControls = memo(function MixerControls({ mix, live, monitoring }: { m
   </section>
 })
 
-export const RealtimeMixer = memo(function RealtimeMixer({ mix, live, monitoring, levels }: {
-  mix: RealtimeMixController
-  live: boolean
-  monitoring: boolean
-  levels?: Partial<RealtimeLevels>
-}): React.JSX.Element {
-  return <MeterFeed live={live} fallback={levels}><MixerControls mix={mix} live={live} monitoring={monitoring} /></MeterFeed>
+export const RealtimeMixer = memo(function RealtimeMixer({ levels, ...props }: MixerProps & { levels?: Partial<RealtimeLevels> }): React.JSX.Element {
+  return <MeterFeed live={props.live} fallback={levels}><MixerControls key={props.sixStem ? 6 : 4} {...props} /></MeterFeed>
 })

@@ -2,10 +2,13 @@ import { allowAudioAction, getRecordingSession, isRecordingLocked, publishRecord
 import { BackgroundRecording } from './components/BackgroundRecording.js'
 import { claimAudioSession, isAudioSessionCurrent, pauseAudioSession, releaseAudioSession, useAudioSession } from './audio-session.js'
 import { BackgroundTransport } from './components/BackgroundTransport.js'
-import { AiLauncher } from './ai/AiLauncher.js'
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { useLibraryQueries } from './library-queries.js'
+import { useTaskFeed } from './task-feed.js'
+import { useSongLoading } from './use-song-loading.js'
+import type { Room } from './navigation.js'
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Library, Plus } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Library, Plus } from 'lucide-react'
 import {
   GUITAR_SPLIT_STEMS,
   VOCAL_SPLIT_STEMS,
@@ -15,16 +18,17 @@ import {
   normalizeSelectedStemForGuitarMode,
   normalizeTrackOrder,
   type AppSettings,
-  type LibraryPageResult,
-  type JobRecord,
   type DesktopLyricsPayload,
   type PracticeState,
   type RecordingState,
+  type RecordingTake,
   type RecordingTrackState,
   type SongDetail,
   type SongSummary,
   type StemType
 } from '@shared/domain.js'
+import { shortcutMix } from './practice-shortcuts.js'
+import { practiceMix } from '@shared/practice-mix.js'
 import { lyricFrameAt, lyricWordFrame } from '@shared/lyrics.js'
 import { LoopTrainer } from '@shared/practice-training.js'
 import { nextLoopState, restartPositionMs } from '@shared/playback.js'
@@ -34,7 +38,6 @@ import { confirmAction } from './components/ui/confirm.js'
 import { Header } from './components/Header.js'
 import { EnvironmentStatus, ENVIRONMENT_SETTINGS_EVENT } from './components/EnvironmentStatus.js'
 import { PlayerBar } from './components/PlayerBar.js'
-import { fixtureDetail, fixtureSongs } from './fixtures.js'
 import { usePlayerStore, useRecordingMeterStore } from './player-store.js'
 import { LibraryPage } from './pages/LibraryPage.js'
 const PracticeRoom = lazy(() => import('./pages/PracticeRoom.js').then((module) => ({ default: module.PracticeRoom })))
@@ -42,7 +45,7 @@ const RehearsalRoom = lazy(() => import('./pages/RehearsalRoom.js').then((module
 const ArsenalPage = lazy(() => import('./pages/ArsenalPage.js').then((module) => ({ default: module.ArsenalPage })))
 import { GlobalMonitor } from './arsenal/GlobalMonitor.js'
 import { loadStartupAudioSettings, reconcileStartupAudioSettings } from './startup-audio-devices.js'
-import { clamp, isCancellationError, silenceToggle, toUserErrorMessage } from './utils.js'
+import { clamp, formatTime, isCancellationError, mixerMutePatch, toUserErrorMessage } from './utils.js'
 import './playback-media.css'
 
 const ImportDialog = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.ImportDialog })))
@@ -50,16 +53,24 @@ const EqWindow = lazy(() => import('./components/EqWindow.js').then(module => ({
 const ExportDialog = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.ExportDialog })))
 const MetadataDialog = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.MetadataDialog })))
 const SettingsDrawer = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.SettingsDrawer })))
+const SettingsLoading = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.SettingsLoading })))
 const AppearanceDialog = lazy(() => import('./components/Dialogs.js').then(m => ({ default: m.AppearanceDialog })))
-const TasksDrawer = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.TasksDrawer })))
+const TasksDrawer = lazy(() => import('./components/TasksDrawer.js'))
 const SongActionsDialog = lazy(() => import('./components/Dialogs.js').then((m) => ({ default: m.SongActionsDialog })))
-const WoodshedPage = lazy(() => import('./pages/WoodshedPage.js'))
 const RealtimeSeparation = lazy(() => import('./pages/RealtimeSeparation.js'))
-const ScoresPage = lazy(() => import('./pages/ScoresPage.js'))
 
 const previewParams = new URLSearchParams(location.search)
 const fixtureMode = import.meta.env.DEV && previewParams.has('fixtures')
 const fixtureGuitarPreview = import.meta.env.DEV ? previewParams.get('guitarSplit') : null
+
+function PracticeSaveWarning({ persistence, songId }: { persistence: PracticePersistence; songId: string }) {
+  const failed = useSyncExternalStore(persistence.subscribe, () => persistence.getStatus(songId) === 'error')
+  if (!failed) return null
+  return <div role="alert" className="toast practice-save-warning">
+    <AlertTriangle size={16} />练习设置还没保存，请在退出前重试。
+    <button onClick={() => void persistence.flush(songId).catch(() => undefined)}>重试保存</button>
+  </div>
+}
 
 export default function App(): React.JSX.Element {
   const client = useQueryClient()
@@ -67,11 +78,11 @@ export default function App(): React.JSX.Element {
   const engine = useRef(audioEngine)
   const trainer = useRef(new LoopTrainer())
   const [practicePersistence] = useState(() => new PracticePersistence(snapshot => window.bandbuddy.library.savePractice(snapshot)))
+  const rehearsalSave = useRef<(() => Promise<boolean>) | null>(null)
   const [eqOpen, setEqOpen] = useState(false)
-  const songLoadGeneration = useRef(0)
-  const [view, setView] = useState<'library' | 'scores' | 'practice' | 'woodshed' | 'rehearsal' | 'arsenal' | 'realtime'>('library')
-  const [scoreRange, setScoreRange] = useState<{ songId: string; a: number; b: number; rate: number } | null>(null)
-  const [scoreSourceSongId, setScoreSourceSongId] = useState<string | null>(null)
+  const [view, setView] = useState<Room>('library')
+  const [realtimeInArsenal, setRealtimeInArsenal] = useState(false)
+  const realtimeMounted = view === 'realtime' || (view === 'arsenal' && realtimeInArsenal)
   const [activeRehearsalId, setActiveRehearsalId] = useState<string | null>(null)
   const [rehearsalReturn, setRehearsalReturn] = useState<{
     rehearsalId: string
@@ -90,18 +101,15 @@ export default function App(): React.JSX.Element {
   const nativeRecordingRequested = useRef(false)
   const recordingCancelRequested = useRef(false)
   const authoritativeRecordingState = useRef<RecordingState | null>(null)
-  const [visitedRooms, setVisitedRooms] = useState({ rehearsal: false, woodshed: false, scores: false })
-  useEffect(() => { if (view === 'rehearsal' || view === 'woodshed' || view === 'scores') setVisitedRooms(previous => previous[view] ? previous : { ...previous, [view]: true }) }, [view])
+  const [rehearsalVisited, setRehearsalVisited] = useState(false)
+  useEffect(() => { if (view === 'rehearsal') setRehearsalVisited(true) }, [view])
   const [rehearsalRecordingLocked, setRehearsalRecordingLocked] = useState(false)
-  const [query, setQuery] = useState('')
-  const [offset, setOffset] = useState(0)
-  const [recentOffset, setRecentOffset] = useState(0)
-  const [filter, setFilter] = useState<'all' | 'favorite' | 'processing' | 'recent'>('all')
-  const [layout, setLayout] = useState<'list' | 'grid'>('list')
+  const { songsQuery, practiceSongsQuery, recentQuery, controls, setQueueOpen } = useLibraryQueries(view, fixtureMode)
+  const [droppedFiles, setDroppedFiles] = useState<File[] | undefined>()
   const [importOpen, setImportOpen] = useState(false)
   const [tasksOpen, setTasksOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [environmentSettingsCategory, setEnvironmentSettingsCategory] = useState<'network' | 'storage' | 'audio'>()
+  const [environmentSettingsCategory, setEnvironmentSettingsCategory] = useState<'network' | 'storage' | 'audio' | 'separation'>()
   const [appearanceOpen, setAppearanceOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
   const [metadataOpen, setMetadataOpen] = useState(false)
@@ -109,6 +117,11 @@ export default function App(): React.JSX.Element {
   const [songActionsOpen, setSongActionsOpen] = useState(false)
   const [actionSong, setActionSong] = useState<SongSummary | null>(null)
   const [toast, setToast] = useState('')
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(''), 6500)
+    return () => clearTimeout(timer)
+  }, [toast])
   useEffect(() => {
     const open = (event: Event): void => {
       const category = (event as CustomEvent).detail
@@ -136,6 +149,7 @@ export default function App(): React.JSX.Element {
   const recordingWasActive = useRef(false)
   const recordingCompletion = useRef<{ trackId: string; previousTakeId: string | null } | null>(null)
   const auditionedTake = useRef<string | null>(null)
+  const [revealTakeId, setRevealTakeId] = useState<string | null>(null)
   const songRefreshRevision = useRef(0)
   const recordingWrites = useRef(new Map<string, Promise<unknown>>())
   const viewRef = useRef(view)
@@ -144,7 +158,6 @@ export default function App(): React.JSX.Element {
   const practice = usePlayerStore((state) => state.practice)
   const playing = usePlayerStore((state) => state.playing)
   const selectedStem = usePlayerStore((state) => state.selectedStem)
-  const loadSong = usePlayerStore((state) => state.loadSong)
   const updateSongDetails = usePlayerStore((state) => state.updateSongDetails)
   const unloadSong = usePlayerStore((state) => state.unload)
   const setPlaying = usePlayerStore((state) => state.setPlaying)
@@ -158,37 +171,8 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => { viewRef.current = view }, [view])
 
-  const listSongs = async (search: string, selection: typeof filter, start: number, limit: number) => {
-    if (!fixtureMode) return window.bandbuddy.library.listPage({ query: search, filter: selection, offset: start, limit })
-    const normalized = search.trim().toLocaleLowerCase()
-    const items = fixtureSongs.filter((item) => !normalized || `${item.title} ${item.artist}`.toLocaleLowerCase().includes(normalized))
-      .filter((item) => selection === 'favorite' ? item.favorite : selection === 'processing' ? item.status !== 'ready' : selection === 'recent' ? item.lastPracticedAt !== null : true)
-    if (selection === 'recent') items.sort((a, b) => (b.lastPracticedAt ?? '').localeCompare(a.lastPracticedAt ?? ''))
-    return { items: items.slice(start, start + limit), total: items.length, offset: start, limit }
-  }
-  const songsQuery = useQuery({
-    queryKey: ['songs', 'page', query, filter, offset, fixtureMode],
-    queryFn: () => listSongs(query, filter, offset, 50),
-    enabled: view === 'library'
-  })
-  const practiceSongsQuery = useQuery({
-    queryKey: ['practice-songs', fixtureMode],
-    enabled: view === 'practice',
-    queryFn: () => fixtureMode ? Promise.resolve(fixtureSongs) : window.bandbuddy.library.list({ filter: 'all' })
-  })
-  const recentQuery = useQuery({
-    queryKey: ['songs', 'recent', recentOffset, fixtureMode],
-    queryFn: () => listSongs('', 'recent', recentOffset, 3),
-    enabled: view === 'library'
-  })
-  useEffect(() => {
-    if (songsQuery.data && offset >= songsQuery.data.total && offset > 0) setOffset(Math.max(0, Math.floor((songsQuery.data.total - 1) / 50) * 50))
-  }, [songsQuery.data, offset])
-  useEffect(() => {
-    if (recentQuery.data && recentOffset >= recentQuery.data.total && recentOffset > 0) setRecentOffset(Math.max(0, Math.floor((recentQuery.data.total - 1) / 3) * 3))
-  }, [recentQuery.data, recentOffset])
-  const tasksQuery = useQuery({ queryKey: ['tasks'], queryFn: () => window.bandbuddy.tasks.list(), networkMode: 'always' })
-  const runtimeQuery = useQuery({ queryKey: ['runtime'], queryFn: () => window.bandbuddy.runtime.get(), enabled: settingsOpen || tasksOpen, networkMode: 'always' })
+  const tasksQuery = useTaskFeed()
+  const runtimeQuery = useQuery({ queryKey: ['runtime'], queryFn: () => window.bandbuddy.runtime.get(), enabled: settingsOpen || tasksOpen || importOpen || songActionsOpen, networkMode: 'always' })
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: () => window.bandbuddy.settings.get(),
@@ -198,18 +182,21 @@ export default function App(): React.JSX.Element {
     refetchOnReconnect: false
   })
 
+  const settingsRevision = useRef(0)
   const audioSettingsOptions = {
     queryKey: ['audio-settings'],
     networkMode: 'always' as const,
     queryFn: async () => {
-      const stored = await loadStartupAudioSettings()
+      const revision = settingsRevision.current
+      const stored = client.getQueryData<AppSettings>(['settings']) ?? await loadStartupAudioSettings()
       const settings = fixtureMode ? stored : await reconcileStartupAudioSettings(stored, () => !isRecordingLocked())
+      if (revision !== settingsRevision.current) return client.getQueryData<AppSettings>(['settings']) ?? settings
       client.setQueryData(['settings'], settings)
       return settings
     },
     staleTime: Infinity
   }
-  const audioSettingsQuery = useQuery({ ...audioSettingsOptions, enabled: view !== 'library' })
+  const audioSettingsQuery = useQuery({ ...audioSettingsOptions, enabled: view === 'practice' || view === 'rehearsal' || view === 'arsenal' })
 
   const interactiveMeasured = useRef(false)
   useEffect(() => {
@@ -239,51 +226,13 @@ export default function App(): React.JSX.Element {
         // an unchanged audio source or restart its transport.
         if (!isRecordingLocked()) void refreshCurrentSong().catch(() => undefined)
       }),
-      window.bandbuddy.library.onUpdated((update) => {
-        if (update.kind !== 'updated' || !update.song) { void client.invalidateQueries({ queryKey: ['songs'] }); return }
-        const summary = update.song
-        client.setQueriesData<SongSummary[]>({ queryKey: ['practice-songs'] }, list => {
-          const index = list?.findIndex(item => item.id === summary.id) ?? -1
-          if (!list || index < 0) return list
-          const next = list.slice()
-          next[index] = summary
-          return next
-        })
-        for (const [key, page] of client.getQueriesData<LibraryPageResult>({ queryKey: ['songs'] })) {
-          if (!page) continue
-          const index = page.items.findIndex((item) => item.id === update.songId)
-          if (index < 0) {
-            if (key[1] === 'recent') void client.invalidateQueries({ queryKey: key, exact: true })
-            continue
-          }
-          const items = page.items.map((item) => item.id === update.songId ? summary : item)
-          if (key[1] === 'recent') items.sort((a, b) => (b.lastPracticedAt ?? '').localeCompare(a.lastPracticedAt ?? ''))
-          client.setQueryData(key, { ...page, items })
-        }
-      }),
-      window.bandbuddy.tasks.onChanged((job) => {
-        if (!job) {
-          void client.invalidateQueries({ queryKey: ['tasks'] })
-          return
-        }
-        // A delayed list refresh must not overwrite the newer progress/terminal event.
-        void client.cancelQueries({ queryKey: ['tasks'], exact: true })
-        if (!client.getQueryData<JobRecord[]>(['tasks'])) {
-          void client.invalidateQueries({ queryKey: ['tasks'], exact: true })
-          return
-        }
-        client.setQueryData<JobRecord[]>(['tasks'], (previous) => {
-          if (!previous) return previous
-          if (previous.some((item) => item.id === job.id)) return previous.map((item) => item.id === job.id ? job : item)
-          return [job, ...previous].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        })
-      }),
       window.bandbuddy.runtime.onChanged((value) => {
         // A delayed startup read must not replace this newer authoritative event.
         void client.cancelQueries({ queryKey: ['runtime'], exact: true })
         client.setQueryData(['runtime'], value)
       }),
       window.bandbuddy.settings.onChanged((value) => {
+        settingsRevision.current++
         void client.cancelQueries({ queryKey: ['settings'], exact: true })
         client.setQueryData(['settings'], value)
         if (client.getQueryData(['audio-settings'])) client.setQueryData(['audio-settings'], value)
@@ -315,7 +264,7 @@ export default function App(): React.JSX.Element {
         if (current.song?.id !== songId) return
         const updated = await window.bandbuddy.library.get(songId)
         if (!updated || !subscribed) return
-        await engine.current.updateStemSources(updated)
+        if (await engine.current.updateStemSources(updated) === false) return
         if (!subscribed) return
         const latest = usePlayerStore.getState()
         if (latest.song?.id !== songId) return
@@ -353,7 +302,7 @@ export default function App(): React.JSX.Element {
       const updated = await window.bandbuddy.library.get(result.songId)
       if (!active || !updated || !VOCAL_SPLIT_STEMS.every(type => updated.stems.some(stem => stem.type === type && stem.refinementId === result.refinementId))) return
       if (isRecordingLocked()) { pendingVocalRefresh.current = result; return }
-      await engine.current.updateStemSources(updated)
+      if (await engine.current.updateStemSources(updated) === false) return
       if (isRecordingLocked()) { pendingVocalRefresh.current = result; return }
       const latest = usePlayerStore.getState()
       if (!active || latest.song?.id !== result.songId || !latest.practice) return
@@ -378,13 +327,17 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     engine.current.onTime(setCurrentMs)
-    engine.current.onLoop(() => {
+    engine.current.onLoop?.(() => {
       const { practice, playing } = usePlayerStore.getState()
       if (!practice) return
       const rate = trainer.current.wrap(practice, !playing || isRecordingLocked() || viewRef.current !== 'practice')
       if (rate !== null) patchPractice({ playbackRate: rate })
     })
-    engine.current.onEnded(() => { releaseAudioSession('practice'); setPlaying(false); setCountInRemaining(0); setCurrentMs(0) })
+    engine.current.onOutputChanged?.((pairs, message) => {
+      setAvailableOutputChannelPairs(fixtureMode ? 6 : pairs)
+      if (message) setToast(message)
+    })
+    engine.current.onEnded(() => { releaseAudioSession('practice'); setPlaying(false); setCountInRemaining(0); setCurrentMs(0); patchPractice({ positionMs: 0 }) })
     engine.current.onError((error) => {
       if (/SIGNALSMITH|PITCH/i.test(String(error))) {
         patchPractice({ pitchSemitones: 0 })
@@ -434,7 +387,18 @@ export default function App(): React.JSX.Element {
     const state = usePlayerStore.getState()
     if (!state.practice || !state.song) return
     practicePersistence.schedule({ ...state.practice, positionMs: state.currentMs, updatedAt: new Date().toISOString() })
-    await practicePersistence.flush(state.song.id)
+    await Promise.all([practicePersistence.flush(state.song.id), ...recordingWrites.current.values()])
+  }
+
+  const closeWindow = async (): Promise<void> => {
+    try {
+      await saveNow()
+      if (rehearsalSave.current && !await rehearsalSave.current()) {
+        setToast('编排单还没保存，请在排练房重试后关闭')
+        return
+      }
+      await window.bandbuddy.window.close()
+    } catch { setToast('关闭前保存失败，请重试') }
   }
 
   useEffect(() => {
@@ -515,57 +479,31 @@ export default function App(): React.JSX.Element {
         void refreshCurrentSong(completed).catch(error => setToast(toUserErrorMessage(error, '录音轨加载失败，请重试')))
       }
     }
-  }, [recordingState.phase])
+  }, [recordingState.phase, recordingState.recordingTrackId])
 
-  const openSong = async (summaryOrId: SongSummary | string, autoPlay = false): Promise<void> => {
-    if (!allowAudioAction()) return
-    const generation = ++songLoadGeneration.current
-    try { await saveNow() } catch { setToast('练习设置保存失败，请重试后切换歌曲'); return }
-    if (generation !== songLoadGeneration.current) return
-    const detail = await window.bandbuddy.library.get(typeof summaryOrId === 'string' ? summaryOrId : summaryOrId.id)
-    if (generation !== songLoadGeneration.current || isRecordingLocked()) return
-    if (!detail) { setToast('歌曲不存在或已被删除'); return }
-    const saved = detail.practice
-    if (saved.loopEnabled && saved.selectedSegmentId && saved.loopStartMs !== null && saved.loopEndMs !== null
-      && (autoPlay || saved.positionMs < saved.loopStartMs || saved.positionMs >= saved.loopEndMs)) saved.positionMs = saved.loopStartMs
-    pausePractice()
-    setCountInRemaining(0)
-    loadSong(detail)
-    setView('practice')
-    try {
-      const audioSettings = await client.fetchQuery(audioSettingsOptions)
-      await engine.current.load(detail, audioSettings.audioOutputDeviceId, audioSettings.latencyMode)
-      if (generation !== songLoadGeneration.current) return
-      setAvailableOutputChannelPairs(fixtureMode ? 6 : engine.current.availableOutputChannelPairs)
-    } catch {
-      if (generation !== songLoadGeneration.current) return
-      setToast('无法加载音频，请检查音频文件或输出设备')
-      return
-    }
-    const loadedPractice = usePlayerStore.getState().practice
-    if (loadedPractice) engine.current.applyPractice(loadedPractice, true)
-    if (autoPlay) {
-      try {
-        const started = await playPractice(loadedPractice?.countInBeats ?? 0)
-        if (generation === songLoadGeneration.current) setPlaying(started)
-      } catch {
-        if (generation !== songLoadGeneration.current) return
-        setCountInRemaining(0)
-        setPlaying(false)
-        setToast('音频暂时无法播放，请检查文件是否完整')
-      }
-    }
-  }
+  const { openSong, replaceCurrentSong, loading: songLoading, invalidate: cancelSongLoad } = useSongLoading({
+    engine: audioEngine,
+    save: saveNow,
+    settings: () => client.fetchQuery(audioSettingsOptions),
+    pause: () => { pausePractice(); setCountInRemaining(0) },
+    play: playPractice,
+    onLoaded: openRoom => {
+      setAvailableOutputChannelPairs(fixtureMode ? 6 : audioEngine.availableOutputChannelPairs)
+      if (openRoom) setView('practice')
+    },
+    onTasks: () => setTasksOpen(true),
+    onError: setToast
+  })
 
   const togglePlayback = async (): Promise<void> => {
     if (!allowAudioAction()) return
-    if (!song) return
+    if (!song || songLoading) return
     if (playing || countInRemaining > 0 || playbackStarting) {
       pausePractice()
       setCountInRemaining(0)
       setPlaying(false)
       patchPractice({ positionMs: usePlayerStore.getState().currentMs })
-      await saveNow()
+      await saveNow().catch(() => setToast('保存练习进度失败，暂停位置仍保留在本次练习中'))
     }
     else {
       try {
@@ -632,31 +570,12 @@ export default function App(): React.JSX.Element {
     if (next.loopEnabled) void playFrom(next.loopStartMs!)
   }
 
-  const replaceCurrentSong = async (updated: SongDetail, preserveLocalPractice = true): Promise<void> => {
-    if (usePlayerStore.getState().song?.id !== updated.id) return
-    const generation = ++songLoadGeneration.current
-    const wasPlaying = usePlayerStore.getState().playing
-    pausePractice()
-    const nextSong = {
-      ...updated,
-      practice: preserveLocalPractice ? usePlayerStore.getState().practice ?? updated.practice : updated.practice
-    }
-    loadSong(nextSong)
-    try {
-      await engine.current.load(nextSong, settingsQuery.data?.audioOutputDeviceId, settingsQuery.data?.latencyMode)
-      if (generation !== songLoadGeneration.current) return
-      setAvailableOutputChannelPairs(fixtureMode ? 6 : engine.current.availableOutputChannelPairs)
-    } catch {
-      if (generation !== songLoadGeneration.current) return
-      setToast('无法加载音频，请检查音频文件或输出设备')
-      return
-    }
-    if (wasPlaying) { const started = await playPractice(); if (generation === songLoadGeneration.current) setPlaying(started) }
-  }
-
-  const rewindRecording = (take: { id: string; songId: string; startPositionMs: number }): void => {
+  const rewindRecording = (take: RecordingTake): void => {
     if (auditionedTake.current === take.id || usePlayerStore.getState().song?.id !== take.songId || isRecordingLocked()) return
     auditionedTake.current = take.id
+    setRevealTakeId(take.id)
+    const track = usePlayerStore.getState().song?.recordingTracks.find(t => t.id === take.recordingTrackId)
+    if (track && take.name) setToast(['录音已保存', track.name, take.name, formatTime(take.startPositionMs)].join(' · '))
     engine.current.seek(take.startPositionMs)
     setCurrentMs(take.startPositionMs)
     patchPractice({ positionMs: take.startPositionMs })
@@ -664,7 +583,7 @@ export default function App(): React.JSX.Element {
 
   const refreshCurrentSong = async (completed: { trackId: string; previousTakeId: string | null } | null = recordingCompletion.current): Promise<void> => {
     const current = usePlayerStore.getState().song
-    if (!current || fixtureMode) return
+    if (!current || fixtureMode || recordingWrites.current.size) return
     const revision = ++songRefreshRevision.current
     const updated = await window.bandbuddy.library.get(current.id)
     // A snapshot can contain only some of a burst of mixer edits. The final
@@ -674,7 +593,7 @@ export default function App(): React.JSX.Element {
       const changed = updated.stems.length !== current.stems.length || updated.stems.some(stem =>
         current.stems.find(previous => previous.type === stem.type)?.mediaUrl !== stem.mediaUrl)
       if (changed) {
-        await engine.current.updateStemSources(updated)
+        if (await engine.current.updateStemSources(updated) === false) return
         if (revision !== songRefreshRevision.current || usePlayerStore.getState().song?.id !== updated.id || isRecordingLocked()) return
       }
       // The take is already committed. Waveforms/selection must not depend on
@@ -719,7 +638,9 @@ export default function App(): React.JSX.Element {
         positionMs: state.currentMs,
         practice: state.practice
       })
-      if (generation !== recordingStartGeneration.current) await window.bandbuddy.recording.cancel()
+      // A stop can race the start acknowledgement. Only explicit discard is
+      // allowed to cancel capture. A late response never owns a newer session.
+      if (recordingOperation.current === generation && recordingCancelRequested.current) await window.bandbuddy.recording.cancel()
     } catch (error) {
       if (generation === recordingStartGeneration.current) {
         publishRecordingState('practice', { phase: 'failed' })
@@ -742,8 +663,8 @@ export default function App(): React.JSX.Element {
   const stopRecording = async (): Promise<void> => {
     if (fixtureMode || getRecordingSession()?.owner !== 'practice') return
     recordingStateRevision.current++
-    recordingStartGeneration.current++
-    let completed: { id: string; songId: string; startPositionMs: number } | null = null
+    const generation = ++recordingStartGeneration.current
+    let completed: RecordingTake | null = null
     try {
       completed = await window.bandbuddy.recording.stop()
     } catch (error) {
@@ -753,15 +674,27 @@ export default function App(): React.JSX.Element {
       // not leave the local phase and global recording guard stuck forever.
       const revision = recordingStateRevision.current
       const latest = await window.bandbuddy.recording.state().catch(() => null)
-      if (latest && revision === recordingStateRevision.current) {
+      if (latest && generation === recordingStartGeneration.current && revision === recordingStateRevision.current) {
         authoritativeRecordingState.current = latest
         publishRecordingState('practice', latest)
         setRecordingState(latest)
       }
     }
-    if (completed) {
-      // The next play starts at this take, not in the silence after its end.
-      rewindRecording(completed)
+    if (completed && generation === recordingStartGeneration.current && !isRecordingLocked()) {
+      // The stop response is authoritative even when the renderer batched
+      // recording -> idle or a library refresh is still waiting for audio.
+      const take = completed
+      const current = usePlayerStore.getState().song
+      if (!current || current.id !== take.songId) return
+      const track = current.recordingTracks.find(t => t.id === take.recordingTrackId)
+      if (track && !current.recordingTakes.some(t => t.id === take.id)) {
+        updateSongDetails({
+          ...current, recordingTakes: [take, ...current.recordingTakes],
+          recordingTracks: current.recordingTracks.map(t => t === track ? { ...t, activeTakeId: take.id } : t)
+        })
+        void refreshCurrentSong().catch(error => setToast(toUserErrorMessage(error, '录音已保存，回放准备失败')))
+      }
+      rewindRecording(take)
     }
   }
 
@@ -832,7 +765,8 @@ export default function App(): React.JSX.Element {
     const current = usePlayerStore.getState().song
     if (!current) return
     ++songRefreshRevision.current
-    if (usePlayerStore.getState().practice?.listen && usePlayerStore.getState().practice?.listen !== 'mix') patchPractice({ listen: 'mix' })
+    const listen = usePlayerStore.getState().practice?.listen
+    if (listen && listen !== 'mix') patchPractice({ listen: 'mix' })
     const updated = { ...current, recordingTracks: current.recordingTracks.map(track => track.id === recordingTrackId ? { ...track, ...patch } : track) }
     updateSongDetails(updated)
     engine.current.updateRecordingMix(updated)
@@ -880,7 +814,7 @@ export default function App(): React.JSX.Element {
       setToast('这首歌没有原始音频，无法生成吉他细分轨；现有音轨仍可继续播放和导出')
       return
     }
-    if (!await confirmAction({ title: '生成吉他细分轨', message: '这首歌需要重新分轨才能生成木吉他、Lead 和 Rhythm。完成前会继续使用当前分轨，是否继续？' })) return
+    if (!await confirmAction({ title: '生成吉他细分轨', message: '这首歌需要重新分轨才能生成木吉他、主音吉他和节奏吉他。完成前会继续使用当前分轨，是否继续？' })) return
     try {
       await saveNow()
       if (fixtureMode) {
@@ -897,7 +831,6 @@ export default function App(): React.JSX.Element {
       setGuitarSplitJob({ songId: state.song.id, jobId })
       updateSongDetails({ ...state.song, guitarSplitStatus: 'pending' })
       setTasksOpen(true)
-      if (runtimeQuery.data?.status !== 'ready') setSettingsOpen(true)
       setToast('正在生成吉他细分轨；完成后会自动通知')
     } catch (error) {
       setToast(toUserErrorMessage(error, '无法开始吉他分轨，请重试'))
@@ -929,7 +862,7 @@ export default function App(): React.JSX.Element {
         const updated = await window.bandbuddy.library.get(state.song.id)
         if (!updated || usePlayerStore.getState().song?.id !== state.song.id) return
         if (!VOCAL_SPLIT_STEMS.every(type => updated.stems.some(stem => stem.type === type))) throw new Error('VOCAL_SPLIT_NOT_READY')
-        await engine.current.updateStemSources(updated)
+        if (await engine.current.updateStemSources(updated) === false) return
         const current = usePlayerStore.getState()
         if (current.song?.id !== state.song.id || !current.practice) return
         const first = !VOCAL_SPLIT_STEMS.every(type => current.song!.stems.some(stem => stem.type === type))
@@ -944,25 +877,18 @@ export default function App(): React.JSX.Element {
     finally { setVocalSplitRequestSongId(active => active === state.song!.id ? null : active) }
   }
 
-  const vocalAction = async (action: 'removeLead' | 'soloBacking'): Promise<void> => {
+  const vocalAction = (action: 'removeLead' | 'soloBacking'): void => {
     if (!allowAudioAction()) return
-    const state = usePlayerStore.getState()
-    if (!state.song || !state.practice || !VOCAL_SPLIT_STEMS.every(type => state.song!.stems.some(stem => stem.type === type))) return
-    try {
-      const recordingTracks = state.song.recordingTracks.filter(track => track.solo)
-      await Promise.all(recordingTracks.map(track => window.bandbuddy.recording.updateTrack({ recordingTrackId: track.id, patch: { solo: false } })))
-      const latest = usePlayerStore.getState()
-      if (latest.song?.id !== state.song.id || !latest.practice) return
-      patchPractice({
-        vocalSplitEnabled: true,
-        tracks: latest.practice.tracks.map(track => isStemVisible(track.stemType, latest.practice!.guitarSplitEnabled, true) ? {
-          ...track,
-          solo: action === 'soloBacking' && track.stemType === 'backing_vocals',
-          ...(track.stemType === 'lead_vocals' ? { muted: action === 'removeLead' } : track.stemType === 'backing_vocals' ? { muted: false } : {})
-        } : track)
-      })
-      if (recordingTracks.length) await refreshCurrentSong()
-    } catch (error) { setToast(toUserErrorMessage(error, '人声操作未完成，请重试')) }
+    const { song, practice } = usePlayerStore.getState()
+    if (!song || !practice || !VOCAL_SPLIT_STEMS.every(type => song.stems.some(stem => stem.type === type))) return
+    const solo = action === 'soloBacking'
+    const selectedStem = solo ? 'backing_vocals' : 'lead_vocals'
+    const changes = shortcutMix(song, { ...practice, vocalSplitEnabled: true }, selectedStem, solo ? 'listen' : 'backing')
+    if (!changes) return
+    // Apply the entire choice before queuing writes, so a slow earlier action
+    // cannot overwrite a later listen/undo after the recording IPC returns.
+    patchPractice({ ...changes.practice, vocalSplitEnabled: true, selectedStem })
+    for (const { id, patch } of changes.recordings) void updateRecordingTrack(id, patch)
   }
 
   useEffect(() => {
@@ -985,11 +911,36 @@ export default function App(): React.JSX.Element {
     }
   }, [guitarSplitJob, tasksQuery.data, updateSongDetails])
 
+  const deleteSong = async (deleting: SongSummary): Promise<void> => {
+    if (!allowAudioAction()) return
+    cancelSongLoad()
+    if (usePlayerStore.getState().song?.id === deleting.id) {
+      pausePractice()
+      setPlaying(false)
+      setCountInRemaining(0)
+      try { await saveNow() } catch { setToast('练习进度未保存，请重试后再删除'); return }
+      if (isRecordingLocked()) return
+    }
+    try {
+      await window.bandbuddy.library.delete(deleting.id)
+      practicePersistence.discard(deleting.id)
+      if (usePlayerStore.getState().song?.id === deleting.id) {
+        engine.current.unload()
+        unloadSong()
+        setView('library')
+      }
+      setActionSong(null)
+      void client.invalidateQueries({ queryKey: ['songs'] })
+    } catch (error) {
+      setToast(toUserErrorMessage(error, '删除失败，请重试'))
+    }
+  }
+
   const editSongMetadata = async (): Promise<void> => {
     const selected = actionSong
     if (!selected) return
     try {
-      const detail = fixtureMode ? fixtureDetail(selected) : await window.bandbuddy.library.get(selected.id)
+      const detail = await window.bandbuddy.library.get(selected.id)
       if (!detail) { setToast('歌曲不存在或已被删除'); return }
       setMetadataSong(detail)
       setMetadataOpen(true)
@@ -998,7 +949,7 @@ export default function App(): React.JSX.Element {
     }
   }
 
-  useKeyboardShortcuts({ song, practice, selectedStem, seek, togglePlayback, restartPlayback, cycleLoop, patchPractice, patchTrack, setSelectedStem, enabled: view !== 'rehearsal' && view !== 'arsenal' && view !== 'woodshed' && view !== 'scores' && view !== 'realtime' && !globallyRecording })
+  useKeyboardShortcuts({ song, practice, selectedStem, seek, togglePlayback, restartPlayback, cycleLoop, patchPractice, patchTrack, setSelectedStem, enabled: (view === 'library' || view === 'practice') && !globallyRecording && !songLoading })
 
   const tasks = tasksQuery.data ?? []
   const activeTaskCount = tasks.filter((job) => !['completed', 'cancelled', 'failed', 'interrupted'].includes(job.status)).length
@@ -1020,19 +971,28 @@ export default function App(): React.JSX.Element {
     rehearsalReturn && rehearsalReturn.rehearsalId === rehearsalInitialId
   )
 
-  const changeView = async (next: 'library' | 'scores' | 'practice' | 'woodshed' | 'rehearsal' | 'arsenal' | 'realtime'): Promise<void> => {
-    if (next === view) return
+  const changeView = async (next: Room): Promise<void> => {
+    if (next === view || songLoading) return
+    cancelSongLoad()
     try {
-      if (view === 'realtime') await window.bandbuddy.realtimeSeparation.stop()
-      if (next === 'realtime' && !globallyRecording) { engine.current.pause(); await window.bandbuddy.nativeAudio?.pause() }
+      if (realtimeMounted && next !== 'arsenal' && next !== 'realtime') await window.bandbuddy.realtimeSeparation.stop()
+      if (next === 'realtime' && !realtimeMounted && !isRecordingLocked()) {
+        pauseAudioSession()
+        pausePractice()
+        setPlaying(false)
+        setCountInRemaining(0)
+        await window.bandbuddy.nativeAudio?.pause()
+      }
       void saveNow().catch(() => undefined)
       if (next !== 'rehearsal') setRehearsalReturn(null)
+      setRealtimeInArsenal(next === 'arsenal' && view === 'realtime')
       setView(next)
     } catch (error) { setToast(error instanceof Error ? error.message : String(error)) }
   }
 
   const returnFromPractice = async (): Promise<void> => {
-    await saveNow()
+    try { await saveNow() } catch { setToast('保存练习进度失败，请重试后返回'); return }
+    cancelSongLoad()
     if (rehearsalReturn) {
       setActiveRehearsalId(rehearsalReturn.rehearsalId)
       setView('rehearsal')
@@ -1042,12 +1002,12 @@ export default function App(): React.JSX.Element {
   }
 
   return <div className="app-shell">
-    <AiLauncher />
-    <GlobalMonitor visible={view !== 'arsenal'} onOpen={() => void changeView('arsenal')} />
+    <GlobalMonitor visible={view !== 'arsenal' && view !== 'realtime'} onOpen={() => void changeView('arsenal')} />
     <Header
-      onClose={() => { void saveNow().then(() => window.bandbuddy.window.close()).catch(() => setToast('练习设置保存失败，请重试后关闭')) }}
+      onClose={() => void closeWindow()}
       view={view}
       recording={globallyRecording}
+      locked={songLoading}
       onView={(next) => void changeView(next)}
       taskCount={activeTaskCount}
       onTasks={() => setTasksOpen(true)}
@@ -1055,25 +1015,19 @@ export default function App(): React.JSX.Element {
     />
     <EnvironmentStatus compact start onNotify={setToast} />
     <Suspense fallback={<main className="page"><p role="status">正在打开…</p></main>}>
-    {(visitedRooms.scores || view === 'scores') && <div className="kept-audio-page" style={{ display: view === 'scores' ? 'contents' : 'none' }} aria-hidden={view !== 'scores'} inert={view !== 'scores'}><ScoresPage active={view === 'scores'} outputDeviceId={settings?.audioOutputDeviceId} sourceSongId={scoreSourceSongId} range={scoreRange} onSourceHandled={() => { setScoreSourceSongId(null); setScoreRange(null) }}
-      onReturnRange={async (songId, a, b) => {
-        if (isRecordingLocked()) return
-        if (song?.id !== songId) await openSong(songId)
-        const current = usePlayerStore.getState()
-        if (current.song?.id !== songId || isRecordingLocked()) return
-        const start = Math.round(a * 1000), end = Math.min(current.song.durationMs, Math.round(b * 1000))
-        if (end - start < 100) { setToast('谱面选区超出原曲或不足 0.1 秒'); return }
-        pausePractice(); setPlaying(false); setView('practice')
-        patchPractice({ loopStartMs: start, loopEndMs: end, loopEnabled: true, selectedSegmentId: null, positionMs: start })
-        engine.current.seek(start); setCurrentMs(start)
-      }} onToast={setToast} /></div>}
-    {(visitedRooms.woodshed || view === 'woodshed') && <div className="kept-audio-page" style={{ display: view === 'woodshed' ? 'contents' : 'none' }} aria-hidden={view !== 'woodshed'} inert={view !== 'woodshed'}><WoodshedPage active={view === 'woodshed'} outputDeviceId={settings?.audioOutputDeviceId} onToast={setToast} /></div>}
-    {view === 'realtime' && <RealtimeSeparation recording={globallyRecording} runtimeReady={runtime?.status === 'ready'} onToast={setToast} />}
-    {view !== 'library' && audioSettingsQuery.isPending ? <main className="page" role="status"><p>正在检测音频设备…</p></main> : view === 'arsenal' ? <ArsenalPage onToast={setToast} /> : view === 'library' ? <LibraryPage
-      songs={songs} loading={songsQuery.isLoading} recentSongs={recentQuery.data?.items ?? []} recentTotal={recentQuery.data?.total ?? 0} recentOffset={recentOffset} onRecentPage={setRecentOffset} total={songsQuery.data?.total ?? 0} offset={offset} pageSize={50} onPage={setOffset} error={songsQuery.error ? toUserErrorMessage(songsQuery.error, '无法读取曲库，请重试') : undefined} onRetry={() => void songsQuery.refetch()} query={query} filter={filter} layout={layout}
-      onQuery={(value) => { setQuery(value); setOffset(0) }} onFilter={(value) => { setFilter(value); setOffset(0) }} onLayout={setLayout} onImport={() => setImportOpen(true)}
-      onOpen={(selected) => { setRehearsalReturn(null); void openSong(selected) }} onPlay={(selected) => { setRehearsalReturn(null); void openSong(selected, true) }}
-      onFavorite={(selected) => void window.bandbuddy.library.update({ id: selected.id, patch: { favorite: !selected.favorite } })}
+    {realtimeMounted && <RealtimeSeparation recording={globallyRecording} runtimeReady={runtime?.status === 'ready'} onToast={setToast}
+      background={view === 'arsenal'} />}
+    {songLoading ? <main className="page" role="status">正在载入音轨…</main> : (view === 'practice' || view === 'arsenal') && audioSettingsQuery.isPending ? <main className="page" role="status"><p>正在检测音频设备…</p></main> : view === 'arsenal' ? <ArsenalPage onToast={setToast} /> : view === 'library' ? <LibraryPage
+      songs={songs} loading={songsQuery.isLoading} recentSongs={recentQuery.data?.items ?? []} recentTotal={recentQuery.data?.total ?? 0} total={songsQuery.data?.total ?? 0} {...controls} error={songsQuery.error ? toUserErrorMessage(songsQuery.error, '无法读取曲库，请重试') : undefined} onRetry={() => void songsQuery.refetch()}
+      onImport={() => setImportOpen(true)}
+      onDropFiles={files => { setDroppedFiles(files); setImportOpen(true) }}
+      onOpen={(selected) => {
+        if (selected.status !== 'ready') { setTasksOpen(true); return }
+        setRehearsalReturn(null)
+        void openSong(selected)
+      }}
+      onPlay={(selected) => { setRehearsalReturn(null); void openSong(selected, true) }}
+      onFavorite={(selected) => void window.bandbuddy.library.update({ id: selected.id, patch: { favorite: !selected.favorite } }).catch(error => setToast(toUserErrorMessage(error, '收藏状态更新失败，请重试')))}
       onMenu={(selected) => { setActionSong(selected); setSongActionsOpen(true) }}
     /> : view === 'practice' ? (song && practice ? <PracticeRoom
       song={song} practice={practice} playing={playing} selectedStem={selectedStem}
@@ -1081,19 +1035,16 @@ export default function App(): React.JSX.Element {
       outputLatencyMs={engine.current.outputLatencySeconds * 1000}
       onTogglePlayback={() => void togglePlayback()} onRestart={restartPlayback} onCycleLoop={cycleLoop}
       recordingState={recordingState} locked={globallyRecording}
-      onVocalAction={action => void vocalAction(action)} vocalSplitStatus={tasksQuery.data?.find(job => job.songId === song.id && job.type === 'vocalSplit' && !['completed', 'failed', 'cancelled', 'interrupted'].includes(job.status))?.phase}
+      revealTakeId={revealTakeId} onTakeRevealed={() => setRevealTakeId(null)}
+      onVocalAction={vocalAction} vocalSplitStatus={tasksQuery.data?.find(job => job.songId === song.id && job.type === 'vocalSplit' && !['completed', 'failed', 'cancelled', 'interrupted'].includes(job.status))?.phase}
       onVocalSplit={enabled => void setVocalSplitMode(enabled)} vocalSplitPending={vocalSplitPending}
       guitarSplitPending={fixtureGuitarPreview === 'pending' || guitarSplitPending}
       guitarSplitReady={(fixtureGuitarPreview === 'ready' && !fixtureGuitarReadyDismissed) || guitarSplitReadySongId === song.id}
       onDismissGuitarSplitReady={() => { setFixtureGuitarReadyDismissed(true); setGuitarSplitReadySongId(null) }}
       backLabel={rehearsalReturn ? '返回排练房' : '返回曲库'}
-      onOpenScore={() => {
-        if (practice.loopStartMs === null || practice.loopEndMs === null || isRecordingLocked()) return
-        pausePractice(); setPlaying(false)
-        setScoreRange({ songId: song.id, a: practice.loopStartMs / 1000, b: practice.loopEndMs / 1000, rate: practice.playbackRate })
-        void changeView('scores')
-      }}
-      onBack={() => void returnFromPractice()} onSeek={seek} onPatch={patch => { if (allowAudioAction()) patchPractice(patch) }} onGuitarSplit={(enabled) => void setGuitarSplitMode(enabled)} onTrack={(stem, patch) => { if (allowAudioAction()) patchTrack(stem, patch) }}
+      onBack={() => void returnFromPractice()} onSeek={seek} onPatch={patch => {
+        if (Object.keys(patch).every(key => key === 'zoom' || key === 'scroll') || allowAudioAction()) patchPractice(patch)
+      }} onGuitarSplit={(enabled) => void setGuitarSplitMode(enabled)} onTrack={(stem, patch) => { if (allowAudioAction()) patchTrack(stem, patch) }}
       onSelected={setSelectedStem} onExport={() => setExportOpen(true)} onAddRecordingTrack={() => void createRecordingTrack()} onEdit={() => { setMetadataSong(song); setMetadataOpen(true) }}
       onMore={() => { setActionSong(song); setSongActionsOpen(true) }}
       onRecord={(recordingTrackId) => void startRecording(recordingTrackId)} onStopRecording={() => void stopRecording()} onCancelRecording={() => void cancelRecording()}
@@ -1115,7 +1066,8 @@ export default function App(): React.JSX.Element {
       onDeleteTake={(takeId) => void deleteTake(takeId)} onRecordingTrack={(recordingTrackId, patch) => void updateRecordingTrack(recordingTrackId, patch)}
       onUseTakePractice={(rate, pitchSemitones) => patchPractice({ playbackRate: rate, pitchSemitones })}
     /> : <NoSongPractice onLibrary={() => setView('library')} onImport={() => setImportOpen(true)} />) : null}
-    {(visitedRooms.rehearsal || view === 'rehearsal') && <div className="kept-audio-page" style={{ display: view === 'rehearsal' ? 'contents' : 'none' }} aria-hidden={view !== 'rehearsal'} inert={view !== 'rehearsal'}><RehearsalRoom active={view === 'rehearsal'}
+    {(rehearsalVisited || view === 'rehearsal') && <div className="kept-audio-page" style={{ display: view === 'rehearsal' ? 'contents' : 'none' }} aria-hidden={view !== 'rehearsal'} inert={view !== 'rehearsal'}><RehearsalRoom active={view === 'rehearsal'}
+      saveRef={rehearsalSave}
       settings={settings}
       initialRehearsalId={rehearsalInitialId}
       initialItemId={restoreRehearsalContext ? rehearsalReturn?.itemId : null}
@@ -1129,7 +1081,7 @@ export default function App(): React.JSX.Element {
       onToast={setToast}
     /></div>}
     </Suspense>
-    {view !== 'rehearsal' && view !== 'arsenal' && view !== 'woodshed' && view !== 'scores' && view !== 'realtime' && <PlayerBar preparing={playbackStarting} eqOpen={eqOpen} onOpenEq={() => setEqOpen(true)} outputLatencyMs={engine.current.outputLatencySeconds * 1000} recordingActive={recordingState.phase === 'recording'} songs={practiceSongsQuery.data ?? []} onSelectSong={(songId) => void openSong(songId)} practiceMode={view === 'practice'} countInRemaining={countInRemaining} locked={globallyRecording} onToggle={() => void togglePlayback()} onSeek={seek} onRestart={restartPlayback} onCycleLoop={cycleLoop} onPractice={() => {
+    {song && (view === 'library' || view === 'practice') && !songLoading && <PlayerBar preparing={playbackStarting} eqOpen={eqOpen} onOpenEq={() => setEqOpen(true)} outputLatencyMs={engine.current.outputLatencySeconds * 1000} recordingActive={recordingState.phase === 'recording'} songs={practiceSongsQuery.data} onQueueOpenChange={setQueueOpen} queueLoading={practiceSongsQuery.isFetching && !practiceSongsQuery.data} queueError={practiceSongsQuery.error ? '读取歌曲列表失败，请重新打开列表' : undefined} onSelectSong={(songId) => void openSong(songId)} practiceMode={view === 'practice'} countInRemaining={countInRemaining} locked={globallyRecording} onToggle={() => void togglePlayback()} onSeek={seek} onRestart={restartPlayback} onCycleLoop={cycleLoop} onPractice={() => {
       if (!song) return
       setRehearsalReturn(null)
       setView('practice')
@@ -1143,9 +1095,18 @@ export default function App(): React.JSX.Element {
     <BackgroundRecording view={view} onReturn={owner => void changeView(owner)} />
     <BackgroundTransport view={view} onReturn={owner => void changeView(owner)} />
     <Suspense fallback={null}>
-    {importOpen && <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={(songId) => { setTasksOpen(true); void client.invalidateQueries({ queryKey: ['songs'] }); setToast(`歌曲已加入曲库 · ${songId.slice(0, 8)}`) }} onOpenDuplicate={(songId) => void openSong(songId)} onNeedsRuntime={() => { if (runtime?.status !== 'ready') setTasksOpen(true) }} />}
-    {tasksOpen && <TasksDrawer open={tasksOpen} onOpenChange={setTasksOpen} jobs={tasks} onRefresh={() => void tasksQuery.refetch()} />}
+    {importOpen && <ImportDialog nativeSix={runtime?.nativeSix} open={importOpen} droppedFiles={droppedFiles} onOpenChange={open => { setImportOpen(open); if (!open) setDroppedFiles(undefined) }} onImported={() => { setTasksOpen(true); void client.invalidateQueries({ queryKey: ['songs'] }) }} onOpenDuplicate={(songId) => void openSong(songId)} onNeedsRuntime={() => void runtimeQuery.refetch()} />}
+    {tasksOpen && <TasksDrawer onOpenChange={setTasksOpen} onOpenSettings={() => {
+      setTasksOpen(false)
+      setEnvironmentSettingsCategory('separation')
+      setSettingsOpen(true)
+    }} />}
     {appearanceOpen && <AppearanceDialog open={appearanceOpen} onOpenChange={setAppearanceOpen} />}
+    {settingsOpen && (!runtime || !settings) && <SettingsLoading
+      failed={(!runtime && runtimeQuery.isError) || (!settings && settingsQuery.isError)}
+      onRetry={() => { if (!runtime) void runtimeQuery.refetch(); if (!settings) void settingsQuery.refetch() }}
+      onClose={() => { setSettingsOpen(false); setEnvironmentSettingsCategory(undefined) }}
+    />}
     {settingsOpen && runtime && settings && <SettingsDrawer initialCategory={environmentSettingsCategory === 'storage' ? 'general' : environmentSettingsCategory} recordingBusy={globallyRecording || rehearsalRecordingLocked} open={settingsOpen} onOpenChange={open => { setSettingsOpen(open); if (!open) setEnvironmentSettingsCategory(undefined) }} runtime={runtime} settings={settings} onSaved={(saved: AppSettings) => {
       client.setQueryData(['settings'], saved)
       if (client.getQueryData(['audio-settings'])) client.setQueryData(['audio-settings'], saved)
@@ -1155,16 +1116,16 @@ export default function App(): React.JSX.Element {
     }} onRefresh={() => { void runtimeQuery.refetch(); void tasksQuery.refetch() }} />}
     {exportOpen && song && practice && <ExportDialog open={exportOpen} onOpenChange={setExportOpen} song={song} practice={practice} onBeforeStart={saveNow} />}
     {metadataOpen && metadataSong && <MetadataDialog open={metadataOpen} onOpenChange={(open) => { setMetadataOpen(open); if (!open) setMetadataSong(null) }} song={metadataSong} onSaved={(updated) => { if (song?.id === updated.id) void replaceCurrentSong(updated); setMetadataSong(updated); void client.invalidateQueries({ queryKey: ['songs'] }) }} />}
-    {songActionsOpen && <SongActionsDialog open={songActionsOpen} onOpenChange={setSongActionsOpen} song={actionSong}
-      onTranscribe={() => { if (actionSong) { setScoreSourceSongId(actionSong.id); void changeView('scores') } }}
+    {songActionsOpen && <SongActionsDialog nativeSix={runtime?.nativeSix} open={songActionsOpen} onOpenChange={setSongActionsOpen} song={actionSong}
       onOpen={() => { if (actionSong) void openSong(actionSong) }}
       onEditMetadata={() => void editSongMetadata()}
       onImportLyrics={() => void importLyrics()}
-      onReveal={() => { if (actionSong) void window.bandbuddy.library.openLocation(actionSong.id) }}
-      onReseparate={() => { if (!actionSong) return; void window.bandbuddy.library.reSeparate(actionSong.id).then(() => { setTasksOpen(true); if (runtime?.status !== 'ready') setSettingsOpen(true) }).catch((error) => setToast(toUserErrorMessage(error, '无法重新分轨，请重试'))) }}
-      onDelete={() => { if (!actionSong || !allowAudioAction()) return; const deleting = actionSong; if (song?.id === deleting.id) { engine.current.unload(); unloadSong(); setView('library') } void window.bandbuddy.library.delete(deleting.id).then(() => { setActionSong(null); void client.invalidateQueries({ queryKey: ['songs'] }) }).catch((error) => setToast(toUserErrorMessage(error, '删除失败，请重试'))) }} />}
+      onReveal={() => { if (actionSong) void window.bandbuddy.library.openLocation(actionSong.id).catch(error => setToast(toUserErrorMessage(error, '无法打开歌曲文件夹'))) }}
+      onReseparate={(mode) => { if (!actionSong) return; void window.bandbuddy.library.reSeparate(actionSong.id, mode).then(() => { setTasksOpen(true) }).catch((error) => setToast(toUserErrorMessage(error, '无法重新分轨，请重试'))) }}
+      onDelete={() => { if (actionSong) void deleteSong(actionSong) }} />}
     </Suspense>
-    {toast && <button className="toast" onClick={() => setToast('')}><AlertTriangle size={16} />{toast}<span>×</span></button>}
+    {song && <PracticeSaveWarning persistence={practicePersistence} songId={song.id} />}
+    {toast && <button className="toast" aria-live="polite" onClick={() => setToast('')}>{toast.startsWith('录音已保存 · ') ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}{toast}<span>×</span></button>}
   </div>
 }
 
@@ -1189,15 +1150,16 @@ function useKeyboardShortcuts({
 }): void {
   useEffect(() => {
     const listener = (event: KeyboardEvent): void => {
-      if (!enabled || !song || !practice || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      if (!enabled || !song || !practice || event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
       const target = event.target instanceof HTMLElement ? event.target : null
       if (target?.matches('input, textarea, select, button, [contenteditable="true"]') || target?.closest('[data-dialog-open="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="combobox"], [role="listbox"]')) return
       const currentMs = usePlayerStore.getState().currentMs
       const selected = practice.tracks.find((track) => track.stemType === selectedStem)
       const stemOrder = normalizeTrackOrder(practice.trackOrder, song.recordingTracks.map((track) => track.id))
         .map(getStemTypeFromTrackOrderKey)
-        .filter((stemType): stemType is StemType => stemType !== null && (song.sourceFormat === 'existing-stems' ? song.stems.some((stem) => stem.type === stemType) : isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled)))
+        .filter((stemType): stemType is StemType => stemType !== null && song.stems.some((stem) => stem.type === stemType) && (song.sourceFormat === 'existing-stems' || isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled)))
       const index = stemOrder.indexOf(selectedStem)
+      if (event.repeat && !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', '+', '=', '-'].includes(event.key)) return
       if (event.code === 'Space') { event.preventDefault(); void togglePlayback() }
       else if (event.key === 'Home') { event.preventDefault(); restartPlayback() }
       else if (event.key === 'ArrowLeft') { event.preventDefault(); seek(currentMs - (event.shiftKey ? 1000 : 5000)) }
@@ -1207,7 +1169,11 @@ function useKeyboardShortcuts({
       else if (event.key.toLowerCase() === 'a' && !event.repeat) patchPractice({ loopStartMs: currentMs, loopEndMs: null, loopEnabled: false })
       else if (event.key.toLowerCase() === 'b' && practice.loopStartMs !== null && !practice.loopEnabled && !event.repeat) cycleLoop()
       else if (event.key.toLowerCase() === 'l' && !event.repeat) cycleLoop()
-      else if (event.key.toLowerCase() === 'm' && selected) patchTrack(selectedStem, silenceToggle(selected))
+      else if (event.key.toLowerCase() === 'm' && selected) {
+        const patch = mixerMutePatch(selected, practiceMix(song, practice).solo)
+        if (patch.solo) patchPractice({ tracks: practice.tracks.map(track => track === selected ? { ...track, ...patch } : track) })
+        else patchTrack(selectedStem, patch)
+      }
       else if (event.key.toLowerCase() === 's' && selected) patchTrack(selectedStem, { solo: !selected.solo })
       else if ((event.key === '+' || event.key === '=') && selected) patchTrack(selectedStem, { gainDb: clamp(selected.gainDb + 1, -60, 6) })
       else if (event.key === '-' && selected) patchTrack(selectedStem, { gainDb: clamp(selected.gainDb - 1, -60, 6) })

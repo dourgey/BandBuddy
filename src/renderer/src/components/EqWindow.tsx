@@ -34,6 +34,7 @@ export function EqWindow({ engine, persistence, locked, onCommit, onClose }: {
   engine: MultiTrackAudioEngine; persistence: PracticePersistence; locked: boolean; onCommit(): Promise<void>; onClose(): void
 }): React.JSX.Element | null {
   const eq = usePlayerStore(state => state.practice?.eq)
+  const native = engine.usesNativeTransport
   const song = usePlayerStore(state => state.song)
   const patchPractice = usePlayerStore(state => state.patchPractice)
   const [selectedId, setSelectedId] = useState<string | null>(eq?.nodes[0]?.id ?? null)
@@ -154,7 +155,7 @@ export function EqWindow({ engine, persistence, locked, onCommit, onClose }: {
     </div>
     <div className={`song-eq-graph ${eq.enabled ? '' : 'is-bypassed'}`}>
       <canvas ref={canvas} width={WIDTH} height={HEIGHT} aria-hidden="true" />
-      <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role={eq.mode === 'parametric' ? 'group' : 'img'} aria-label="EQ 响应曲线与实时频谱" onPointerMove={event => {
+      <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role={eq.mode === 'parametric' ? 'group' : 'img'} aria-label={native ? 'EQ 响应曲线' : 'EQ 响应曲线与实时频谱'} onPointerMove={event => {
         if (drag.current) editNode(drag.current, point(event, event.currentTarget))
       }} onPointerUp={() => { if (drag.current) { drag.current = null; commit() } }} onPointerCancel={() => { drag.current = null; commit() }} onDoubleClick={event => {
         if (eq.mode !== 'parametric' || eq.nodes.length >= EQ_MAX_NODES || locked) return
@@ -179,7 +180,7 @@ export function EqWindow({ engine, persistence, locked, onCommit, onClose }: {
           <circle className="eq-node-hit" r={17} /><circle className="eq-node-dot" r={8} /><text y={-16} textAnchor="middle">{index + 1}</text>
         </g>)}
       </svg>
-      <div className="song-eq-legend"><span>实时频谱</span><span>EQ 响应</span><small>dB / Hz</small></div>
+      <div className="song-eq-legend">{native ? <small>原生引擎仅显示响应曲线</small> : <span>实时频谱</span>}<span>EQ 响应</span><small>dB / Hz</small></div>
     </div>
     <fieldset disabled={locked} className="song-eq-controls">
       {eq.mode === 'graphic' ? <div className="song-eq-bands">{EQ_FREQUENCIES.map((frequency, index) => <div key={frequency} className="song-eq-band" data-eq-band={index}>

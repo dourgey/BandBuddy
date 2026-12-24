@@ -1,6 +1,8 @@
 import type { Appearance } from './appearance.js'
 import { createDefaultSongEq } from './equalizer.js'
 import type { TrackEffects, EffectChainSnapshot } from './arsenal.js'
+export const FOUR_STEM_ORDER = ['vocals', 'drums', 'bass', 'other'] as const
+export type SeparationMode = 'auto' | 'subroformer' | 'onnx'
 export const LEGACY_STEM_ORDER = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'] as const
 export const GUITAR_SPLIT_STEMS = ['acoustic_guitar', 'lead_guitar', 'rhythm_guitar'] as const
 export const VOCAL_SPLIT_STEMS = ['lead_vocals', 'backing_vocals'] as const
@@ -299,6 +301,20 @@ export function moveTrackOrder(
   return next
 }
 
+export interface SavedLoop {
+  id: string
+  name: string
+  startMs: number
+  endMs: number
+  playbackRate: number
+}
+
+export type MixLevels = Pick<TrackState, 'muted' | 'solo' | 'gainDb'>
+export interface MixSnapshot {
+  stems: (MixLevels & { stemType: StemType })[]
+  recordings: (MixLevels & { id: string })[]
+}
+
 export type ListenMode = 'mix' | 'solo' | 'guide' | 'backing'
 
 export interface PracticeSegment {
@@ -325,6 +341,8 @@ export interface SeparationVersion {
 }
 
 export interface PracticeState {
+  savedLoops?: SavedLoop[]
+  mixBeforeShortcut?: MixSnapshot
   segments?: PracticeSegment[]
   selectedSegmentId?: string | null
   listen?: ListenMode
@@ -504,6 +522,8 @@ export interface RecordingTrackState {
 
 export interface RecordingDeviceInfo {
   id: string
+  /** Native render/capture identity, shared with the realtime device picker. */
+  endpointId?: string
   backend: Exclude<AudioBackend, 'auto'>
   name: string
   inputChannels: number
@@ -563,6 +583,8 @@ export interface RecordingStartRequest {
 }
 
 export interface JobRecord {
+  /** Present only on records prepared for the local task drawer. */
+  songTitle?: string
   scoreProjectId?: string | null
   id: string
   songId: string | null
@@ -584,6 +606,7 @@ export interface GpuInfo {
 }
 
 export interface RuntimeInfo {
+  nativeSix?: boolean
   checks?: import('./environment.js').EnvironmentCheck[]
   issue?: import('./environment.js').EnvironmentIssue | null
   warnings?: import('./environment.js').EnvironmentIssue[]
@@ -688,6 +711,7 @@ export interface LanStatus {
 }
 
 export interface ImportSourceOptions {
+  separationMode?: SeparationMode
   filePath?: string
   title?: string
   artist?: string
@@ -831,6 +855,8 @@ export function dbToGain(db: number): number {
   if (!Number.isFinite(db) || db <= SILENT_GAIN_DB) return 0
   return 10 ** (db / 20)
 }
+
+export type PlaybackSong = Pick<SongSummary, 'id' | 'title' | 'artist' | 'status' | 'durationMs' | 'artworkUrl' | 'phase' | 'updatedAt' | 'lastPracticedAt'>
 
 export interface LibraryPageInput {
   query?: string

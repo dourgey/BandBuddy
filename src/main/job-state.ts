@@ -1,6 +1,8 @@
 import type { JobStatus } from '@shared/domain.js'
 import { evidenceText, primaryErrorCode } from './diagnostic-errors.js'
 
+export const finishedStatuses: readonly JobStatus[] = ['completed', 'failed', 'cancelled', 'interrupted']
+
 const transitions: Record<JobStatus, readonly JobStatus[]> = {
   queued: ['blockedRuntime', 'preparing', 'postprocessing', 'cancelled', 'failed'],
   blockedRuntime: ['queued', 'cancelled'],

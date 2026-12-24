@@ -12,8 +12,6 @@ asar: true
 asarUnpack:
   - node_modules/better-sqlite3/**/*
 extraResources:
-  - from: resources/score-runtime
-    to: score-runtime
   - from: resources/beat-this
     to: beat-this
   - from: resources/system-helper
@@ -44,9 +42,7 @@ extraResources:
       - "*.py"
       - "subroformer/**/*"
       - "!**/__pycache__/**"
-      - "muscriptor/**/*.py"
-      - "muscriptor/LICENSE"
-      - "muscriptor/PROVENANCE.json"
+      - "!score_worker.py"
   - from: python/guitar_separator_hq
     to: worker/guitar_separator_hq
     filter:
@@ -62,6 +58,9 @@ extraResources:
   - from: THIRD_PARTY_NOTICES.md
     to: THIRD_PARTY_NOTICES.md
 win:
+  extraResources:
+    - from: resources/separation/win32-x64
+      to: separation/win32-x64
   icon: build/icon.ico
   executableName: BandBuddy
   signExts:
@@ -91,6 +90,9 @@ nsis:
   createStartMenuShortcut: true
   deleteAppDataOnUninstall: false
 portable:
+  # Use NSIS's per-file zlib path. Avoid staging and LZMA-expanding a second
+  # nested archive on every launch of the single-file portable app.
+  useZip: true
   artifactName: "BandBuddy-${version}-${arch}-portable.${ext}"
 mac:
   icon: build/icon.png

@@ -61,7 +61,9 @@ async function recoverRestart(partial: string, artifact: Artifact): Promise<void
 
 /** Streaming, resumable, hash-bound downloads. An HTTP success is never readiness. */
 export class ArtifactDownloader {
-  private readonly pending = new Map<string, Promise<string>>()
+  // Each runtime service owns its network policy, but they may request the
+  // same checkpoint. Only one writer may touch a destination and its .part.
+  private static readonly pending = new Map<string, { work: Promise<string>; signal: AbortSignal; identity: string }>()
   private readonly attempts: DownloadAttempt[] = []
   diagnostics(): DownloadAttempt[] { return structuredClone(this.attempts) }
   private record(artifact: Artifact, url: string, attempt: number, result: string, error?: unknown, elapsedMs?: number): void {
@@ -71,11 +73,31 @@ export class ArtifactDownloader {
     if (this.attempts.length > 300) this.attempts.shift()
   }
   constructor(private readonly fetcher: Fetcher, private readonly timing = { connect: 10_000, idle: 60_000 }) {}
-  download(artifact: Artifact, destination: string, signal: AbortSignal, progress?: (value: DownloadProgress) => void): Promise<string> {
-    const previous = this.pending.get(destination)
-    if (previous) return previous
-    const work = this.perform(artifact, destination, signal, progress).finally(() => this.pending.delete(destination))
-    this.pending.set(destination, work)
+  async download(artifact: Artifact, destination: string, signal: AbortSignal, progress?: (value: DownloadProgress) => void): Promise<string> {
+    signal.throwIfAborted()
+    const key = path.resolve(destination)
+    const identity = JSON.stringify([artifact.sha256, artifact.size ?? null])
+    const previous = ArtifactDownloader.pending.get(key)
+    if (previous) {
+      if (previous.identity !== identity) throw new Error('ARTIFACT_DESTINATION_CONFLICT')
+      let abort!: () => void
+      const stopped = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason)
+        signal.addEventListener('abort', abort, { once: true })
+      })
+      try {
+        await Promise.race([previous.work, stopped])
+        signal.throwIfAborted()
+        return destination
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!previous.signal.aborted) throw error
+        // The owner was cancelled. Resume its verified prefix for this caller.
+        return this.download(artifact, destination, signal, progress)
+      } finally { signal.removeEventListener('abort', abort) }
+    }
+    const work = this.perform(artifact, destination, signal, progress).finally(() => ArtifactDownloader.pending.delete(key))
+    ArtifactDownloader.pending.set(key, { work, signal, identity })
     return work
   }
   private async perform(artifact: Artifact, destination: string, signal: AbortSignal, progress?: (value: DownloadProgress) => void): Promise<string> {
@@ -95,14 +117,22 @@ export class ArtifactDownloader {
         await rm(partial, { force: true }); await rm(partial + '.restart', { force: true }); await writeFile(metadata, identity)
       }
       let last: unknown = new Error('DOWNLOAD_FAILED')
-      for (const url of [...new Set(artifact.urls)]) for (let attempt = 1; attempt <= 2; attempt++) {
+      const sources = [...new Set(artifact.urls)].map(url => ({ url, attempt: 1, ready: 0 }))
+      const mirroredModel = sources.length > 1 && /\.(?:ckpt|th|onnx|gguf|safetensors)$/i.test(artifact.filename)
+      while (sources.length) {
+        const { url, attempt, ready } = sources.shift()!
         signal.throwIfAborted()
+        const wait = ready - Date.now()
+        if (wait > 0) await delay(wait, undefined, { signal })
         const started = Date.now()
         try {
           await recoverRestart(partial, artifact)
-          if (!await artifactValid(partial, artifact)) await this.transfer(artifact, url, partial, signal, attempt, progress)
           if (!await artifactValid(partial, artifact)) {
-            await rm(partial, { force: true }); throw new Error(`ARTIFACT_HASH_MISMATCH:${artifact.id}`)
+            const quickSwitch = mirroredModel && attempt === 1
+            await this.transfer(artifact, url, partial, signal, attempt, quickSwitch, progress)
+            if (!await artifactValid(partial, artifact)) {
+              await rm(partial, { force: true }); throw new Error(`ARTIFACT_HASH_MISMATCH:${artifact.id}`)
+            }
           }
           await rename(partial, destination)
           await rm(metadata, { force: true })
@@ -113,19 +143,27 @@ export class ArtifactDownloader {
           this.record(artifact, url, attempt, signal.aborted ? 'paused' : String(error), error, Date.now() - started)
           signal.throwIfAborted(); last = error
           if (/ENOSPC|EACCES|EPERM|EROFS/.test(String(error))) throw error
-          if (!downloadRetryable(error)) break
-          if (attempt < 2) await delay(downloadRetryDelay(error), undefined, { signal })
+          if (attempt >= 2 || !downloadRetryable(error)) continue
+          const retry = { url, attempt: 2, ready: Date.now() + downloadRetryDelay(error) }
+          // A 429 or timeout on a large checkpoint must not block an available
+          // upstream. Respect each host's Retry-After if both sources fail.
+          if (mirroredModel) {
+            sources.push(retry)
+            sources.sort((a, b) => a.ready - b.ready)
+          } else sources.unshift(retry)
         }
       }
       throw new DiagnosticError(errorEvidence(last).code, errorEvidence(last).message, { component: artifact.id, artifactSha256: artifact.sha256, attempts: this.attempts.filter(item => item.id === artifact.id).slice(-12) }, last)
     } finally { release() }
   }
-  private async transfer(artifact: Artifact, url: string, partial: string, signal: AbortSignal, attempt: number, progress?: (value: DownloadProgress) => void): Promise<void> {
+  private async transfer(artifact: Artifact, url: string, partial: string, signal: AbortSignal, attempt: number, quickSwitch: boolean, progress?: (value: DownloadProgress) => void): Promise<void> {
     const controller = new AbortController()
     const abort = (): void => controller.abort(signal.reason)
     signal.addEventListener('abort', abort, { once: true })
-    let timer = setTimeout(() => controller.abort(new Error('DOWNLOAD_CONNECT_TIMEOUT')), this.timing.connect)
-    const armIdle = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(new Error('DOWNLOAD_IDLE_TIMEOUT')), this.timing.idle) }
+    const connect = quickSwitch ? Math.min(this.timing.connect, 5_000) : this.timing.connect
+    const idle = quickSwitch ? Math.min(this.timing.idle, 15_000) : this.timing.idle
+    let timer = setTimeout(() => controller.abort(new Error('DOWNLOAD_CONNECT_TIMEOUT')), connect)
+    const armIdle = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(new Error('DOWNLOAD_IDLE_TIMEOUT')), idle) }
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     let handle: Awaited<ReturnType<typeof open>> | undefined
     try {

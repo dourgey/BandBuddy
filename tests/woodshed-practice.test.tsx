@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WoodshedPage from '../src/renderer/src/pages/WoodshedPage.js'
 import { PracticeDetail } from '../src/renderer/src/woodshed/Practice.js'
+import { WoodshedActive } from '../src/renderer/src/woodshed/activity.js'
+import { pauseAudioSession } from '../src/renderer/src/audio-session.js'
 import { PRACTICE_EXERCISES, exerciseForKnowledge, practiceFrame, practiceScore, practiceTuning } from '../src/renderer/src/woodshed/practice-curriculum.js'
 import { LEARNING_SYSTEMS } from '../src/renderer/src/woodshed/knowledge.js'
 import type { MusicEvent } from '../src/renderer/src/woodshed/types.js'
@@ -211,6 +213,50 @@ describe('practice transport and navigation', () => {
       expect(document.querySelector('details')!.open).toBe(false)
       fireEvent.click(within(screen.getByRole('navigation', { name: '页面路径' })).getByRole('button', { name: '练功房', exact: true }))
     }
+  })
+  it('does not draw hidden practice frames and restores the live beat without restarting audio', async () => {
+    const renderPractice = (visible: boolean) => <WoodshedActive.Provider value={visible}>
+      <PracticeDetail exercise={exercise('guitar-four-fingers')} outputDeviceId="" onError={vi.fn()} />
+    </WoodshedActive.Provider>
+    const view = render(renderPractice(true))
+    fireEvent.change(screen.getByLabelText('节拍器速度'), { target: { value: '120' } })
+    await start(); await tick(100)
+    expect(active()).toEqual(['1:5'])
+    view.rerender(renderPractice(false))
+    const frames = vi.spyOn(window, 'requestAnimationFrame')
+    const previous = sounds.length
+    await tick(1500)
+    expect(sounds.length).toBeGreaterThan(previous)
+    expect(frames).not.toHaveBeenCalled()
+    expect(active()).toEqual(['1:5'])
+    view.rerender(renderPractice(true))
+    expect(active()).toEqual(['1:8'])
+    expect(screen.getByLabelText('练习计时').textContent).toBe('00:01')
+    view.rerender(renderPractice(false))
+    act(() => pauseAudioSession())
+    view.rerender(renderPractice(true))
+    expect(screen.getByRole('button', { name: '开始' })).toBeTruthy()
+    expect(active()).toEqual([])
+  })
+  it('leaves Space and T to the current room when the mechanical metronome is hidden', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: false }))
+    const toast = vi.fn()
+    const view = render(<WoodshedPage active onToast={toast} />)
+    fireEvent.click(screen.getByRole('button', { name: '工具箱' }))
+    fireEvent.click(screen.getByRole('button', { name: '节拍器' }))
+    await act(async () => { await vi.dynamicImportSettled() })
+    await start(); await tick(100)
+    view.rerender(<WoodshedPage active={false} onToast={toast} />)
+    const frames = vi.spyOn(window, 'requestAnimationFrame')
+    expect(fireEvent.keyDown(document.body, { code: 'Space' })).toBe(true)
+    expect(fireEvent.keyDown(document.body, { code: 'KeyT' })).toBe(true)
+    const previous = sounds.length
+    await tick(1000)
+    expect(sounds.length).toBeGreaterThan(previous)
+    expect(frames).not.toHaveBeenCalled()
+    view.rerender(<WoodshedPage active onToast={toast} />)
+    expect(fireEvent.keyDown(document.body, { code: 'Space' })).toBe(false)
+    expect(screen.getByRole('button', { name: '开始' })).toBeTruthy()
   })
   it('starts clicks, highlights and timer together; stop clears highlight and freezes time', async () => {
     render(<PracticeDetail exercise={exercise('guitar-four-fingers')} outputDeviceId="" onError={vi.fn()} />)

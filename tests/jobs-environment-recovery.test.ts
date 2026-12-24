@@ -12,12 +12,32 @@ async function setup(repaired = true, repairedDevice = 'cpu', failureCode = 3221
   let device = 'cuda'
   const runWorker = vi.fn().mockResolvedValueOnce({ code: failureCode, error: `PROCESS_EXIT:${failureCode}`, result: {} }).mockResolvedValue({ code: 0, error: null, result: { files: {} } })
   const recoverWorker = vi.fn(async () => { device = repairedDevice; return repaired })
-  const database = { setJobState: vi.fn(), updateJobPayload: vi.fn() }
+  const database = { setJobState: vi.fn(), updateJobPayload: vi.fn(), getJob: vi.fn() }
   const scheduler = new JobScheduler({} as never, database as never, { onChange: vi.fn(), getInfo: () => ({ selectedDevice: device }), runWorker, recoverWorker } as never, {} as never, {} as never, vi.fn(), vi.fn())
   const run = (retries = 0) => (scheduler as unknown as { runStemWorker(...args: unknown[]): Promise<unknown> }).runStemWorker('job', { sourceRelPath: 'input.wav', guitarQuality: 'high', environmentRepairs: retries }, 'separate-guitar', 'input.wav', path.join(root, 'worker'), 'models', .1, '正在分轨', new AbortController().signal)
-  return { run, runWorker, recoverWorker, database }
+  const base = (fallback: () => Promise<unknown>, signal = new AbortController().signal) =>
+    (scheduler as unknown as { runStemWorker(...args: unknown[]): Promise<unknown> }).runStemWorker('job',
+      { sourceRelPath: 'input.wav' }, 'separate-demucs', 'input.wav', path.join(root, 'worker'), 'models', .1, '正在分轨', signal, fallback)
+  return { run, base, runWorker, recoverWorker, database }
 }
 describe('task-preserving environment recovery', () => {
+  it('falls back to bundled six on a broken Python environment without reinstalling or rerunning Python', async () => {
+    const f = await setup()
+    const fallback = vi.fn(async () => ({ selected: 'cpu' }))
+    expect(await f.base(fallback)).toEqual({ selected: 'cpu' })
+    expect(fallback).toHaveBeenCalledOnce()
+    expect(f.runWorker).toHaveBeenCalledOnce()
+    expect(f.recoverWorker).not.toHaveBeenCalled()
+  })
+  it('does not turn cancellation or storage failures into native retries', async () => {
+    const f = await setup()
+    const fallback = vi.fn()
+    await expect(f.base(fallback, AbortSignal.abort())).rejects.toThrow()
+    f.runWorker.mockReset().mockResolvedValue({ code: 1, result: {}, error: 'ENOSPC' })
+    await expect(f.base(fallback)).rejects.toThrow('ENOSPC')
+    expect(fallback).not.toHaveBeenCalled()
+    expect(f.recoverWorker).not.toHaveBeenCalled()
+  })
   it('keeps structured recovery errors blocked without cleaning the original task input', async () => {
     const database = { setJobState: vi.fn(), getJob: vi.fn(() => ({ status: 'separating' })) }
     const scheduler = new JobScheduler({} as never, database as never, { onChange: vi.fn() } as never, {} as never, {} as never, vi.fn(), vi.fn())

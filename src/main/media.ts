@@ -3,7 +3,7 @@ import { createReadStream, existsSync, mkdirSync } from 'node:fs'
 import { rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { app, protocol } from 'electron'
+import { protocol } from 'electron'
 import { type BpmDetectionResult, type MediaCapabilities, type MusicalKeyAnalysis, type StemStorageFormat, type StemType } from '@shared/domain.js'
 import { SOURCE_MEDIA_EXTENSIONS } from '@shared/media-formats.js'
 import type { BpmAnalysis } from './bpm-detection.js'
@@ -21,7 +21,6 @@ import { decodeNcmFile } from './ncm.js'
 import { currentToolTarget, toolFile } from './platform-tools.js'
 import { isTrustedMacBundleAsync } from './macos-bundle-integrity.js'
 import { isTrustedWindowsTool } from './windows-tool-integrity.js'
-import AdmZip from 'adm-zip'
 import { chmod, mkdir, rm } from 'node:fs/promises'
 import { RuntimeNetwork } from './runtime-network.js'
 import { artifactValid, type DownloadAttempt } from './artifact-download.js'
@@ -140,6 +139,8 @@ export class MediaService {
         try {
           if (source.format === 'raw') await writeFile(temporary, await (await import('node:fs/promises')).readFile(archive))
           else if (source.format === 'zip') {
+            const { default: AdmZip } = await import('adm-zip')
+            signal.throwIfAborted()
             const entry = new AdmZip(archive).getEntries().find(entry => !entry.isDirectory && (entry.entryName.endsWith(file.entrySuffix ?? '\0') || entry.entryName === file.fallbackEntry))
             if (!entry) throw new Error('TOOL_ARCHIVE_INVALID')
             await writeFile(temporary, entry.getData())
@@ -550,15 +551,6 @@ export class MediaService {
   }
 
   resolveProtocolPath(url: URL): string | null {
-    if (url.hostname === 'drum') {
-      const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
-      if (!parts.length || parts.some((part) => !/^[a-z0-9][a-z0-9_.-]*$/i.test(part) || part === '..')) return null
-      const root = app.isPackaged
-        ? path.join(app.getAppPath(), 'out', 'renderer', 'woodshed', 'drums')
-        : path.resolve('src', 'renderer', 'public', 'woodshed', 'drums')
-      const file = path.resolve(root, ...parts)
-      return file.startsWith(`${root}${path.sep}`) ? file : null
-    }
     if (url.hostname === 'rehearsal') {
       const [rehearsalId, kind, assetId] = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
       if (!rehearsalId || !assetId || !/^[0-9a-f-]{36}$/i.test(rehearsalId) || !/^[0-9a-f-]{36}$/i.test(assetId)) return null

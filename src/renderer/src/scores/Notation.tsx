@@ -6,7 +6,9 @@ import type { ScoreAnchor } from '../woodshed/musicxml.js'
 
 export function ScoreNotation({ project, trackIds, tab, bar, position, onSeek }: { project: ScoreProject; trackIds: string[]; tab: boolean; bar: number; position: number; onSeek(time: number): void }): React.JSX.Element {
   const host = useRef<HTMLDivElement>(null)
-  const result = useQuery({ queryKey: ['score-notation', project.id, project.activeRun, trackIds.join(','), tab, bar], queryFn: () => window.bandbuddy.scores.notation(project.id, trackIds, tab, bar), staleTime: Infinity, retry: false, networkMode: 'always' })
+  const scores = window.bandbuddy.scores
+  if (!scores) throw new Error('Score service unavailable')
+  const result = useQuery({ queryKey: ['score-notation', project.id, project.activeRun, trackIds.join(','), tab, bar], queryFn: () => scores.notation(project.id, trackIds, tab, bar), staleTime: Infinity, retry: false, networkMode: 'always' })
   const noteMap = useMemo(() => new Map(project.data?.tracks.flatMap(t => t.notes.map(n => [n.id, n] as const))), [project.data])
   const anchors = useMemo((): ScoreAnchor[] => {
     if (!result.data) return []

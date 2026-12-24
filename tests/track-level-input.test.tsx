@@ -152,9 +152,7 @@ describe('mute button against the silence floor', () => {
       }
     }
   }
-  const muteButton = () => [...document.querySelectorAll('.track-row')]
-    .find((row) => (row.textContent || '').includes('Vocal'))!
-    .querySelector('.ms-buttons button') as HTMLButtonElement
+  const muteButton = () => screen.getByRole('button', { name: '人声静音' })
 
   it('lights up while the level sits on the floor', () => {
     render(<PracticeRoom {...practiceRoomProps(flooredSong())} />)

@@ -9,6 +9,9 @@ import type { DiagnosticReport } from '../packages/shared/src/environment.js'
 import { AI_INTENT_PROMPT, BANGBANG_PERSONA, aiGuideContext, parseAiIntent, prepareAiAnswer } from '../src/main/ai-assistant.js'
 import { AiInformationReader, type AiInformationSources } from '../src/main/ai-information.js'
 import { guardAiReply, redactAiSecrets } from '../src/main/ai-security.js'
+import guide from '../resources/ai-assistant-guide.json' with { type: 'json' }
+import { rooms } from '../src/renderer/src/navigation.js'
+import { STEM_ORDER } from '../packages/shared/src/domain.js'
 
 const roots: string[] = []
 const config = { settings: { ...DEFAULT_AI_SETTINGS, baseUrl: 'https://example.invalid/v1', model: 'configured-model' }, token: 'sk-test-private-key' }
@@ -92,8 +95,21 @@ describe('model-based intent routing and grounded answers', () => {
     await expect(prepareAiAnswer({ config, history: [user('现在怎么样？')], reader, fetch: router('{"intent":"status","scopes":["separation"]}'), signal: controller.signal, secrets: [] })).rejects.toThrow('cancelled')
   })
   it('documents every routed software topic and keeps context limited to allowed topics', () => {
-    for (const topic of ['overview', 'library', 'practice', 'recording', 'rehearsal', 'woodshed', 'arsenal', 'settings', 'export', 'network', 'ai']) expect(aiGuideContext([topic])).toContain('来源：')
+    const ids = guide.sections.map(section => section.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(ids).toEqual(expect.arrayContaining(rooms.map(room => room.id)))
+    expect(parseAiIntent(JSON.stringify({ intent: 'help', topics: ids })).topics).toEqual(ids)
+    expect(aiGuideContext(['library'])).toContain(`2–${STEM_ORDER.length} 条音轨`)
+    expect(aiGuideContext(['scores', 'realtime'])).toContain('运行性能测试')
+    expect(aiGuideContext(['scores', 'woodshed'])).toBe('')
+    expect(aiGuideContext(ids)).not.toMatch(/排练室|存储与诊断|右下方悬浮|练功房|藏经阁|转谱/)
+    for (const topic of ['overview', 'library', 'practice', 'recording', 'rehearsal', 'arsenal', 'settings', 'export', 'network', 'ai']) expect(aiGuideContext([topic])).toContain('来源：')
     expect(aiGuideContext(['../../secret'])).toBe('')
+  })
+  it('does not expand an unspecified status request into a full diagnostic read', async () => {
+    const result = await prepare('{"intent":"status","scopes":[]}')
+    expect(result.reader.read).not.toHaveBeenCalled()
+    expect(JSON.stringify(result.body)).toContain('未读取本机信息')
   })
 })
 
@@ -141,6 +157,13 @@ async function information() {
   return { root, settings, sources, reader: new AiInformationReader(sources) }
 }
 describe('scoped read-only software information', () => {
+  it('keeps task panel song names local and does not count interrupted jobs as active', async () => {
+    const { reader, sources } = await information()
+    sources.separation.mockReturnValue({ ...sources.separation(), jobs: [{ status: 'interrupted', songTitle: '私人录音名称' } as never] })
+    const result = await reader.read(['separation'], new AbortController().signal)
+    expect(JSON.parse(result).sections[0].value.activeCount).toBe(0)
+    expect(result).not.toContain('私人录音名称')
+  })
   it('reads settings without enumerating devices/logs, excludes credentials and observes subsequent changes', async () => {
     const { reader, sources, settings } = await information()
     const first = await reader.read(['settings'], new AbortController().signal)

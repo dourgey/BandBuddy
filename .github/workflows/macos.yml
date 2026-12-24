@@ -69,8 +69,14 @@ jobs:
             python -m pip install --disable-pip-version-check -r python/guitar_separator_hq/requirements-test.txt
           fi
 
+      - name: Install score worker test dependencies
+        run: python -m pip install --disable-pip-version-check -r python/worker/requirements-test.txt
+
       - name: Fetch verified native desktop tools
         run: pnpm tools:fetch
+
+      - name: Build native audio host for tests
+        run: pnpm native:audio
 
       - name: Validate and test
         run: |
@@ -83,6 +89,7 @@ jobs:
         if: matrix.arch == 'arm64' || vars.ENABLE_INTEL_MAC_RELEASE == 'true'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          BANDBUDDY_SKIP_AUDIO_HOST: '1'
         run: pnpm ${{ matrix.package_script }}
 
       - name: Verify packaged application and native tools

@@ -2,3 +2,5 @@
 python/guitar_separator_hq/configs/*.yaml text eol=lf
 # Vocal catalog hashes refer to the upstream CRLF bytes.
 python/vocal_separator/configs/*.yaml -text whitespace=cr-at-eol
+# The vendored Muscriptor manifest hashes the original LF bytes.
+python/worker/muscriptor/** text eol=lf

@@ -74,12 +74,12 @@ struct Engine {
   double reserveSeconds = .04;
   unsigned rate = 48000;
   std::atomic<bool> stop{false}, opened{false}, failed{false};
-  std::atomic<unsigned> drops{0}, underruns{0}, overflows{0}, clockErrors{0};
+  std::atomic<unsigned> drops{0}, underruns{0}, deviceUnderruns{0}, overflows{0}, clockErrors{0};
   std::atomic<uint64_t> captured{0}, rendered{0}, generated{0}, lateFrames{0};
   std::atomic<double> latency{0}, maxLatency{0};
   std::string error;
   bool started = false, starving = false;
-  uint64_t missed = 0;
+  uint64_t missed = 0, starvationFrames = 0;
   double readyAt = 0;
   float envelope = 0;
   Frame previous, tail;
@@ -131,6 +131,7 @@ struct Engine {
     const bool valid = started && !missed && output.pop(f);
     if (started && !valid && !starving) {
       ++underruns;
+      starvationFrames = 0;
       tail = previous;
       envelope = 1;
     } else if (valid && starving) {
@@ -140,7 +141,10 @@ struct Engine {
       envelope = 0;
     }
     starving = started && !valid;
-    if (starving) ++missed;
+    // A short interruption can catch up by dropping its expired prefix.
+    // After 10 ms re-anchor to the next available result, even if inference
+    // is slower than playback. Count the gap independently of partial drops.
+    if (starving) missed = ++starvationFrames < rate / 100 ? missed + 1 : 0;
     envelope += std::clamp((valid ? 1.f : 0.f) - envelope, -1.f / 128, 1.f / 128);
     if (valid) {
       mixer.mix(f.stems.data(), envelope, previous.left, previous.right);

@@ -127,7 +127,6 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 13px; heigh
 .arsenal-page.is-sidebar-collapsed .arsenal-sidebar-head { padding: 12px; }
 .arsenal-footer .level-bars { width: 96px; height: 7px; border-radius: 5px; background: var(--border); overflow: hidden; }
 .arsenal-footer .level-bars > span { display: block; height: 100%; background: var(--success); }
-.woodshed-page { --ws-bg: var(--paper); --ws-panel: var(--surface); --ws-ink: var(--ink); --ws-muted: var(--muted); --ws-border: var(--border); }
 .rehearsal-page { background: var(--paper); }
 
 :root[data-density="compact"] { --control-height: 32px; }
@@ -275,8 +274,6 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 13px; heigh
   .footer-timeline { grid-template-columns: 34px minmax(0,1fr) 34px; }
   .practice-heading { flex-wrap: wrap; gap: 7px; }
   .practice-heading .outline-button { padding: 0 10px; }
-  .track-row { grid-template-columns: 20px 90px 62px 120px 76px minmax(140px,1fr); gap: 8px; padding-inline: 10px; }
-  .waveform-navigator { margin-left: 424px; }
   .arsenal-workspace,.arsenal-workspace.editing-whitebox { grid-template-rows: auto 150px auto auto auto; }
   .arsenal-toolbar { min-height: 65px; }
   .arsenal-chain { padding-block: 8px; }
@@ -398,4 +395,34 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 13px; heigh
   .rehearsal-section-title { min-height: 30px; }
   .rehearsal-queue > .rehearsal-section-title { padding-bottom: 4px; }
   .rehearsal-queue-list { padding-top: 6px; }
+}
+
+/* Six source tracks remain visible at a normal desktop practice height. */
+.practice-page .practice-heading { flex-wrap: wrap; }
+.practice-page .practice-song-caption { overflow: hidden; }
+.practice-page .practice-song-caption span { text-overflow: ellipsis; overflow: hidden; }
+.practice-page .practice-song-caption b { font-size: 22px; }
+/* Keep the playhead, navigator, recording tracks and source waveforms aligned. */
+.practice-workspace { --wave-start: 476px; }
+.practice-workspace .waveform-navigator { margin-left: var(--wave-start); }
+.practice-page .track-list .track-row {
+  grid-template-columns: 24px 125px 145px 36px 86px minmax(0, 1fr);
+  gap: 10px;
+  padding-inline: 10px 15px;
+}
+.practice-page .track-list .track-row:not(.recording-track) { height: clamp(74px, calc((100dvh - 300px) / 6), 108px); min-height: 74px; }
+.practice-page .track-identity b { font-size: 14px; }
+.track-list .track-controls .ms-buttons button { flex-basis: 65px; gap: 5px; font-weight: 650; }
+.track-list .track-controls .ms-buttons button span { font-weight: 400; }
+.track-list .track-controls .track-level-meter { width: 135px; }
+.track-list .track-controls button.is-implied-muted { color: var(--muted); border-style: dashed; background: var(--surface-muted); }
+.track-list .track-output-route small { white-space: nowrap; }
+.practice-player-bar .practice-vinyl-dock .vinyl-medium { top: 50%; translate: 0 -50%; height: 58px; width: 58px; left: 0; filter: none; }
+.practice-player-bar .practice-vinyl-dock .vinyl-medium::after { display: none; }
+@media (min-width: 1301px) {
+  .player-main-row.has-practice-controls { grid-template-columns: 72px 145px minmax(0, 1fr) minmax(126px, .2fr); }
+}
+@media (max-width: 950px) {
+  .practice-page .practice-heading .outline-button { padding: 0 8px; }
+  .has-practice-controls .footer-volume .queue-button { display: grid; }
 }

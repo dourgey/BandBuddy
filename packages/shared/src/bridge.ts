@@ -18,6 +18,7 @@ import type {
   ImportResult,
   ImportSourceOptions,
   JobRecord,
+  PlaybackSong,
   MediaCapabilities,
   MusicalKeyAnalysis,
   MusicalKeySource,
@@ -49,7 +50,7 @@ export type Unsubscribe = () => void
 
 export interface BandBuddyApi {
   realtimeSeparation: import('./realtime-separation.js').RealtimeSeparationApi
-  scores: import('./scores.js').ScoreApi
+  scores?: import('./scores.js').ScoreApi
   ai?: AiApi
   environment?: EnvironmentApi
   startup?: StartupApi
@@ -59,6 +60,7 @@ export interface BandBuddyApi {
   nativeAudio?: NativeAudioApi
   library: {
     listPage(input?: LibraryPageInput): Promise<LibraryPageResult>
+    listPlaybackSongs(): Promise<PlaybackSong[]>
     onUpdated(callback: (update: LibraryUpdate) => void): Unsubscribe
     list(input?: { query?: string; filter?: 'all' | 'favorite' | 'processing' | 'recent' }): Promise<SongSummary[]>
     get(songId: string): Promise<SongDetail | null>
@@ -74,7 +76,7 @@ export interface BandBuddyApi {
     versions(songId: string): Promise<import('./domain.js').SeparationVersion[]>
     selectVersion(songId: string, version: string): Promise<void>
     refine(songId: string, group: 'vocals' | 'guitar', quality: 'fast' | 'high'): Promise<string>
-    reSeparate(songId: string): Promise<string>
+    reSeparate(songId: string, mode?: import('./domain.js').SeparationMode): Promise<string>
     requestGuitarSplit(songId: string): Promise<string | null>
     requestVocalSplit(songId: string): Promise<string | null>
     savePractice(state: PracticeState): Promise<void>
@@ -83,7 +85,7 @@ export interface BandBuddyApi {
     onVocalSplitCompleted(callback: (result: VocalSplitCompleted) => void): Unsubscribe
   }
   tasks: {
-    list(): Promise<JobRecord[]>
+    list(options?: { activeOnly?: boolean; limit?: number }): Promise<JobRecord[]>
     cancel(jobId: string): Promise<void>
     retry(jobId: string, useCpu?: boolean): Promise<void>
     clearFinished(): Promise<void>

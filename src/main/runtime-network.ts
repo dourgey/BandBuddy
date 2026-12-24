@@ -49,7 +49,7 @@ export class RuntimeNetwork {
   async download(artifact: Artifact, destination: string, network: NetworkSettings, signal: AbortSignal, progress?: (value: DownloadProgress) => void): Promise<string> {
     const client = await this.configured(network)
     this.downloader ??= new ArtifactDownloader((url, options) => client.fetch(url, options))
-    const official = (url: string): number => /(?:^|\.)(?:pythonhosted.org|pytorch.org|github.com|astral.sh)$/.test(new URL(url).hostname) ? 0 : 1
+    const official = (url: string): number => /(?:^|\.)(?:pythonhosted\.org|pytorch\.org|github\.com|astral\.sh|huggingface\.co|dl\.fbaipublicfiles\.com|cloud\.cp\.jku\.at)$/.test(new URL(url).hostname) ? 0 : 1
     const urls = matchRuntimeSourcePreset(network) === 'official' ? [...artifact.urls].sort((a, b) => official(a) - official(b)) : artifact.urls
     try {
       const file = await this.downloader.download({ ...artifact, urls }, destination, signal, progress)

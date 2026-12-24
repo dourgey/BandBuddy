@@ -16,10 +16,13 @@ BandBuddy bundles or installs the following third-party software. The applicatio
 - CPython 3.12 — Python Software Foundation License — installed on demand by uv.
 - PyTorch and torchaudio 2.11.0 — BSD-3-Clause — installed on demand into the private Windows x64 or macOS arm64 runtime.
 - Demucs 4.1.0 — MIT License — installed on demand into the private runtime. Its copyright and license notice are reproduced below.
-- BandBuddy 2.0 separation weight bundle — not included in BandBuddy installers or source distributions. The application downloads four fixed files from the public ModelScope repository `Zzzzzzorz/BandBuddy-Models`, branch `v2.0.0`, and verifies their pinned byte sizes and full SHA-256 values before activation. The ModelScope repository is published under GPL-3.0 and contains its own source and third-party notices: https://modelscope.cn/models/Zzzzzzorz/BandBuddy-Models
-- MODO DRUM STUDIO one-shot audio — rendered from IK Multimedia MODO DRUM 1.5.0 and stored as lossless FLAC for the Woodshed drum machine. IK Multimedia's EULA restricts redistribution of sound-library derivatives; inclusion in a local build does not grant third-party redistribution rights: https://www.ikmultimedia.com/legal/index.php?R=license-agreement
+- BandBuddy separation weights are downloaded separately. The desktop application verifies each of the six files against the byte count and SHA-256 in `resources/model-catalog.json`. The default mirror is the public [ModelScope release v2.0.1](https://modelscope.cn/models/Zzzzzzorz/BandBuddy-Models/files?Revision=v2.0.1). The repository lists GPL-3.0 for the collection. Individual upstream materials retain their own terms.
+- MODO DRUM STUDIO one-shot audio (optional source tests only) — rendered from IK Multimedia MODO DRUM 1.5.0 and stored as lossless FLAC for the Woodshed drum machine. IK Multimedia's EULA restricts redistribution of sound-library derivatives; inclusion in a local build does not grant third-party redistribution rights: https://www.ikmultimedia.com/legal/index.php?R=license-agreement
 - Music-Source-Separation-Training model architecture code (pinned commit `0e5f1159fc5ea87fc13b957584e178b4977e5dd3`) — MIT License — https://github.com/ZFTurbo/Music-Source-Separation-Training. The vendored subset retains its upstream license at `python/guitar_separator_hq/_vendor/msst/LICENSE`.
-- The fixed weight bundle contains the six-stem HTDemucs checkpoint, MVSep Mega 53-stem acoustic/electric guitar checkpoints, and the `listra92` Lead/Rhythm checkpoint. Provenance, original repository revisions, checksums and redistribution declarations are retained in the ModelScope repository's `README.md`, `manifest.json`, and `THIRD_PARTY_NOTICES.md`.
+- HTDemucs six-stem checkpoint — [Demucs model list](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/files.txt). The optional Windows x64 offline CPU engine can use a fixed-window ONNX conversion of 5c90dfd2-34c22ccb.th. The public Windows release excludes this checkpoint. The [upstream maintainer](https://github.com/facebookresearch/demucs/issues/327#issuecomment-1134828611) identifies the weights as research-only, outside the code's MIT license.
+- ONNX Runtime CPU 1.28.0 — MIT License — the Windows x64 offline engine includes the runtime, license and third-party notices under resources/separation/win32-x64. [Upstream](https://github.com/microsoft/onnxruntime)
+- Shared acoustic/electric guitar checkpoint — built from two [MVSep Mega 53-stem checkpoints](https://huggingface.co/noblebarkrr/BS-Roformer-MVSep-Mega-53-stems/tree/0677941f9cdfd891a6bc3336229244e197035327) using `scripts/build-v2.0.1-model-bundle.py`. The shared layers and both original mask heads are preserved. Both download addresses point to the same rebuilt file on ModelScope.
+- Lead/rhythm Mel-Band RoFormer by listra92, acoustic and electric MDX-Net models by anvuew and lead/rhythm HTDemucs by drypaint — [upstream checkpoint collection](https://huggingface.co/noblebarkrr/mvsepless_resources/tree/46ca65d52c07635a4992fadb9c6b1644eb51fe7f). The catalog includes the upstream files as alternate sources.
 
 The generated dependency lockfile is the authoritative list of JavaScript packages. Redistribution must retain the applicable license texts and attributions.
 
@@ -329,9 +332,10 @@ The application can download the following optional checkpoints on demand:
 
 Checkpoint and configuration revisions, source URLs, sizes and SHA-256 hashes
 are recorded in `resources/vocal-model-catalog.json`. Checkpoints are not bundled
-with the application. Downloads use the public ModelScope repository
-`Zzzzzzorz/BandBuddy-Models`, tag `vocal-v1.0`. The mirrored checkpoints
-and configurations retain the original filenames and byte contents.
+with the application. The default source is the public ModelScope repository
+`Zzzzzzorz/BandBuddy-Models`, tag `vocal-v1.0`. The original GitHub and Hugging
+Face downloads listed above are alternate sources. The mirrored checkpoints
+and bundled configurations retain the original filenames and byte contents.
 
 
 ## Beat This!
@@ -339,8 +343,10 @@ and configurations retain the original filenames and byte contents.
 Beat This! 1.1.0 by Francesco Foscarin, Jan Schlüter and Gerhard Widmer,
 https://github.com/CPJKU/beat_this, is distributed as an unmodified pure Python
 wheel in `beat-this/`. The `final0` checkpoint is downloaded on demand from
-the official JKU host. Code and published weights use the MIT license; the
-complete license is included in `beat-this/LICENSE` and reproduced below.
+the [ModelScope mirror](https://modelscope.cn/models/Zzzzzzorz/BandBuddy-Models/resolve/21bca986212932da93630973f78af5b9579bbe61/BEAT_THIS_LICENSE.txt)
+or the [official JKU host](https://cloud.cp.jku.at/index.php/s/7ik4RrBKTS273gp).
+The two sources serve identical weights. Code and published weights use the MIT
+license. The complete license is included in `beat-this/LICENSE` and reproduced below.
 Artifact versions, URLs and SHA-256 hashes are pinned in `beat-this/manifest.json`.
 
 MIT License
@@ -366,11 +372,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-## 藏经阁：Muscriptor / SpessaSynth
+## Muscriptor / SpessaSynth (source modules only)
 
-Muscriptor 0.4.0 source (commit 8a1ef88672cc23c26619adaff37ec48d82c0b906), copyright (c) 2026 Kyutai x Mirelo, is distributed under MIT. Its unmodified source and full license are bundled under worker/muscriptor. Model weights are NOT bundled; their CC BY-NC 4.0 license and gated access conditions are shown before optional download. See https://huggingface.co/MuScriptor/muscriptor-medium .
+Muscriptor 0.4.0 source (commit 8a1ef88672cc23c26619adaff37ec48d82c0b906), copyright (c) 2026 Kyutai x Mirelo, is distributed under MIT. Its source and full license are in python/worker/muscriptor. Model weights are subject to CC BY-NC 4.0 and gated access. See https://huggingface.co/MuScriptor/muscriptor-medium .
 
-SpessaSynth Library 4.4.5 and Core 4.4.7 are distributed under Apache-2.0; the full license is bundled under score-runtime/spessasynth-LICENSE. MuseScore_General.sf3 from https://huggingface.co/MuScriptor/assets is downloaded on demand and is marked MIT by its publisher. Detailed sources and checksums are bundled under score-runtime/LICENSES.md and models.json.
+SpessaSynth Library 4.4.5 and Core 4.4.7 are distributed under Apache-2.0; the repository includes the full license under resources/score-runtime/spessasynth-LICENSE. MuseScore_General.sf3 from https://huggingface.co/MuScriptor/assets is marked MIT by its publisher. Detailed sources and checksums are available in resources/score-runtime/LICENSES.md and models.json.
 
 MIT License
 
@@ -396,6 +402,15 @@ SOFTWARE.
 
 
 ## SubRoFormer
+
+The default source for both real-time four-stem checkpoints is the public
+ModelScope repository `Zzzzzzorz/BandBuddy-Models`, tag `srf-v1.1`. The Base
+checkpoint is also available from the pinned upstream Hugging Face revision.
+The alternate S′ v2 addresses select the same ModelScope commit by its full ID
+and the [original Separatit checkpoint](https://github.com/open-string/Separatit/tree/4c7eb67d75196f39414077865f549011c85a135c/models).
+The upstream [model provenance record](https://github.com/open-string/Separatit/blob/main/docs/model-provenance.md)
+identifies the S′ v2 weight license and redistribution permissions as unverified.
+The checkpoint remains separate from the application and its native code licenses.
 
 The optional native S′ v2 component links the SRF streaming network and DSP (copyright © 2026 Yihui Xiong) and ggml (copyright © 2023–2026 The ggml authors). Builds containing this component include `SRF-LICENSE.txt` and `ggml-LICENSE.txt` beside the native library. The first use downloads and verifies the FP16 GGUF checkpoint unless an existing local copy passes verification.
 

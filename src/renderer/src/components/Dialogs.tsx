@@ -1,3 +1,4 @@
+import { assignStemSlots, inferStemChoices, type StemChoice } from '../import-stems.js'
 import { StorageUsageView } from './StorageUsageView.js'
 import { EnvironmentStatus, ENVIRONMENT_SETTINGS_EVENT } from './EnvironmentStatus.js'
 import { SystemInformationButton } from './SystemInformation.js'
@@ -42,8 +43,8 @@ import {
   type AudioBackend,
   type ExportFormat,
   type GuitarSeparationQuality,
+  type SeparationMode,
   type VocalSeparationQuality,
-  type JobRecord,
   type MusicalKeyAnalysis,
   type MusicalKeyMode,
   type MusicalKeySource,
@@ -74,21 +75,62 @@ const GUITAR_QUALITY_DETAILS: Record<GuitarSeparationQuality, { label: string }>
   }
 }
 
+const droppedTitle = (name: string): string => name.replace(/\.[^.]+$/, '').slice(0, 200)
+
+function readDroppedSource(files: File[]): { path: string; name: string } | { error: string } {
+  if (files.length !== 1) return { error: '请每次拖入一个音频或视频文件' }
+  const file = files[0]!
+  if (!SOURCE_MEDIA_EXTENSIONS.has(file.name.slice(file.name.lastIndexOf('.')).toLowerCase())) {
+    return { error: '不支持此文件格式，请拖入音频或视频文件' }
+  }
+  try {
+    const path = window.bandbuddy.library.getPathForFile(file)
+    return path ? { path, name: file.name } : { error: '无法读取文件路径，请点击上方区域重新选择文件。' }
+  } catch (reason) { return { error: toUserErrorMessage(reason, '无法读取拖入的文件') } }
+}
+
+const separationLabels = { auto: '标准六轨', subroformer: '高质量四轨', onnx: '兼容六轨' } as const
+
+function SeparationPicker({ value, onChange, nativeSix, disabled }: {
+  value: SeparationMode
+  onChange(mode: SeparationMode): void
+  nativeSix?: boolean
+  disabled?: boolean
+}): React.JSX.Element {
+  const hint = value === 'subroformer' ? '人声、鼓、贝斯和其他。吉他与钢琴合并到其他轨。需安装分轨环境。'
+    : value === 'onnx' ? '内置 CPU 推理，无需 Python。吉他与人声细分可另行开启。'
+      : nativeSix ? '保留独立吉他和钢琴轨。缺少分轨环境时自动使用内置 CPU。' : '保留独立吉他和钢琴轨，支持后续细分。'
+  return <div className="offline-separation-picker">
+    <div role="group" aria-label="分轨模式">
+      {(['auto', 'subroformer', 'onnx'] as const).filter(key => key !== 'onnx' || nativeSix).map(key =>
+        <button key={key} type="button" disabled={disabled} aria-pressed={key === value} onClick={() => onChange(key)}>{separationLabels[key]}</button>)}
+    </div>
+    <small aria-live="polite">{hint}</small>
+  </div>
+}
+
 export function ImportDialog({
   open,
+  droppedFiles,
+  nativeSix,
   onOpenChange,
   onImported,
   onOpenDuplicate,
   onNeedsRuntime
 }: {
   open: boolean
+  droppedFiles?: File[]
+  nativeSix?: boolean
   onOpenChange(open: boolean): void
   onImported(songId: string): void
   onOpenDuplicate(songId: string): void
   onNeedsRuntime(): void
 }): React.JSX.Element {
   const [mode, setMode] = useState<'source' | 'stems'>('source')
-  const [stemFiles, setStemFiles] = useState<Array<{ path: string; type: StemType; name: string }>>([])
+  const [separationMode, setSeparationMode] = useState<SeparationMode>('auto')
+  const [stemFiles, setStemFiles] = useState<StemChoice[]>([])
+  const assignedFiles = assignStemSlots(stemFiles)
+  const autoDrum = assignedFiles.find((file, i) => file.type === 'drums' && !stemFiles[i]?.preset)
   const [padding, setPadding] = useState<number | null>(null)
   const [dragging, setDragging] = useState(false)
   const [source, setSource] = useState<{ path: string; name: string } | null>(null)
@@ -100,24 +142,20 @@ export function ImportDialog({
 
   useEffect(() => {
     if (!open) return
-    setMode('source'); setStemFiles([]); setPadding(null)
-    setSource(null); setTitle(''); setArtist('')
-    setError(''); setDuplicate(null); setDragging(false)
-  }, [open])
+    const choice = droppedFiles ? readDroppedSource(droppedFiles) : null
+    const selected = choice && 'path' in choice ? choice : null
+    setMode('source'); setSeparationMode('auto'); setStemFiles([]); setPadding(null)
+    setSource(selected); setTitle(selected ? droppedTitle(selected.name) : ''); setArtist('')
+    setError(choice && 'error' in choice ? choice.error : ''); setDuplicate(null); setDragging(false)
+  }, [open, droppedFiles])
 
   const chooseStems = async (mode: 'files' | 'folder' = 'files'): Promise<void> => {
     try {
       const choices = await window.bandbuddy.library.chooseStems(mode)
       if (!choices.length) return
-      if (choices.length > STEM_ORDER.length) { setError('每次最多导入 9 条音轨'); return }
-      const used = new Set<StemType>()
-      const files = choices.map((choice) => {
-        const inferred = STEM_ORDER.find((type) => !used.has(type) && (choice.inferredTitle.toLowerCase().includes(type) || choice.inferredTitle.includes(STEM_META[type].label)))
-        const type = inferred ?? STEM_ORDER.find((candidate) => !used.has(candidate))!
-        used.add(type)
-        return { path: choice.path, type, name: inferred ? STEM_META[type].label : choice.inferredTitle }
-      })
-      setStemFiles(files); setPadding(null); setError('')
+      if (choices.length > STEM_ORDER.length) { setError(`每次最多导入 ${STEM_ORDER.length} 条音轨`); return }
+      if (choices.length < 2) { setError('请至少选择两条音轨。单个文件请用「歌曲 / 视频」导入。'); return }
+      setStemFiles(inferStemChoices(choices)); setPadding(null); setError('')
     } catch (reason) { setError(toUserErrorMessage(reason, '无法选择分轨文件')) }
   }
 
@@ -128,35 +166,28 @@ export function ImportDialog({
       if (!choice) return
       setSource(choice)
       setError(''); setDuplicate(null)
-      if (!title || title === source?.name.replace(/\.[^.]+$/, '')) setTitle(choice.inferredTitle)
+      if (!title || (source && title === droppedTitle(source.name))) setTitle(choice.inferredTitle.slice(0, 200))
     } catch (reason) { setError(toUserErrorMessage(reason, '无法选择文件')) }
   }
 
   const dropSource = (event: React.DragEvent): void => {
     event.preventDefault(); event.stopPropagation(); setDragging(false)
     if (busy) return
-    const files = Array.from(event.dataTransfer.files)
-    if (files.length !== 1) { setError('请每次拖入一个音频或视频文件'); return }
-    const file = files[0]!
-    if (!SOURCE_MEDIA_EXTENSIONS.has(file.name.slice(file.name.lastIndexOf('.')).toLowerCase())) {
-      setError('不支持此文件格式，请拖入音频或视频文件'); return
-    }
-    try {
-      const path = window.bandbuddy.library.getPathForFile(file)
-      if (!path) throw new Error('无法读取文件路径，请使用点击选择文件')
-      setSource({ path, name: file.name })
-      if (!title || title === source?.name.replace(/\.[^.]+$/, '')) setTitle(file.name.replace(/\.[^.]+$/, ''))
-      setError(''); setDuplicate(null)
-    } catch (reason) { setError(toUserErrorMessage(reason, '无法读取拖入的文件')) }
+    const choice = readDroppedSource(Array.from(event.dataTransfer.files))
+    if ('error' in choice) { setError(choice.error); return }
+    setSource(choice)
+    if (!title || (source && title === droppedTitle(source.name))) setTitle(droppedTitle(choice.name))
+    setError(''); setDuplicate(null)
   }
 
   const submit = async (forceDuplicate = false, padMismatched = false): Promise<void> => {
+    if (busy) return
     setBusy(true); setError('')
     try {
       if (mode === 'source' && !source) throw new Error('请先选择一首歌曲')
       const result = mode === 'stems'
-        ? await window.bandbuddy.library.importStems({ files: stemFiles, title, artist, padMismatched })
-        : await window.bandbuddy.library.importSource({ filePath: source!.path, title, artist, forceDuplicate })
+        ? await window.bandbuddy.library.importStems({ files: assignedFiles, title, artist, padMismatched })
+        : await window.bandbuddy.library.importSource({ filePath: source!.path, title, artist, forceDuplicate, separationMode })
       if (result.needsPadding) { setPadding(result.durationDifferenceMs ?? 0); return }
       if (result.duplicate) { setDuplicate({ id: result.duplicate.id, title: result.duplicate.title }); return }
       if (result.songId) {
@@ -171,49 +202,50 @@ export function ImportDialog({
     <Dialog.Portal>
       <Dialog.Overlay className="dialog-overlay" data-dialog-open="true" />
       <Dialog.Content className="dialog-content import-dialog" data-dialog-open="true" aria-describedby={undefined}>
-        <Dialog.Title>导入音乐</Dialog.Title><Dialog.Close className="dialog-close"><X /></Dialog.Close>
-        <p className="dialog-lead">源文件会复制到受管曲库。视频会先提取音频再分轨，所有处理均在本机完成。</p>
+        <Dialog.Title>导入音乐</Dialog.Title><Dialog.Close className="dialog-close" aria-label="关闭导入"><X /></Dialog.Close>
+        <p className="dialog-lead">原文件会保留。歌曲和视频会复制到曲库，在这台电脑上完成分轨。</p>
         <div className="dialog-tabs"><button disabled={busy} className={mode === 'source' ? 'active' : ''} onClick={() => { setMode('source'); setError(''); setPadding(null) }}>歌曲 / 视频</button><button disabled={busy} className={mode === 'stems' ? 'active' : ''} onClick={() => { setMode('stems'); setError(''); setDuplicate(null) }}>已分轨数据</button></div>
-        {mode === 'stems' ? <div className="stem-import"><button disabled={busy} className="outline-button" onClick={() => void chooseStems()}><FolderOpen size={16} />选择分轨文件</button> <button disabled={busy} className="outline-button" onClick={() => void chooseStems('folder')}><FolderOpen size={16} />选择文件夹</button><p>导入 2–9 条音轨，无需安装分离模型。选择预设名称或输入自定义名称。各轨从同一时间点开始，较短音轨将在末尾补静音。</p>
-          {stemFiles.map((file, index) => <div className="stem-import-row" key={file.path}><small title={file.path}>{file.path.split(/[\\/]/).pop()}</small><Select disabled={busy} aria-label={`轨道 ${index + 1} 预设名称`} value={STEM_ORDER.find((type) => STEM_META[type].label === file.name) ?? 'custom'} onChange={(event) => {
-            const value = event.target.value
-            setStemFiles((current) => current.map((item, position) => position === index ? { ...item, name: value === 'custom' ? '' : STEM_META[value as StemType].label } : item)); setPadding(null)
-          }}><option value="custom">自定义名称</option>{STEM_ORDER.map((type) => <option value={type} key={type}>{STEM_META[type].label}</option>)}</Select><input disabled={busy} aria-label={`轨道 ${index + 1} 名称`} maxLength={80} value={file.name} placeholder="输入轨道名称" onChange={(event) => { setStemFiles((current) => current.map((item, position) => position === index ? { ...item, name: event.target.value } : item)); setPadding(null) }} /></div>)}
+        {mode === 'stems' ? <div className="stem-import"><button disabled={busy} className="outline-button" onClick={() => void chooseStems()}><FolderOpen size={16} />选择分轨文件</button> <button disabled={busy} className="outline-button" onClick={() => void chooseStems('folder')}><FolderOpen size={16} />选择文件夹</button><p>导入 2–{STEM_ORDER.length} 条音轨，无需安装分离模型。请选用起点相同的文件，较短音轨会在末尾补静音。鼓轨请选择「鼓组」，升降调时它会保留原音。轨道名称可以另改。</p>
+          {stemFiles.map((file, index) => <div className="stem-import-row" key={file.path}><small title={file.path}>{file.path.split(/[\\/]/).pop()}</small><Select disabled={busy} aria-label={`轨道 ${index + 1} 预设名称`} value={file.preset ?? 'custom'} onChange={(event) => {
+            const preset = event.target.value === 'custom' ? null : event.target.value as StemType
+            setStemFiles((current) => current.map((item, position) => position === index
+              ? { ...item, preset, name: preset && (!item.renamed || !item.name.trim()) ? STEM_META[preset].label : item.name }
+              : item))
+            setPadding(null)
+          }}><option value="custom">自定义名称</option>{STEM_ORDER.map((type) => <option value={type} key={type} disabled={stemFiles.some(other => other !== file && other.preset === type)}>{STEM_META[type].label}</option>)}</Select><input disabled={busy} aria-label={`轨道 ${index + 1} 名称`} maxLength={80} value={file.name} placeholder="输入轨道名称" onChange={(event) => { setStemFiles((current) => current.map((item, position) => position === index ? { ...item, name: event.target.value, renamed: true } : item)); setPadding(null) }} /></div>)}
+          {autoDrum && <p role="status">全部 {STEM_ORDER.length} 条轨道已用满。「{autoDrum.name}」将作为鼓组，升降调时保留原音。可在上方为其他轨道选择「鼓组」。</p>}
         </div> : <div className={`drop-zone ${source ? 'selected' : ''} ${dragging ? 'is-dragging' : ''}`} role="button" tabIndex={busy ? -1 : 0} aria-disabled={busy}
           onClick={() => void chooseSource()}
           onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void chooseSource() } }}
           onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = busy ? 'none' : 'copy'; if (!busy) setDragging(true) }}
           onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false) }}
           onDrop={dropSource}>
-          <span>{source ? <Check size={25} /> : <Upload size={25} />}</span><b>{source?.name ?? '选择音频或视频文件'}</b><small>{source ? '点击重新选择，或拖入文件替换' : '可直接拖入文件 · 音频：MP3 / WAV / FLAC / M4A / AAC / OGG / OPUS / AIFF / WMA 等 · 视频：MP4 / MOV / MKV / WebM / AVI / WMV / FLV / TS 等'}</small>
+          <span>{source ? <Check size={25} /> : <Upload size={25} />}</span><b>{source?.name ?? '选择音频或视频文件'}</b><small>{source ? '点击重新选择，或拖入文件替换' : '拖入文件，支持 MP3、WAV、FLAC、MP4、MOV 等常用格式'}</small>
         </div>}
+        {mode === 'source' && <SeparationPicker value={separationMode} onChange={setSeparationMode} nativeSix={nativeSix} disabled={busy} />}
         <div className="form-row"><label>歌曲标题<input maxLength={200} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="可选，默认使用文件名" /></label><label>艺术家<input maxLength={200} value={artist} onChange={(event) => setArtist(event.target.value)} placeholder="可选" /></label></div>
-        {duplicate && <div className="inline-warning"><AlertTriangle /><span><b>曲库已有“{duplicate.title}”</b><small>可打开已有歌曲，或仍然创建一份副本。</small></span><button onClick={() => { onOpenChange(false); onOpenDuplicate(duplicate.id) }}>打开已有</button><button onClick={() => void submit(true)}>仍创建副本</button></div>}
+        {duplicate && <div className="inline-warning"><AlertTriangle /><span><b>曲库已有“{duplicate.title}”</b><small>可打开已有歌曲，或仍然创建一份副本。</small></span><button disabled={busy} onClick={() => { onOpenChange(false); onOpenDuplicate(duplicate.id) }}>打开已有</button><button disabled={busy} onClick={() => void submit(true)}>仍创建副本</button></div>}
         {padding !== null && <div className="inline-warning"><span>各轨时长相差 {(padding / 1000).toFixed(1)} 秒。保持起点不变，在短轨末尾补静音后导入。</span><button disabled={busy} onClick={() => void submit(false, true)}>补静音并导入</button></div>}
-        {error && <p className="form-error"><AlertTriangle size={16} />{error}</p>}
-        <footer className="dialog-footer"><Dialog.Close className="outline-button">取消</Dialog.Close><button className="primary-button" disabled={busy || (mode === 'source' ? !source : stemFiles.length < 2 || stemFiles.some((file) => !file.name.trim()))} onClick={() => void submit()}>{busy && <LoaderCircle className="spin" size={17} />}导入并处理</button></footer>
+        {error && <p role="alert" className="form-error"><AlertTriangle size={16} />{error}</p>}
+        <footer className="dialog-footer"><Dialog.Close className="outline-button">取消</Dialog.Close><button className="primary-button" disabled={busy || !!duplicate || padding !== null || (mode === 'source' ? !source : stemFiles.length < 2 || stemFiles.some((file) => !file.name.trim()))} onClick={() => void submit()}>{busy && <LoaderCircle className="spin" size={17} />}导入并处理</button></footer>
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>
 }
 
-export function TasksDrawer({ open, onOpenChange, jobs, onRefresh }: { open: boolean; onOpenChange(open: boolean): void; jobs: JobRecord[]; onRefresh(): void }): React.JSX.Element {
-  const active = jobs.filter((job) => ['queued', 'blockedRuntime', 'preparing', 'separating', 'transcribing', 'postprocessing', 'cancelling'].includes(job.status))
-  return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" data-dialog-open="true" /><Dialog.Content className="drawer tasks-drawer" data-dialog-open="true" aria-describedby={undefined}>
-    <Dialog.Title>任务</Dialog.Title><Dialog.Close className="dialog-close" aria-label="关闭任务"><X /></Dialog.Close>
-    <div className="task-summary"><span>{active.length ? `${active.length} 个进行中` : '暂无进行中任务'}</span><span>共 {jobs.length} 条</span></div>
-    <div className="task-list">{jobs.length === 0 ? <div className="drawer-empty"><Check /><b>暂无任务</b></div> : jobs.map((job) => <article key={job.id}>
-      <span className={`task-dot ${job.status}`} aria-hidden="true" />
-      <b>{job.type === 'separate' ? '基础分轨' : job.type === 'guitarSplit' ? '吉他细分轨' : job.type === 'vocalSplit' ? '主唱／和声' : job.type === 'normalizeStems' ? '分轨标准化' : job.type === 'transcribe' ? 'MIDI 转谱' : job.type === 'export' ? '音频导出' : '环境安装'}</b>
-      <span className={`task-status ${job.status}`} title={job.errorMessage && job.status !== 'cancelled' ? toUserErrorMessage(`${job.errorCode ?? ''} ${job.errorMessage}`, '任务执行失败，请重试') : job.phase}>{statusLabel(job.status)}</span>
-      <span className="task-progress" role="progressbar" aria-label="任务进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>{Math.round(job.progress * 100)}%</span>
-      <footer>{['queued', 'blockedRuntime', 'preparing', 'separating', 'transcribing', 'postprocessing'].includes(job.status) && <button onClick={() => void window.bandbuddy.tasks.cancel(job.id).then(onRefresh)}>取消</button>}{['failed', 'cancelled', 'interrupted'].includes(job.status) && <><button onClick={() => void window.bandbuddy.tasks.retry(job.id).then(onRefresh)}>重试</button>{['ACCELERATOR_OOM', 'CUDA_OOM'].includes(job.errorCode ?? '') && <button aria-label="使用 CPU 重试" onClick={() => void window.bandbuddy.tasks.retry(job.id, true).then(onRefresh)}>CPU 重试</button>}</>}</footer>
-    </article>)}</div>
-    <footer className="drawer-footer"><button className="outline-button" onClick={() => void window.bandbuddy.tasks.clearFinished().then(onRefresh)}><Trash2 size={16} />清除已完成</button><button className="outline-button" onClick={onRefresh}><RefreshCw size={16} />刷新</button></footer>
-  </Dialog.Content></Dialog.Portal></Dialog.Root>
-}
-
 type SettingsCategory = 'separation' | 'audio' | 'general' | 'network' | 'ai'
+
+export function SettingsLoading({ failed, onRetry, onClose }: { failed: boolean; onRetry(): void; onClose(): void }) {
+  return <Dialog.Root open onOpenChange={open => { if (!open) onClose() }}><Dialog.Portal>
+    <Dialog.Overlay className="dialog-overlay" data-dialog-open="true" />
+    <Dialog.Content className="dialog-content" data-dialog-open="true" aria-describedby={undefined}>
+      <Dialog.Title>设置</Dialog.Title>
+      <Dialog.Close className="dialog-close" aria-label="关闭设置"><X /></Dialog.Close>
+      {failed ? <><p role="alert">暂时无法读取本机设置或分轨环境。你可以重试，或关闭设置继续练习。</p>
+        <button className="primary-button" onClick={onRetry}>重新读取</button></> : <p role="status">正在读取本机设置…</p>}
+    </Dialog.Content>
+  </Dialog.Portal></Dialog.Root>
+}
 
 function SettingsGroup({ title, description, summary, icon, open, onOpenChange, saving, disabled, error, children }: {
   title: string
@@ -466,17 +498,8 @@ export function SettingsDrawer({
     <Dialog.Close className="dialog-close" aria-label="关闭设置"><X /></Dialog.Close><div className="settings-scroll">
     <Dialog.Title>设置</Dialog.Title>
     <SystemInformationButton />
-    {recordingBusy && <p className="source-note">录音进行中，可浏览设置分类和调整外观；其他设置请在录音结束后修改。</p>}
+    {recordingBusy && <p className="source-note">录音中可以调整外观。其他设置请在录音结束后修改。</p>}
     <div className="settings-categories">
-    <LaboratoryDialog trigger open={open && activeCategory === 'ai'} onOpenChange={next => setActiveCategory(next ? 'ai' : null)} debugControls={<>    <section className="settings-section"><h3><Bug />调试与诊断</h3>
-      <div className="debug-settings-row">
-        <label className="settings-toggle"><input type="checkbox" aria-label="Debug 模式" checked={draft.debugMode} disabled={debugModeSaving} onChange={(event) => void toggleDebugMode(event.target.checked)} /><span><b>Debug 模式</b><small>{debugModeSaving ? '正在保存…' : '切换后立即生效，记录主进程、IPC 调用和界面控制台日志'}</small></span></label>
-        <button className="outline-button" type="button" onClick={() => void revealDebugLog()}><FolderOpen size={15} />打开日志位置</button>
-      </div>
-      <p className="security-note">仅在 Debug 模式开启期间追加详细日志；代理凭据、令牌和密码会自动脱敏。</p>
-      {debugLogError && <p className="device-error">{debugLogError}</p>}
-    </section>
-</>} />
     <SettingsGroup title="分轨与运行环境" description="分轨音质、计算设备与本地环境" summary={`${guitarQuality.label} · ${draft.highQualityStems ? 'FLAC' : 'MP3'} · ${statusLabel(runtime.status)}`} icon={<Zap />} {...groupProps('separation')}>
     <section className="settings-section"><h3><HardDrive />分轨音质</h3>
       <div className="guitar-quality-setting">
@@ -517,7 +540,8 @@ export function SettingsDrawer({
     </section>
     <section className="settings-section"><h3><Zap />运行状态</h3>
       <EnvironmentStatus />
-      <details><summary>高级组件信息与手动设置</summary>
+      {runtime.nativeSix && runtime.status !== 'ready' && <p>兼容六轨使用内置 CPU。高质量四轨、GPU 加速和细分轨需要安装扩展环境。</p>}
+      <details open={runtime.nativeSix && runtime.status !== 'ready' ? true : undefined}><summary>高级组件信息与手动设置</summary>
       <div className={`runtime-card ${runtime.status}`}><header><span><i /><b>{statusLabel(runtime.status)}</b></span><em>{runtime.selectedDevice.toUpperCase()}</em></header><p>{runtime.stage}</p>{runtime.progress !== null && <div className="progress-line"><i style={{ width: `${runtime.progress * 100}%` }} /></div>}{runtime.error && <pre>{toUserErrorMessage(runtime.error, '运行环境异常，请尝试修复或重新安装')}</pre>}
         <dl>{runtime.windowsVcRuntimeVersion && <div><dt>VC++</dt><dd>{runtime.windowsVcRuntimeVersion}</dd></div>}<div><dt>Python</dt><dd>{runtime.pythonVersion ?? '—'}</dd></div><div><dt>PyTorch</dt><dd>{runtime.torchVersion ?? '—'}</dd></div><div><dt>CUDA</dt><dd>{runtime.cudaVersion ?? '—'}</dd></div></dl>
       </div>
@@ -599,8 +623,17 @@ export function SettingsDrawer({
     </section>
     </SettingsGroup>
 
+    <LaboratoryDialog trigger open={open && activeCategory === 'ai'} onOpenChange={next => setActiveCategory(next ? 'ai' : null)} debugControls={<>    <section className="settings-section"><h3><Bug />调试与诊断</h3>
+      <div className="debug-settings-row">
+        <label className="settings-toggle"><input type="checkbox" aria-label="Debug 模式" checked={draft.debugMode} disabled={debugModeSaving} onChange={(event) => void toggleDebugMode(event.target.checked)} /><span><b>Debug 模式</b><small>{debugModeSaving ? '正在保存…' : '切换后立即生效，记录主进程、IPC 调用和界面控制台日志'}</small></span></label>
+        <button className="outline-button" type="button" onClick={() => void revealDebugLog()}><FolderOpen size={15} />打开日志位置</button>
+      </div>
+      <p className="security-note">仅在 Debug 模式开启期间追加详细日志；代理凭据、令牌和密码会自动脱敏。</p>
+      {debugLogError && <p className="device-error">{debugLogError}</p>}
+    </section>
+</>} />
     </div>
-    <p className="settings-overview-note">常规选项自动保存；AI 接口配置请在详情中点击保存。</p>
+    <p className="settings-overview-note">常规选项会自动保存。修改 AI 接口配置后，请在详情中点击「保存」。</p>
     {saveError && <p className="form-error" role="alert">{saveError}</p>}
     </div>
 
@@ -633,21 +666,29 @@ export function ExportDialog({ open, onOpenChange, song, practice, onBeforeStart
   const [selectedRecordings, setSelectedRecordings] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [exportError, setExportError] = useState('')
+  const initialized = useRef<string | null>(null)
   const activeRecordings = useMemo(() => song.recordingTracks.flatMap((track) => {
     const take = song.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
     return take ? [{ track, take }] : []
   }), [song.recordingTakes, song.recordingTracks])
   useEffect(() => {
-    if (!open) return
+    if (!open) { initialized.current = null; return }
+    // Background peak generation and job updates can replace the song object
+    // while the user is choosing tracks. Keep their choices for this session.
+    if (initialized.current === song.id) return
+    initialized.current = song.id
+    setExportError('')
+    setApplyLoop(false)
     setSelected(available)
     setIncludeHiddenAlternatives(false)
-    setApplyLoop(false); setPack(false)
+    setPack(false)
     setMessage('')
     setSelectedRecordings(activeRecordings.map(({ track }) => track.id))
     setApplyRate(activeRecordings.length > 0)
-  }, [open, available, activeRecordings])
+  }, [open, song.id, available, activeRecordings])
   const start = async (): Promise<void> => {
-    setBusy(true); setMessage('')
+    setBusy(true); setMessage(''); setExportError('')
     try {
       await onBeforeStart()
       const outputPath = await window.bandbuddy.export.choosePath(kind, renderFormat, song.title)
@@ -665,24 +706,25 @@ export function ExportDialog({ open, onOpenChange, song, practice, onBeforeStart
       })
       setMessage(`已加入任务队列 · ${result.outputPaths.length} 个文件`)
     } catch (error) {
-      if (!isCancellationError(error)) setMessage(toUserErrorMessage(error, '导出失败，请重试'))
+      if (!isCancellationError(error)) setExportError(toUserErrorMessage(error, '导出失败，请重试'))
     } finally { setBusy(false) }
   }
   return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" data-dialog-open="true" /><Dialog.Content className="dialog-content export-dialog" data-dialog-open="true" aria-describedby={undefined}>
-    <Dialog.Title>导出音频</Dialog.Title><Dialog.Close className="dialog-close"><X /></Dialog.Close><p className="dialog-lead">当前混音会应用练习室听法、静音、独奏与增益。歌曲 EQ、节拍器与预备拍仅供监听。排队后修改练习设置不会影响导出。</p>
+    <Dialog.Title>导出音频</Dialog.Title><Dialog.Close className="dialog-close" aria-label="关闭导出"><X /></Dialog.Close><p className="dialog-lead">当前混音会应用练习室听法、静音、独奏与增益。歌曲 EQ、节拍器与预备拍仅供监听。排队后修改练习设置不会影响导出。</p>
     <div className="dialog-tabs"><button className={kind === 'mix' ? 'active' : ''} onClick={() => setKind('mix')}><SlidersHorizontal />导出当前混音</button><button className={kind === 'stems' ? 'active' : ''} onClick={() => setKind('stems')}><FileAudio />分别导出音轨</button></div>
     <fieldset><legend>选择音轨</legend><div className="export-stems">{available.map((type) => <label key={type} style={{ '--track': STEM_META[type].color } as React.CSSProperties}><input type="checkbox" checked={selected.includes(type)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, type] : current.filter((item) => item !== type))} /><i /><span>{song.stems.find((stem) => stem.type === type)?.name || STEM_META[type].shortLabel}<small>{STEM_META[type].label}</small></span></label>)}</div></fieldset>
     {activeRecordings.length > 0 && <fieldset><legend>录音轨</legend><div className="export-stems">{activeRecordings.map(({ track, take }) => <label key={track.id} style={{ '--track': '#b84f45' } as React.CSSProperties}><input type="checkbox" checked={selectedRecordings.includes(track.id)} onChange={event => setSelectedRecordings(current => event.target.checked ? [...current, track.id] : current.filter(id => id !== track.id))} /><i /><span>{track.name}<small>{take.name}</small></span></label>)}</div><small>导出所选轨道的当前 Take，保留时间位置、音色与轨道增益；分别导出时忽略 Mute 和 Solo。</small></fieldset>}
     {kind === 'stems' && hiddenAlternatives.length > 0 && <label className="check-line"><input type="checkbox" checked={includeHiddenAlternatives} onChange={(event) => setIncludeHiddenAlternatives(event.target.checked)} /><span>包含隐藏备选轨 <small>{hiddenAlternatives.map((type) => STEM_META[type].shortLabel).join(' / ')}</small></span></label>}
     {kind === 'stems' && <label className="check-line"><input type="checkbox" checked={pack} onChange={e => setPack(e.target.checked)} /><span>对齐音频包 <small>全曲原速原调 · 等长 WAV · 附节拍与片段标记 JSON</small></span></label>}
     <fieldset disabled={alignedPack}><legend>输出格式</legend><div className="format-options">{(['wav', 'flac', 'mp3'] as const).map((item) => <button className={renderFormat === item ? 'active' : ''} onClick={() => setFormat(item)} key={item}><b>{item.toUpperCase()}</b><small>{item === 'mp3' ? '320 kbps' : '44.1 kHz · 24-bit'}</small></button>)}</div></fieldset>
-    <div className="export-pitch-note"><AudioLines size={17} /><span><b>{renderPitch === 0 ? '按原调导出' : '导出当前 ' + (renderPitch > 0 ? '+' : '−') + Math.abs(renderPitch) + ' 半音'}</b><small>Signalsmith 处理所有非鼓轨，鼓轨保持原音</small></span></div>
+    <div className="export-pitch-note"><AudioLines size={17} /><span><b>{renderPitch === 0 ? '按原调导出' : '导出当前 ' + (renderPitch > 0 ? '+' : '−') + Math.abs(renderPitch) + ' 半音'}</b><small>鼓轨保持原音，其他音轨按当前调性导出</small></span></div>
     <label className="check-line"><input type="checkbox" disabled={alignedPack} checked={!alignedPack && applyRate} onChange={event => setApplyRate(event.target.checked)} /><span>应用当前速度 <small>{practice.playbackRate.toFixed(2)}×，保持音高</small></span></label>
     {kind === 'mix' && <fieldset><legend>混音范围</legend><label className="check-line"><input type="checkbox" disabled={practice.loopStartMs === null || practice.loopEndMs === null} checked={applyLoop} onChange={event => setApplyLoop(event.target.checked)} /><span>仅导出当前 A–B <small>默认导出整首歌曲</small></span></label></fieldset>}
     <p className="dialog-lead">{loopOnly ? 'A–B' : '全曲'} · {(durationMs / 1000).toFixed(1)} 秒 · {renderRate.toFixed(2)}× · 预计 {(durationMs / renderRate / 1000).toFixed(1)} 秒 · {renderFormat.toUpperCase()}
       {kind === 'mix' && practice.listen && practice.listen !== 'mix' && practice.selectedStem && ' · ' + STEM_META[practice.selectedStem].label + ' ' + ({ solo: '只听', guide: '跟练 −9 dB', backing: '静音' })[practice.listen]}
       {activeRecordings.filter(r => selectedRecordings.includes(r.track.id)).map(r => ' · ' + r.take.name).join('')}</p>
-    {message && <p className="export-message"><Check />{message}</p>}<footer className="dialog-footer"><Dialog.Close className="outline-button">关闭</Dialog.Close><button className="primary-button" disabled={busy || (selected.length === 0 && selectedRecordings.length === 0 && !(kind === 'stems' && includeHiddenAlternatives && hiddenAlternatives.length))} onClick={() => void start()}>{busy ? <LoaderCircle className="spin" /> : <Upload />}选择位置并导出</button></footer>
+    {exportError && <p role="alert" className="form-error"><AlertTriangle size={16} />{exportError}</p>}
+    {message && <p role="status" className="export-message"><Check />{message}</p>}<footer className="dialog-footer"><Dialog.Close className="outline-button">关闭</Dialog.Close><button className="primary-button" disabled={busy || (selected.length === 0 && selectedRecordings.length === 0 && !(kind === 'stems' && includeHiddenAlternatives && hiddenAlternatives.length))} onClick={() => void start()}>{busy ? <LoaderCircle className="spin" /> : <Upload />}选择位置并导出</button></footer>
   </Dialog.Content></Dialog.Portal></Dialog.Root>
 }
 
@@ -795,7 +837,7 @@ export function MetadataDialog({ open, onOpenChange, song, onSaved }: { open: bo
 }
 
 export function SongActionsDialog({
-  open, onOpenChange, song, onOpen, onEditMetadata, onImportLyrics, onReveal, onReseparate, onDelete, onTranscribe
+  open, onOpenChange, song, nativeSix, onOpen, onEditMetadata, onImportLyrics, onReveal, onReseparate, onDelete
 }: {
   open: boolean
   onOpenChange(open: boolean): void
@@ -804,24 +846,36 @@ export function SongActionsDialog({
   onEditMetadata(): void
   onImportLyrics(): void
   onReveal(): void
-  onReseparate(): void
+  nativeSix?: boolean
+  onReseparate(mode: SeparationMode): void
   onDelete(): void
-  onTranscribe?(): void
 }): React.JSX.Element {
   const [confirmDelete, setConfirmDelete] = useState(false)
-  useEffect(() => { if (open) setConfirmDelete(false) }, [open, song?.id])
+  const [choosing, setChoosing] = useState(false)
+  const [mode, setMode] = useState<SeparationMode>('auto')
+  useEffect(() => {
+    if (open) { setConfirmDelete(false); setChoosing(false); setMode('auto') }
+  }, [open, song?.id])
   return <Dialog.Root open={open} onOpenChange={onOpenChange}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" data-dialog-open="true" /><Dialog.Content className="dialog-content song-actions-dialog" data-dialog-open="true" aria-describedby={undefined}>
-    <Dialog.Title>{song?.title ?? '歌曲操作'}</Dialog.Title><Dialog.Close className="dialog-close"><X /></Dialog.Close>
-    <p className="dialog-lead">管理本地曲目、原始文件与分离版本。</p>
+    <Dialog.Title>{song?.title ?? '歌曲操作'}</Dialog.Title><Dialog.Close className="dialog-close" aria-label="关闭歌曲菜单"><X /></Dialog.Close>
+    {choosing ? <>
+      <p className="dialog-lead">完成后在练习室的「分轨版本」中切换。当前版本和录音会保留。</p>
+      <SeparationPicker value={mode} onChange={setMode} nativeSix={nativeSix} />
+      <footer className="dialog-footer">
+        <button className="outline-button" onClick={() => setChoosing(false)}>返回</button>
+        <button className="primary-button" onClick={() => { onOpenChange(false); onReseparate(mode) }}>生成{separationLabels[mode]}</button>
+      </footer>
+    </> : <>
+    <p className="dialog-lead">管理歌曲信息、歌词和本地文件。</p>
     <div className="song-action-list">
-      <button onClick={() => { onOpenChange(false); onOpen() }}><FileAudio /><span><b>打开练习室</b><small>继续当前保存的混音与循环设置</small></span></button>
-      {onTranscribe && <button onClick={() => { onOpenChange(false); onTranscribe() }}><FileText /><span><b>转为 MIDI 谱</b><small>在藏经阁识别整曲或指定分离轨，分轨看谱与练习</small></span></button>}
+      <button onClick={() => { onOpenChange(false); onOpen() }}><FileAudio /><span><b>{song?.status === 'ready' ? '打开练习室' : '查看任务'}</b><small>{song?.status === 'ready' ? '继续上次保存的混音与循环设置' : '查看处理进度或重试失败的任务'}</small></span></button>
       <button onClick={() => { onOpenChange(false); onEditMetadata() }}><Pencil /><span><b>编辑歌曲信息</b><small>修改标题、艺术家、BPM、调号和拍号</small></span></button>
       <button onClick={() => { onOpenChange(false); onImportLyrics() }}><FileText /><span><b>导入 / 替换歌词</b><small>支持 LRC、逐字 LRC / KRC / QRC、SRT / VTT、TTML</small></span></button>
-      <button onClick={() => { onOpenChange(false); onReveal() }}><FolderOpen /><span><b>在文件管理器中显示</b><small>打开 UUID 管理目录，不暴露给网页内容</small></span></button>
-      <button disabled={song?.status !== 'ready'} onClick={() => { onOpenChange(false); onReseparate() }}><RefreshCw /><span><b>重新分轨</b><small>成功前继续使用当前分轨版本</small></span></button>
-      <button className="danger" onClick={() => setConfirmDelete(true)}><Trash2 /><span><b>删除歌曲</b><small>受管目录会移入系统废纸篓 / 回收站</small></span></button>
+      <button onClick={() => { onOpenChange(false); onReveal() }}><FolderOpen /><span><b>在文件管理器中显示</b><small>查看这首歌保存在电脑上的文件</small></span></button>
+      <button disabled={song?.status !== 'ready'} onClick={() => setChoosing(true)}><RefreshCw /><span><b>重新分轨</b><small>选择四轨或六轨，保留当前版本</small></span></button>
+      <button className="danger" onClick={() => setConfirmDelete(true)}><Trash2 /><span><b>删除歌曲</b><small>歌曲文件夹和其中的录音会移到系统回收站或废纸篓</small></span></button>
     </div>
     {confirmDelete && <div className="inline-warning danger"><AlertTriangle /><span><b>确认删除“{song?.title}”？</b><small>播放会停止，相关任务会取消；文件可从系统废纸篓 / 回收站恢复。</small></span><button onClick={() => { onOpenChange(false); onDelete() }}>确认删除</button><button onClick={() => setConfirmDelete(false)}>取消</button></div>}
+    </>}
   </Dialog.Content></Dialog.Portal></Dialog.Root>
 }

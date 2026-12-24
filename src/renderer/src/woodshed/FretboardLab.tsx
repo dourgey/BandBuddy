@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { WoodshedActive } from './activity.js'
 import {
   ArrowLeft,
   ArrowRight,
@@ -82,6 +83,7 @@ export function FretboardLab({
   onError(message: string): void
 }): React.JSX.Element {
   const [settings, setSettings] = useState(() => readSettings(initialTuning))
+  const active = useContext(WoodshedActive)
   const [module, setModule] = useState<LabModule>('notes')
   const [mode, setMode] = useState<'explore' | 'train'>('explore')
   const [filter, setFilter] = useState<'all' | 'natural' | 'single'>('all')
@@ -194,7 +196,15 @@ export function FretboardLab({
     }
   }, [settings, progress, onError])
   useEffect(() => {
-    if (mode !== 'train' || !task || task.complete || progressOpen || settingsOpen || helpOpen) return
+    if (active) return
+    const hiddenAt = performance.now()
+    return () => {
+      const elapsed = performance.now() - hiddenAt
+      setTask(old => old && !old.complete ? { ...old, started: old.started + elapsed } : old)
+    }
+  }, [active])
+  useEffect(() => {
+    if (!active || mode !== 'train' || !task || task.complete || progressOpen || settingsOpen || helpOpen) return
     const timer = setInterval(() => {
       setSession((old) => ({ ...old, seconds: old.seconds + 1 }))
       const day = today()
@@ -204,7 +214,7 @@ export function FretboardLab({
       }))
     }, 1000)
     return () => clearInterval(timer)
-  }, [mode, Boolean(task), task?.complete, progressOpen, settingsOpen, helpOpen])
+  }, [active, mode, Boolean(task), task?.complete, progressOpen, settingsOpen, helpOpen])
   const preview = (midi: number): void => {
     void audio?.preview(midi).catch((e) => onError(`无法试听：${e instanceof Error ? e.message : String(e)}`))
   }

@@ -11,18 +11,25 @@ import weakref
 import numpy as np
 
 _directory: Path | None = None
-_mappings: list[weakref.ReferenceType] = []
+_mappings: list[weakref.finalize] = []
 BLOCK_FRAMES = 44_100 * 15
 
 
+def _release_mapping(mapping, path: Path) -> None:
+    # The owner stays alive while NumPy views or torch.from_numpy reference it.
+    # Close the Windows mapping before unlinking its file, as Windows locks it.
+    mapping.close()
+    path.unlink(missing_ok=True)
+
+
 def _cleanup() -> None:
-    for reference in _mappings:
-        array = reference()
-        if array is not None:
-            array.flush()
-            array._mmap.close()
+    global _directory
+    for finalizer in _mappings:
+        finalizer()
+    _mappings.clear()
     if _directory is not None:
         shutil.rmtree(_directory, ignore_errors=True)
+        _directory = None
 
 
 atexit.register(_cleanup)
@@ -41,8 +48,9 @@ def zeros(shape: tuple[int, ...] | int) -> np.ndarray:
             Path(parent).mkdir(parents=True, exist_ok=True)
         _directory = Path(tempfile.mkdtemp(prefix="bandbuddy-memory-", dir=parent))
     # A newly extended file is zero-filled by the OS; don't touch every page.
-    array = np.memmap(_directory / f"buffer-{len(_mappings)}.f32", mode="w+", dtype=np.float32, shape=shape)
-    _mappings.append(weakref.ref(array))
+    path = _directory / f"buffer-{len(_mappings)}.f32"
+    array = np.memmap(path, mode="w+", dtype=np.float32, shape=shape)
+    _mappings.append(weakref.finalize(array, _release_mapping, array._mmap, path))
     return array
 
 

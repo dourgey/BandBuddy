@@ -1,4 +1,3 @@
-import AdmZip from 'adm-zip'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, mkdirSync } from 'node:fs'
 import { chmod, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -6,6 +5,8 @@ import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { availableParallelism } from 'node:os'
 import { app } from 'electron'
+import { checkNativeSix, nativeSixAvailable } from './native-six.js'
+import { prepareRealtimeWeights } from './realtime-weights.js'
 import type { ComputeDevice, GpuInfo, RuntimeInfo } from '@shared/domain.js'
 import { matchRuntimeSourcePreset, RUNTIME_SOURCE_PRESETS, resolvePytorchSourceUrl, selectPytorchBackend } from '@shared/runtime-sources.js'
 import type { BandBuddyDatabase } from './database.js'
@@ -168,6 +169,7 @@ export class RuntimeManager {
   ) {
     const settings = database.getSettings()
     this.info = {
+      nativeSix: nativeSixAvailable(paths),
       status: 'missing',
       stage: '尚未检测',
       progress: null,
@@ -253,6 +255,18 @@ export class RuntimeManager {
       : path.join(directory, 'bin', 'python')
   }
 
+  nativeSixOnly(): boolean {
+    return Boolean(this.info.nativeSix && !this.isInstalling() && !existsSync(this.pythonExecutable()))
+  }
+
+  async checkNativeSix(signal: AbortSignal): Promise<void> {
+    await checkNativeSix(this.paths, signal)
+  }
+
+  async prepareOfflineFour(modelRoot: string, signal: AbortSignal, status: (message: string) => void): Promise<void> {
+    await prepareRealtimeWeights('base', modelRoot, this.network, this.database.getSettings().network, signal, status)
+  }
+
   workerScript(): string {
     const packaged = this.paths.packagedResource('worker', 'worker.py')
     return existsSync(packaged) ? packaged : path.join(process.cwd(), 'python', 'worker', 'worker.py')
@@ -336,7 +350,9 @@ export class RuntimeManager {
     signal.throwIfAborted()
     registerDiagnosticRoots([settings.runtimeRoot, settings.modelRoot])
     const hardware = await hardwareSnapshot()
-    this.update({ hardware: { ...hardware } })
+    // runWorker includes the GPU in the health fingerprint. Use this scan's
+    // inventory on the very first probe as well as on subsequent checks.
+    this.update({ hardware: { ...hardware }, gpu })
     diagnostics.record({ component: 'compute', stage: 'hardware-inventory', result: hardware.probeError ? 'unknown' : 'passed', details: hardware })
     const displayProblems = hardware.devices.filter(device => device.kind === 'display' && device.problemCode)
     if (displayProblems.length || (!gpu && hardware.devices.some(device => /nvidia/i.test(`${device.name} ${device.manufacturer}`)))) {
@@ -659,6 +675,9 @@ export class RuntimeManager {
     const [gpu, vcRuntime] = process.platform === 'win32'
       ? await Promise.all([this.detectNvidia(), detectWindowsVcRuntime(runProcess)])
       : [null, null]
+    const hardware = await hardwareSnapshot()
+    signal.throwIfAborted()
+    this.update({ gpu, hardware: { ...hardware } })
     const probe = await this.runWorker(['probe', '--model-root', settings.modelRoot, '--self-test', '--device', process.platform === 'darwin' && process.arch === 'x64' ? 'cpu' : settings.preferredDevice], signal, 600_000, undefined, candidate)
     if (probe.code !== 0) throw new DiagnosticError(probe.failure?.code ?? 'SELF_TEST_FAILED', probe.error ?? 'SELF_TEST_FAILED', { diagnosticId: probe.diagnosticId }, probe.failure)
     const data = probe.result
@@ -811,6 +830,8 @@ export class RuntimeManager {
     }
     let binary: Buffer | null = null
     if (UV_SOURCE.format === 'zip') {
+      const { default: AdmZip } = await import('adm-zip')
+      signal.throwIfAborted()
       const zip = new AdmZip(archive)
       const entry = zip.getEntries().find((candidate) => candidate.entryName.endsWith(UV_FILE.entrySuffix ?? '') || candidate.entryName === UV_FILE.fallbackEntry)
       if (entry && !entry.isDirectory) binary = entry.getData()

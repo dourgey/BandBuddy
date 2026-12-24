@@ -1,6 +1,42 @@
 import { create } from 'zustand'
 import { normalizeSongEq } from '@shared/equalizer.js'
-import { createDefaultPracticeState, GUITAR_SPLIT_STEMS, VOCAL_SPLIT_STEMS, isStemVisible, normalizePitchSemitones, normalizeSelectedStemForGuitarMode, normalizeSelectedStemForVocalMode, normalizeTrackStates, type RecordingMeter, type PracticeState, type SongDetail, type StemType, type TrackState } from '@shared/domain.js'
+import {
+  GUITAR_SPLIT_STEMS, VOCAL_SPLIT_STEMS, PLAYBACK_RATE_MIN, PLAYBACK_RATE_MAX,
+  createDefaultPracticeState, isStemVisible, normalizePitchSemitones, normalizeSelectedStemForGuitarMode,
+  normalizeSelectedStemForVocalMode, normalizeTrackStates,
+  type RecordingMeter, type PracticeState, type SongDetail, type StemType, type TrackState
+} from '@shared/domain.js'
+import { MIN_LOOP_DURATION_MS } from '@shared/playback.js'
+
+/** Restore only selections and ranges that still exist in the current song. */
+export function restorePractice(song: SongDetail): PracticeState & { selectedStem: StemType } {
+  const saved = { ...createDefaultPracticeState(song.id), ...song.practice }
+  const hasStem = (type: StemType): boolean => song.stems.some(stem => stem.type === type)
+  const guitarSplitEnabled = Boolean(saved.guitarSplitEnabled && GUITAR_SPLIT_STEMS.every(hasStem))
+  const vocalSplitEnabled = Boolean(saved.vocalSplitEnabled && VOCAL_SPLIT_STEMS.every(hasStem))
+  const imported = song.sourceFormat === 'existing-stems'
+  const requested = imported ? saved.selectedStem : normalizeSelectedStemForVocalMode(
+    normalizeSelectedStemForGuitarMode(saved.selectedStem, guitarSplitEnabled), vocalSplitEnabled)
+  const selectedStem = requested && hasStem(requested) ? requested
+    : song.stems.find(stem => imported || isStemVisible(stem.type, guitarSplitEnabled, vocalSplitEnabled))?.type ?? 'vocals'
+  const positionMs = Number.isFinite(saved.positionMs) && saved.positionMs >= 0 && saved.positionMs < song.durationMs ? saved.positionMs : 0
+  const start = saved.loopStartMs, end = saved.loopEndMs
+  const loopStartMs = start !== null && Number.isFinite(start) && start >= 0 && start <= song.durationMs - MIN_LOOP_DURATION_MS ? start : null
+  const loopEndMs = loopStartMs !== null && end !== null && Number.isFinite(end)
+    && end - loopStartMs >= MIN_LOOP_DURATION_MS && end <= song.durationMs ? end : null
+  const bpm = song.bpm ?? saved.metronomeBpm
+  return {
+    ...saved, songId: song.id, positionMs, loopStartMs, loopEndMs,
+    loopEnabled: saved.loopEnabled && loopEndMs !== null,
+    playbackRate: saved.playbackRate >= PLAYBACK_RATE_MIN && saved.playbackRate <= PLAYBACK_RATE_MAX ? saved.playbackRate : 1,
+    eq: normalizeSongEq(saved.eq),
+    guitarSplitEnabled, vocalSplitEnabled, selectedStem,
+    pitchSemitones: normalizePitchSemitones(saved.pitchSemitones),
+    metronomeBpm: bpm >= 20 && bpm <= 400 ? bpm : 120,
+    metronomeOffsetMs: song.beatOffsetMs,
+    tracks: normalizeTrackStates(saved.tracks)
+  }
+}
 
 export function patchTrackStates(
   tracks: readonly TrackState[],
@@ -45,8 +81,9 @@ function refreshedSong(state: PlayerStore, song: SongDetail): Partial<PlayerStor
   if (song.sourceFormat === 'existing-stems') return { song: { ...song, practice: previous } }
   const guitar = previous.guitarSplitEnabled && GUITAR_SPLIT_STEMS.every(type => song.stems.some(stem => stem.type === type))
   const vocals = previous.vocalSplitEnabled && VOCAL_SPLIT_STEMS.every(type => song.stems.some(stem => stem.type === type))
-  const selectedStem = normalizeSelectedStemForVocalMode(normalizeSelectedStemForGuitarMode(state.selectedStem, guitar), vocals) ?? 'vocals'
-  const practice = guitar === previous.guitarSplitEnabled && vocals === previous.vocalSplitEnabled ? previous : {
+  const requested = normalizeSelectedStemForVocalMode(normalizeSelectedStemForGuitarMode(state.selectedStem, guitar), vocals)
+  const selectedStem = requested && song.stems.some(stem => stem.type === requested) ? requested : 'vocals'
+  const practice = guitar === previous.guitarSplitEnabled && vocals === previous.vocalSplitEnabled && selectedStem === state.selectedStem ? previous : {
     ...previous, selectedStem, guitarSplitEnabled: guitar, vocalSplitEnabled: vocals, listen: 'mix' as const
   }
   return { song: { ...song, practice }, practice, selectedStem }
@@ -59,30 +96,12 @@ export const usePlayerStore = create<PlayerStore>((set) => ({
   playing: false,
   selectedStem: 'vocals',
   loadSong: (song) => set(() => {
-    const guitarSplitEnabled = song.practice.guitarSplitEnabled ?? false
-    const vocalSplitEnabled = Boolean(song.practice.vocalSplitEnabled && song.stems.some(s => s.type === 'lead_vocals') && song.stems.some(s => s.type === 'backing_vocals'))
-    const selectedStem = song.sourceFormat === 'existing-stems'
-      ? song.practice.selectedStem ?? song.stems[0]?.type ?? 'vocals'
-      : normalizeSelectedStemForVocalMode(normalizeSelectedStemForGuitarMode(
-        song.practice.selectedStem ?? 'vocals',
-        guitarSplitEnabled
-      ), vocalSplitEnabled) ?? 'vocals'
+    const practice = restorePractice(song)
     return {
-      song,
-      practice: {
-        ...createDefaultPracticeState(song.id),
-        ...song.practice,
-        eq: normalizeSongEq(song.practice.eq),
-        guitarSplitEnabled,
-        vocalSplitEnabled,
-        selectedStem,
-        pitchSemitones: normalizePitchSemitones(song.practice.pitchSemitones),
-        ...(song.bpm === null ? {} : { metronomeBpm: song.bpm }),
-        metronomeOffsetMs: song.beatOffsetMs,
-        tracks: normalizeTrackStates(song.practice.tracks)
-      },
-      currentMs: song.practice.positionMs,
-      selectedStem,
+      song: { ...song, practice },
+      practice,
+      currentMs: practice.positionMs,
+      selectedStem: practice.selectedStem,
       playing: false
     }
   }),

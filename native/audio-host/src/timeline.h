@@ -100,7 +100,9 @@ class Timeline {
     if (value.contains("metronome")) metronome_.store(value.at("metronome"));
     if (value.contains("metronomeGainDb")) metronomeGain_.store(std::pow(10.f, std::clamp(value.at("metronomeGainDb").get<float>(), -60.f, 12.f) / 20.f));
     if (value.contains("loopStartMs") || value.contains("loopEndMs")) {
-      const auto start = frameOf(value.value("loopStartMs", 0.)), end = frameOf(value.value("loopEndMs", 0.));
+      // Control updates can contain only the endpoint that was edited.
+      const auto start = value.contains("loopStartMs") ? frameOf(value.at("loopStartMs")) : loopStart_.load();
+      const auto end = value.contains("loopEndMs") ? frameOf(value.at("loopEndMs")) : loopEnd_.load();
       const auto clampedEnd = std::min(end, duration_);
       const auto validEnd = clampedEnd > start ? clampedEnd : 0;
       if (start != loopStart_.load() || validEnd != loopEnd_.load()) {
@@ -108,7 +110,11 @@ class Timeline {
       }
     }
   }
-  void play(unsigned beats = 0) { countIn_.store(std::uint64_t(std::min(8u, beats) * 60. / bpm_.load() / playbackRate_ * rate_)); ended_.store(false); playing_.store(true); }
+  void play(unsigned beats = 0) {
+    if (ended_.load() || position_.load() >= duration_) seek(loopEnd_.load() ? loopStart_.load() * 1000. / rate_ * playbackRate_ : 0.);
+    countIn_.store(std::uint64_t(std::min(8u, beats) * 60. / bpm_.load() / playbackRate_ * rate_));
+    ended_.store(false); playing_.store(true);
+  }
   void pause() { playing_.store(false); countIn_.store(0); }
   void seek(double milliseconds) { const auto target = std::min(duration_, frameOf(milliseconds)); requestedPosition_.store(target); position_.store(target); generation_.fetch_add(1, std::memory_order_release); ended_.store(false); }
   double positionMs() const { return position_.load() * 1000. / rate_ * playbackRate_; }
@@ -148,6 +154,8 @@ class Timeline {
     // its offset or reclaim a slot until the reader has actually released it.
     auto r = read_.load(std::memory_order_relaxed);
     std::array<float, quantum * 2> sum;
+    std::array<float, trackLimit> peaks{};
+    unsigned measured = 0;
     while (f < frames) {
       if (generation_.load(std::memory_order_acquire) != wanted) break;
       const auto end = write_.load(std::memory_order_acquire);
@@ -173,20 +181,31 @@ class Timeline {
       // Traverse contiguous stereo samples per track. The common steady-state
       // case has no per-sample atomics, interpolation, or muted-track reads.
       const float step = 1.f / (rate_ * .035f);
+      measured = std::max(measured, block.trackCount);
       for (unsigned t = 0; t < block.trackCount; ++t) {
         const auto* src = block.samples[t].data() + offset_ * 2;
         const float target = gainTargets_[t];
+        float peak = 0;
         if (gainFade_ >= 1 || gainStarts_[t] == target) {
           currentGains_[t] = target;
-          if (target != 0) for (unsigned i = 0; i < 2 * n; ++i) sum[i] += src[i] * target;
+          if (target == 0) continue;
+          for (unsigned i = 0; i < 2 * n; ++i) sum[i] += src[i] * target;
+          // The decoded peak is exact for a whole block at constant gain.
+          // Smaller callbacks must only report the part they actually played.
+          if (n == block.frames) peak = block.peaks[t];
+          else for (unsigned i = 0; i < 2 * n; ++i) peak = std::max(peak, std::abs(src[i]));
+          peak *= target;
         } else {
           const float delta = target - gainStarts_[t];
           for (unsigned i = 0; i < n; ++i) {
             const float g = gainStarts_[t] + delta * std::min(1.f, gainFade_ + (i + 1) * step);
-            sum[2*i] += src[2*i] * g; sum[2*i+1] += src[2*i+1] * g;
+            const float left = src[2*i] * g, right = src[2*i+1] * g;
+            sum[2*i] += left; sum[2*i+1] += right;
+            peak = std::max(peak, std::max(std::abs(left), std::abs(right)));
             currentGains_[t] = g;
           }
         }
+        peaks[t] = std::max(peaks[t], peak);
       }
       gainFade_ = std::min(1.f, gainFade_ + n * step);
       if (lastGeneration_ != wanted) { fade_ = 0; lastGeneration_ = wanted; }
@@ -210,13 +229,21 @@ class Timeline {
         offset_ = 0; read_.store(++r, std::memory_order_release);
       }
     }
+    // Only this callback raises peaks. The meter thread drains them at 30 Hz.
+    for (unsigned t = 0; t < measured; ++t) {
+      if (peaks[t] > trackPeaks_[t].load(std::memory_order_relaxed)) trackPeaks_[t].store(peaks[t], std::memory_order_relaxed);
+    }
   }
-  json state() const {
+  json state(bool drainPeaks = false) {
     const auto sources = std::atomic_load(&sources_);
-    json levels = json::object();
-    for (unsigned t = 0; t < sources->ids.size(); ++t)
-      levels[sources->ids[t]] = playing() ? levels_[t].load(std::memory_order_relaxed) : 0.f;
-    return {{"levels", std::move(levels)}, {"positionMs", positionMs()}, {"playing", playing_.load()}, {"ended", ended_.load()}, {"generation", generation_.load()}, {"wraps", wraps_.load()},
+    json levels = json::object(), peaks = json::object();
+    const bool active = playing();
+    for (unsigned t = 0; t < sources->ids.size(); ++t) {
+      const auto& id = sources->ids[t];
+      levels[id] = active ? levels_[t].load(std::memory_order_relaxed) : 0.f;
+      peaks[id] = drainPeaks ? trackPeaks_[t].exchange(0) : trackPeaks_[t].load();
+    }
+    return {{"levels", std::move(levels)}, {"trackPeaks", std::move(peaks)}, {"positionMs", positionMs()}, {"playing", playing_.load()}, {"ended", ended_.load()}, {"generation", generation_.load()}, {"wraps", wraps_.load()},
     {"countInRemaining", unsigned(std::ceil(countIn_.load() / (rate_ * 60. / bpm_.load() / playbackRate_)))}, {"underruns", underruns_.load()},
     {"sourceRevision", preparedSourceRevision_.load()}, {"requestedSourceRevision", sources->revision}, {"error", failed_.load() ? "TIMELINE_READ_FAILED" : ""}}; }
  private:
@@ -299,6 +326,7 @@ class Timeline {
   std::shared_ptr<Sources> sources_;
   std::unique_ptr<Block[]> blocks_; std::thread worker_;
   std::array<std::atomic<float>, trackLimit> levels_{}, gains_{}; std::array<float, trackLimit> currentGains_{};
+  std::array<std::atomic<float>, trackLimit> trackPeaks_{};
   std::array<float, trackLimit> gainStarts_{}, gainTargets_{};
   std::atomic<unsigned> gainRevision_{0}, gainSourceRevision_{0}; unsigned lastGainRevision_ = 0; float gainFade_ = 1;
   std::atomic<unsigned> preparedSourceRevision_{0};

@@ -1,4 +1,5 @@
 import sys
+from contextlib import nullcontext
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -8,13 +9,29 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from realtime_demucs import DemucsSeparator
 from realtime_worker import FrameQueue, evaluate, probe_signal, verify_probe, STEMS, Separator, DriftController, report_levels, monitor_source, run
 from realtime_sprime import FILENAME, StreamingSeparator
-from realtime_worker import StreamingStemResampler
+from realtime_worker import StreamingStemResampler, streaming_reserve
 
 
 class RealtimeWorkerTests(unittest.TestCase):
-    def _run_with_device_clock(self, *, lag=0, silence=False, playback=False):
+    def test_vulkan_smooth_reserve_uses_full_step_budget_without_extending_other_modes(self):
+        def reserve(steps, profile="smooth", device="vulkan"):
+            return streaming_reserve(profile, device, steps)
+
+        self.assertAlmostEqual(reserve([.027] * 10), .110)
+        self.assertAlmostEqual(reserve([.04, .04, .24]), .100)
+        self.assertAlmostEqual(reserve([.080] * 10), .070)
+        self.assertAlmostEqual(reserve([]), .070)
+        self.assertAlmostEqual(reserve([.025], device="metal"), .070)
+        self.assertAlmostEqual(reserve([.025], device="cpu"), .070)
+        self.assertAlmostEqual(reserve([.025], profile="lowLatency"), .020)
+        self.assertAlmostEqual(reserve([.025], profile="balanced"), .085)
+        self.assertAlmostEqual(reserve([.025], profile="buffered"), .240)
+
+    def _run_with_device_clock(self, *, lag=0, late_frames=0, silence=False, playback=False, never_steady=False,
+                               underruns=0, overload=False):
         # One snapshot per half second. The render cursor reaches steady state
         # after 2 s, independently of model warmup and source verification.
         rate, hop = 48000, 7680
@@ -22,8 +39,8 @@ class RealtimeWorkerTests(unittest.TestCase):
         model.step.return_value = np.zeros((hop, 8), np.float32)
         commands = queue.Queue()
         signal = np.zeros(rate, np.float32) if silence else probe_signal(rate)
-        data = np.tile(np.column_stack((signal, signal)), (4, 1))
-        clock = [0, 1, 6, 7] + [7 + i / 2 for i in range(25)]
+        data = np.tile(np.column_stack((signal, signal)), (10 if never_steady else 4, 1))
+        clock = [0, 1, 6, 7] + [7 + i / 2 for i in range(62 if never_steady else 25)]
 
         def read():
             index = native.read.call_count - 1
@@ -34,9 +51,12 @@ class RealtimeWorkerTests(unittest.TestCase):
 
         def stats(*args):
             index = native.read.call_count
-            rendered = (index + 1) * rate // 2 - (lag if index >= 24 else 0)
-            return dict(rendered=rendered, outputFrames=3200, underruns=0, overflows=0, inputDrops=0,
-                        clockErrors=0, latencyMs=600 if playback else 300, maxLatencyMs=600 if playback else 300)
+            rendered = 0 if never_steady else (index + 1) * rate // 2 - (lag if index >= 24 else 0)
+            # Alternate device and producer underruns after startup, then recover.
+            gaps = min(underruns, max(0, index - 5))
+            return dict(rendered=rendered, outputFrames=3200, underruns=gaps + int(index >= 24 and late_frames > 0),
+                        deviceUnderruns=gaps // 2, lateFrames=late_frames if index >= 24 else 0, overflows=int(overload and index > 5), inputDrops=int(overload and index > 5),
+                        clockErrors=int(overload and index > 5), latencyMs=600 if playback else 300, maxLatencyMs=600 if playback else 300)
 
         native.read.side_effect = read
         native.command.side_effect = stats
@@ -55,7 +75,22 @@ class RealtimeWorkerTests(unittest.TestCase):
         self.assertTrue(result[0]["result"]["passed"])
         result, _ = self._run_with_device_clock(lag=9600)
         self.assertFalse(result[0]["result"]["passed"])
-        self.assertIn("未连续输出", result[0]["reason"])
+        self.assertIn("有效输出", result[0]["reason"])
+        result, _ = self._run_with_device_clock(lag=9600, late_frames=9600)
+        self.assertFalse(result[0]["result"]["passed"])
+        self.assertEqual(result[0]["result"]["lateFrames"], 9600)
+        self.assertEqual(result[0]["result"]["deviceUnderruns"], 0)
+        self.assertNotIn("reason", result[0])
+
+    def test_unstable_startup_returns_available_metrics_without_starting_countdown(self):
+        result, progress = self._run_with_device_clock(never_steady=True, late_frames=8000)
+        self.assertEqual(progress, [])
+        self.assertEqual(len(result), 1)
+        self.assertFalse(result[0]["result"]["passed"])
+        self.assertTrue(result[0]["result"]["signalVerified"])
+        self.assertGreater(result[0]["result"]["p99Ms"], 0)
+        self.assertEqual(result[0]["result"]["lateFrames"], 8000)
+        self.assertIn("未能进入稳定播放", result[0]["reason"])
 
     def test_unverified_probe_returns_negative_recommendation_without_measuring(self):
         result, progress = self._run_with_device_clock(silence=True)
@@ -68,6 +103,16 @@ class RealtimeWorkerTests(unittest.TestCase):
         result, progress = self._run_with_device_clock(silence=True, playback=True)
         self.assertEqual(result, [])
         self.assertEqual(len(progress), 21)
+
+    def test_repeated_output_underruns_allow_playback_but_fail_qualification(self):
+        result, progress = self._run_with_device_clock(playback=True, underruns=12)
+        self.assertEqual(result, [])
+        self.assertEqual(len(progress), 21)  # Playback continues to the explicit stop.
+        result, _ = self._run_with_device_clock(underruns=12)
+        metrics = result[0]["result"]
+        self.assertFalse(metrics["passed"])
+        self.assertEqual(metrics["underruns"], 12)
+        self.assertEqual(metrics["deviceUnderruns"], 6)
 
     def test_sprime_44100_blocks_follow_the_model_clock_without_seams(self):
         import soxr
@@ -130,7 +175,9 @@ class RealtimeWorkerTests(unittest.TestCase):
         np.testing.assert_array_equal(timestamps, times[:size])
 
     def test_sprime_deadlines_are_for_the_actual_inference_step(self):
-        for profile, hop, delay in (("lowLatency", 80, 300), ("smooth", 160, 500), ("buffered", 240, 850)):
+        with self.assertRaisesRegex(ValueError, "Base"):
+            evaluate({}, {}, [1], "balanced", True, "base")
+        for profile, hop, delay in (("lowLatency", 80, 300), ("balanced", 80, 400), ("smooth", 160, 500), ("buffered", 240, 850)):
             def passes(durations, latency=delay):
                 return evaluate(dict(maxLatencyMs=latency), {}, durations, profile, True, "sprime-v2")["passed"]
             self.assertTrue(passes([hop * .8] * 200 + [hop]))
@@ -140,7 +187,7 @@ class RealtimeWorkerTests(unittest.TestCase):
 
     def test_route_preview_keeps_device_samples_and_reports_input_even_with_master_muted(self):
         from unittest.mock import Mock
-        for rate in (44100, 48000):
+        for rate, underruns in ((44100, 0), (48000, 12)):
             native = Mock()
             native.samples = np.zeros((480, 2), np.float32)
             source = native.samples.copy()
@@ -148,7 +195,7 @@ class RealtimeWorkerTests(unittest.TestCase):
             stamps = np.arange(len(source)) / rate
             native.read.side_effect = [(native.samples, stamps), (source, stamps)]
             native.command.return_value = dict(outputFrames=0, rendered=500, inputDrops=0,
-                                               overflows=0, clockErrors=0, underruns=0)
+                                               overflows=0, clockErrors=0, underruns=underruns)
             commands = queue.Queue()
             commands.mix = dict(channels={}, master=dict(gain=0, mute=True), original=True)
             commands.empty = Mock(side_effect=[True, True, False])
@@ -198,9 +245,65 @@ class RealtimeWorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             q.consume(1)
 
+    def test_capture_failure_or_stale_output_restores_every_layer(self):
+        import torch
+        separator = DemucsSeparator.__new__(DemucsSeparator)
+        separator.torch, separator.device = torch, 'cpu'
+        separator.window = np.zeros((16, 2), np.float32)
+        model = torch.nn.Sequential(torch.nn.Identity(), torch.nn.Identity())
+        model.encoder = list(model)
+        model.tencoder = model.decoder = model.tdecoder = []
+        model.crosstransformer = SimpleNamespace(layers=[], layers_t=[])
+        separator.model = model
+        originals = [block.forward for block in model]
+        stream = SimpleNamespace(wait_stream=lambda other: None)
+        with patch.object(torch.cuda, 'Stream', return_value=stream), \
+                patch.object(torch.cuda, 'current_stream', return_value=stream), \
+                patch.object(torch.cuda, 'stream', return_value=nullcontext()):
+            for failure in (RuntimeError('capture failed'), lambda x: torch.zeros_like(x)):
+                with patch('realtime_demucs.capture_block', side_effect=[lambda x: x, failure]):
+                    self.assertFalse(separator.prepare_cuda())
+                    self.assertEqual([block.forward for block in model], originals)
+                    self.assertFalse(any(block._forward_pre_hooks for block in model))
+
+    def test_cuda_replay_tracks_new_input_at_every_step(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA unavailable')
+        separator = DemucsSeparator.__new__(DemucsSeparator)
+        separator.torch, separator.device = torch, 'cuda'
+        separator.window = np.zeros((16, 2), np.float32)
+        model = torch.nn.Sequential(torch.nn.ReLU(), torch.nn.Sigmoid()).cuda().eval()
+        model.encoder = list(model)
+        model.tencoder = model.decoder = model.tdecoder = []
+        model.crosstransformer = SimpleNamespace(layers=[], layers_t=[])
+        separator.model = model
+        self.assertTrue(separator.prepare_cuda())
+        with torch.inference_mode():
+            for _ in range(3):
+                x = torch.randn(1, 2, 16, device='cuda')
+                torch.testing.assert_close(model(x), torch.sigmoid(torch.relu(x)))
+
+    def test_demucs_maps_model_channels_to_mixer_and_crossfades_each_stem(self):
+        import realtime_demucs as d
+        separator = DemucsSeparator.__new__(DemucsSeparator)
+        separator.hop, separator.past = 8, 4
+        separator.window = np.zeros((16, 2), np.float32)
+        separator.fade = np.array([[0], [1]], np.float32)
+        separator.previous = None
+        names = ["drums", "bass", "other", "vocals", "guitar", "piano"]
+        separator.indices = [names.index(name) for name in d.STEMS]
+        raw = np.arange(6, dtype=np.float32)[:, None, None] * np.ones((6, 10, 2), np.float32)
+        data = np.zeros((8, 2), np.float32)
+        with patch.object(separator, 'estimate', side_effect=[raw, raw + 1]):
+            first, second = separator.step(data), separator.step(data)
+        np.testing.assert_array_equal(first[0, ::2], [3, 1, 0, 2, 4, 5])
+        np.testing.assert_array_equal(second[0], first[0])
+        np.testing.assert_array_equal(second[1:], first[1:] + 1)
+
     def test_clock_drift_remains_bounded_for_fifteen_minutes(self):
         for rate in (44100, 48000):
-            for hop, reserve in ((.06, .04), (.32, .04), (.5, .24), (.08, .020), (.16, .070), (.24, .24)):
+            for hop, reserve in ((.06, .04), (.32, .04), (.5, .24), (.08, .020), (.08, .085), (.16, .070), (.16, .110), (.24, .24)):
                 frames = round(rate * hop)
                 for ppm in (-1000, 0, 1000):
                     controller = DriftController(rate)
@@ -237,6 +340,41 @@ class RealtimeWorkerTests(unittest.TestCase):
                 np.testing.assert_allclose(output[200:-200], np.tile(original[200:len(output)-200], (1, 4)),
                                            atol=.001)
 
+    def test_slow_live_mixer_does_not_stop_on_overflows_clock_errors_or_capture_loss(self):
+        result, progress = self._run_with_device_clock(playback=True, underruns=10, overload=True)
+        self.assertFalse(result)
+        self.assertEqual(len(progress), 21)
+        result, _ = self._run_with_device_clock(overload=True)
+        self.assertFalse(result[0]['result']['passed'])
+        self.assertGreater(result[0]['result']['inputDrops'], 0)
+
+    def test_overloaded_capture_realigns_stems_and_original_until_explicit_stop(self):
+        native, model, commands = Mock(), Mock(hop=3840), queue.Queue()
+        rate = 48000
+        model.step.return_value = np.zeros((3840, 8), np.float32)
+        offsets = []
+        def read():
+            i = native.read.call_count
+            if i == 60:
+                commands.put({'op': 'stop'})
+            data = np.arange(8192, dtype=np.float32) + (i-1) * 8192
+            return np.column_stack([data, data]), data.astype(np.float64) / rate
+        def write(data, source, timestamps, count):
+            np.testing.assert_allclose(source[:, 0], timestamps * rate, atol=1e-5)
+            offsets.append(source[0, 0])
+        native.read.side_effect = read
+        native.write.side_effect = write
+        native.command.return_value = dict(rendered=0, outputFrames=0, inputDrops=2, overflows=2, clockErrors=2)
+        args = SimpleNamespace(model_root="weights", device="vulkan", native="audio.dll", test=False)
+        config = dict(model="sprime-v2", profile="lowLatency", channels={}, rate=rate, source="virtual", output="speakers")
+        with patch("realtime_worker.StreamingSeparator", return_value=model), patch("realtime_worker.emit") as emit, \
+             patch("realtime_worker.time.monotonic", side_effect=[0, 1, 6, 7] + list(range(8, 80))), patch("realtime_worker.threading.Thread"):
+            run(args, native, config, commands)
+        self.assertGreater(model.reset.call_count, 1)
+        self.assertGreater(offsets[-1], 8192 * 50)
+        self.assertTrue(any(c.kwargs.get('phase') == 'running' for c in emit.call_args_list))
+        self.assertTrue(any(c.kwargs.get('metrics', {}).get('inputDrops', 0) > 2 for c in emit.call_args_list))
+
     def test_strip_targets_include_multisolo_mute_pan_and_eq(self):
         from realtime_worker import Native
         targets = []
@@ -250,32 +388,34 @@ class RealtimeWorkerTests(unittest.TestCase):
         channels['vocals'].update(gain=-6,pan=-1,low=6,solo=True)
         channels['drums'].update(solo=True,mute=True)
         native.mix(channels)
-        np.testing.assert_allclose(np.array(targets).reshape(4,5)[:,:2], [[10**(-6/20),0],[0,0],[0,0],[0,0]],rtol=1e-6)
+        np.testing.assert_allclose(np.array(targets).reshape(6,5)[:4,:2], [[10**(-6/20),0],[0,0],[0,0],[0,0]],rtol=1e-6)
         self.assertAlmostEqual(targets[2],10**(.3),places=6)
         self.assertEqual(master[0], (1, 0))
         native.mix(channels, dict(gain=-6, mute=False), original=True)
         native.mix(channels, dict(gain=6, mute=True), original=True)
         self.assertEqual(master[1:], [(10**(-6/20), 1), (0, 1)])
-        self.assertEqual(targets[:20], targets[20:40])
+        self.assertEqual(targets[:30], targets[30:60])
 
     def test_master_peak_packet_and_aligned_device_frames(self):
         from realtime_worker import Native
         native = Native.__new__(Native)
+        native.padded = np.empty((0, 12), np.float32)
         def read(peaks):
-            peaks[:] = [.25, 0, 0, .75, .5, .25, .5]
+            peaks[:] = [.25, 0, 0, .75, 0, 0, .5, .25, .5]
         def write(stems, source, timestamps, size, count):
             self.assertEqual((size, count), (3, 4))
-            self.assertEqual(stems[17], 17.)
+            self.assertEqual(stems[25], 17.)
+            self.assertEqual(stems[8], 0.)
             self.assertEqual(source[5], .75)
             self.assertEqual(timestamps[2], 3.)
-            return count
+            return count - 1  # partial writes must not stop the session
         native.lib = SimpleNamespace(bb_mix_levels=read, bb_write_mix=write)
         levels = native.levels()
         self.assertEqual((levels["left"], levels["right"]), (.5, .25))
         self.assertAlmostEqual(levels["reductionDb"], 6.0206, places=4)
         data = np.arange(24).reshape(3, 8)
         source = np.full((3, 2), .75)
-        native.write(data, source, [1., 2., 3.], 4)
+        self.assertEqual(native.write(data, source, [1., 2., 3.], 4), 3)
         with self.assertRaises(ValueError):
             native.write(data, source[1:], [1., 2., 3.], 4)
 

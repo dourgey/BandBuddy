@@ -1,0 +1,49 @@
+/* Bound each grid row independently of the rendered waveform and its toolbars. */
+.practice-page .track-list:has(.recording-track) .track-row:not(.recording-track) {
+  height: clamp(68px, calc((100dvh - 420px) / 6), 96px);
+  min-height: 68px;
+}
+
+.practice-page .track-list .recording-track {
+  height: clamp(124px, 14dvh, 152px);
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.practice-page .track-list .recording-wave-wrap {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-height: 0;
+}
+
+.practice-page .track-list .recording-wave-wrap .meter-wave,
+.practice-page .track-list .recording-wave-wrap .waveform {
+  min-height: 0;
+  height: auto;
+  margin-block: 0;
+}
+
+.recording-saved {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.recording-clip {
+  position: absolute;
+  inset-block: 0;
+  min-width: 2px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-inline: 1px solid color-mix(in srgb, currentColor 58%, transparent);
+  pointer-events: none;
+}
+
+.recording-wave-error {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  pointer-events: none;
+}

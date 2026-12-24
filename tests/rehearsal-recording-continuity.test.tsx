@@ -90,6 +90,103 @@ async function startRecording() {
   await waitFor(() => expect(window.bandbuddy.rehearsals.startRecording).toHaveBeenCalledOnce())
 }
 
+describe('saving a rehearsal draft before navigation and recording', () => {
+  it('exposes a close-time save that rejects stale or failed writes and clears the handle on unmount', async () => {
+    const saveRef: { current: (() => Promise<boolean>) | null } = { current: null }
+    const old = deferred<typeof fixtureRehearsal>()
+    const save = vi.spyOn(window.bandbuddy.rehearsals, 'save')
+      .mockReturnValueOnce(old.promise)
+      .mockRejectedValueOnce(new Error('disk full'))
+    const room = render(<RehearsalRoom {...props} settings={settings} saveRef={saveRef} />)
+    const name = await screen.findByLabelText('编排单名称')
+    expect(await saveRef.current!()).toBe(true)
+    expect(save).not.toHaveBeenCalled()
+    fireEvent.change(name, { target: { value: '第一版' } })
+    let pending!: Promise<boolean>
+    await act(async () => { pending = saveRef.current!() })
+    expect(save).toHaveBeenCalledOnce()
+    fireEvent.change(name, { target: { value: '最后一版' } })
+    old.resolve({ ...fixtureRehearsal, name: '第一版' })
+    expect(await pending).toBe(false)
+    await act(async () => { expect(await saveRef.current!()).toBe(false) })
+    await act(async () => { expect(await saveRef.current!()).toBe(true) })
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ name: '最后一版' }))
+    room.unmount()
+    expect(saveRef.current).toBeNull()
+  })
+
+  it('keeps a failed draft through a track refresh and permits switching sets after retry', async () => {
+    const api = window.bandbuddy.rehearsals
+    const [first] = await api.list()
+    const other = { ...first!, id: crypto.randomUUID(), name: '另一个编排单' }
+    vi.spyOn(api, 'list').mockResolvedValue([first!, other])
+    const get = vi.spyOn(api, 'get')
+    const save = vi.spyOn(api, 'save').mockRejectedValueOnce(new Error('disk full'))
+    await openRoom()
+    const name = screen.getByLabelText('编排单名称') as HTMLInputElement
+    const switchSet = async () => {
+      fireEvent.click(screen.getByRole('combobox', { name: '选择排练编排单' }))
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: other.name })) })
+    }
+    fireEvent.change(name, { target: { value: '未保存的新名字' } })
+    await switchSet()
+    expect(get).not.toHaveBeenCalledWith(other.id)
+    expect(screen.getByRole('alert').textContent).toContain('改动只保留在当前页面')
+    await act(async () => { fireEvent.blur(screen.getByLabelText('录音轨名称'), { target: { value: '新轨道名' } }) })
+    expect(screen.getByDisplayValue('新轨道名')).toBeTruthy()
+    expect(name.value).toBe('未保存的新名字')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试保存' })) })
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ name: '未保存的新名字' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    get.mockResolvedValueOnce({ ...fixtureRehearsal, ...other })
+    await switchSet()
+    expect((screen.getByLabelText('编排单名称') as HTMLInputElement).value).toBe(other.name)
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['failure', 'success'])('ignores a stale save %s and shares one pending write between actions', async outcome => {
+    const api = window.bandbuddy.rehearsals
+    const old = deferred<typeof fixtureRehearsal>()
+    const save = vi.spyOn(api, 'save').mockReturnValueOnce(old.promise)
+    const create = vi.spyOn(api, 'create')
+    const duplicate = vi.spyOn(api, 'duplicate')
+    await openRoom()
+    const name = screen.getByLabelText('编排单名称') as HTMLInputElement
+    fireEvent.change(name, { target: { value: '旧版本' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '新建' })) })
+    fireEvent.click(screen.getByRole('button', { name: '复制' }))
+    expect(save).toHaveBeenCalledOnce()
+    fireEvent.change(name, { target: { value: '新版本' } })
+    await act(async () => {
+      if (outcome === 'failure') old.reject(new Error('disk full'))
+      else old.resolve({ ...fixtureRehearsal, name: '旧版本' })
+    })
+    expect(name.value).toBe('新版本')
+    expect(create).not.toHaveBeenCalled()
+    expect(duplicate).not.toHaveBeenCalled()
+    expect(props.onToast).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: '设置' })[0]!) })
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ name: '新版本' }))
+    expect(props.onOpenSongSettings).toHaveBeenCalledOnce()
+  })
+
+  it('releases recording preparation after save failure and retries on the next recording attempt', async () => {
+    const save = vi.spyOn(window.bandbuddy.rehearsals, 'save').mockRejectedValueOnce(new Error('disk full'))
+    await openRoom()
+    fireEvent.change(screen.getByLabelText('编排单名称'), { target: { value: '待录音' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '录制' })) })
+    expect(window.bandbuddy.rehearsals.startRecording).not.toHaveBeenCalled()
+    expect(isRecordingLocked()).toBe(false)
+    expect(screen.getByRole('button', { name: '重试保存' })).toBeTruthy()
+    await startRecording()
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(getRecordingSession()?.phase).toBe('recording')
+  })
+})
+
 describe('rehearsal recording survives navigation', () => {
   it('keeps native recording and stable global controls across hiding, pause/resume, settings refresh and stopping', async () => {
     const rendered = await openRoom()

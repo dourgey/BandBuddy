@@ -1,0 +1,132 @@
+.library-page {
+  --record-rule: color-mix(in srgb, var(--ink) 26%, transparent);
+  --record-accent: color-mix(in srgb, #c45025 64%, var(--ink));
+  padding: clamp(12px, 2.6vh, 30px) clamp(20px, 3.45vw, 68px) 98px;
+}
+.library-page .library-hero {
+  margin: 0;
+  padding: 0 5px clamp(12px, 1.9vh, 22px);
+  border-bottom: 1px solid var(--record-rule);
+}
+.library-page .library-hero h1 { font-size: clamp(28px, 2.75vw, 42px); }
+.library-page .library-tools .primary-button, .library-page .record-actions .primary-button {
+  border-radius: 9px; background: var(--ink); color: var(--paper-2); min-height: 40px; font-weight: 600;
+}
+.library-page .primary-button:hover { filter: brightness(1.23); }
+.library-page .recent-section { position: relative; margin: 0; padding: 0; }
+.library-page .recent-section h2 {
+  position: absolute; top: 14px; left: 5px; z-index: 4; margin: 0; line-height: 1.4;
+}
+.library-page .recent-section.is-collapsed h2 { position: static; padding: 10px 4px 2px; }
+.library-page .recent-section .recent-toggle {
+  display: inline-flex; align-items: center; gap: 8px; color: var(--ink); padding: 0;
+  background: none; font: 650 clamp(15px, 1.45vw, 22px)/1.5 var(--sans);
+}
+.recent-records {
+  display: grid; align-items: center; grid-template-columns: 55% minmax(0,1fr) auto;
+  gap: clamp(14px, 2.5vw, 46px); padding: 10px 6px 8px 0;
+  --disc: clamp(170px, min(22.7vw, 32dvh), 348px);
+}
+.record-stage {
+  height: var(--disc); position: relative; margin-left: 11%; isolation: isolate;
+  perspective: 1200px; touch-action: pan-y; user-select: none;
+}
+.record-disc {
+  position: absolute; width: var(--disc); height: var(--disc); display: block;
+  border-radius: 50%; padding: 0; border: 0; left: calc(50% - var(--disc) / 2);
+  background: none; container-type: inline-size; z-index: 2; --x: 0%; --scale: 1; --tilt: 0deg;
+  transform: translateX(var(--x)) rotateY(var(--tilt)) scale(var(--scale));
+  transition: transform .56s cubic-bezier(.2,.76,.24,1), filter .4s, z-index .4s;
+}
+.record-disc[data-side="-1"] { --x: -59%; --scale: .8; --tilt: 17deg; z-index: 1; }
+.record-disc[data-side="1"] { --x: 59%; --scale: .8; --tilt: -17deg; z-index: 1; }
+.record-stage[data-count="2"] .record-disc { margin-left: calc(var(--disc) * -.23); }
+.record-disc:is(:hover,:focus-visible) { filter: brightness(1.15); }
+.record-disc:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+.record-disc > * { pointer-events: none; }
+.record-disc::before {
+  content: ''; position: absolute; width: 102%; height: 8%; bottom: 0; left: -1%; z-index: -1;
+  background: radial-gradient(ellipse closest-side, #18100788, transparent);
+  filter: blur(4px); transform: translateY(25%);
+}
+.library-page .record-disc .vinyl {
+  width: 100%; height: 100%; background: radial-gradient(circle,#171718 0 28%,#0e0e0e 28.5%,#1b1b1b 35%,#121212 83%,#262525);
+  box-shadow: 0 5px 9px #160d0628, inset 0 0 0 1px #171514, inset 0 0 0 3px #ffffff1f, inset 0 0 0 5px #0004;
+}
+.record-disc .vinyl-grooves {
+  inset: 1.2%; border: 0; box-shadow: inset 0 0 0 1px #0008;
+  background: repeating-radial-gradient(circle closest-side,#ffffff08 0, transparent .4px, #0006 1px, transparent 1.6px, #fff1 2.1px),
+    repeating-radial-gradient(circle closest-side, transparent 0 6%, #0003 6.4%, #fff1 7%, transparent 7.8% 13%);
+}
+.record-disc .vinyl-shine {
+  inset: 0; border-radius: 50%; background: conic-gradient(from -12deg, #fff0,#fff2 13%,#fff0 24%,#fff1 29%,#fff0 33%,#fffaee55 41%,#fff0 50%,#fff1 61%,#fff0 71%,#fffcf007 81%,#fff5 89%,#fff0);
+  mask: radial-gradient(circle closest-side,transparent 0 54%, black 55%);
+}
+.record-disc .vinyl-label, .record-disc .record-print { transform: rotate(var(--spin)); transition: transform .78s cubic-bezier(.22,.68,.25,1); }
+.library-page .record-disc .vinyl-label {
+  inset: 23.5%; background-color: var(--record-color); background-size: cover; box-shadow: 0 0 0 2px #000, inset 0 0 0 1px #fff2;
+}
+.record-disc .vinyl-label i { width: 6%; background: #171510; border: 1px solid #fffd; }
+.record-print {
+  position: absolute; inset: 24%; display: grid; justify-items: center; grid-template-rows: 40% 23% 37%;
+  color: var(--record-ink); font-family: var(--serif); font-weight: bold;
+}
+.record-print b, .record-print small { max-width: 77%; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.record-disc[data-side="-1"] .record-print { translate: -4% 0; }
+.record-disc[data-side="1"] .record-print { translate: 4% 0; }
+.record-print b { font-size: 6.4cqw; align-self: center; padding-top: 6%; }
+.record-print small { font-size: 4cqw; align-self: center; }
+.record-print i {
+  width: 82%; height: 85%; align-self: end; opacity: .85; border-bottom: 1px solid;
+  background: repeating-linear-gradient(90deg,currentColor 0 1px,transparent 1px 3px);
+  clip-path: polygon(0 90%,10% 80%,22% 59%,37% 75%,53% 87%,63% 63%,72% 68%,86% 22%,92% 59%,100% 74%,100% 100%,0 100%);
+}
+.record-info { display: flex; align-items: flex-start; flex-direction: column; gap: clamp(4px,1vh,12px); min-width: 0; animation: record-arrive .36s ease-out; }
+.record-info > * { max-width: 100%; }
+.record-info .card-metadata, .record-info h3 button, .record-info time {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.record-info h3 { margin: 0; font: bold clamp(29px,min(3.7vw,5.5vh),58px)/1.2 var(--serif); }
+.record-info h3 button { display: block; text-align: left; max-width: 100%; font: inherit; line-height: inherit; background: transparent; padding: 0; }
+.record-info h3 button:hover { color: var(--accent); }
+.record-info > div.card-metadata { font-size: clamp(15px,1.5vw,24px); }
+.record-info time { font-size: clamp(14px,1.3vw,21px); font-variant-numeric: tabular-nums; }
+.record-actions, .record-pager { display: flex; align-items: center; gap: clamp(8px,1.3vw,20px); }
+.record-actions { margin-top: clamp(4px,1.1vh,14px); }
+.record-actions .primary-button { padding-inline: clamp(14px,1.6vw,24px); min-width: 0; font-size: clamp(14px,1.19vw,19px); }
+.record-actions .record-more, .record-pager button {
+  border-radius: 50%; width: 38px; height: 38px; flex: none; display: grid; place-items: center;
+  background: none; padding: 0;
+}
+.record-pager button { border: 1px solid var(--muted); }
+.record-pager button:hover, .record-actions .record-more:hover { background: var(--surface-muted); }
+.record-pager { padding-right: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.library-page .all-songs { margin-top: 0; }
+.library-page .all-heading { margin: 0; border-color: var(--record-rule); }
+.library-page .library-filters button[aria-pressed=true] { color: var(--record-accent); border-color: currentColor; }
+.library-page .song-table { border-radius: 0; border-color: var(--record-rule); background: transparent; box-shadow: none; }
+.library-page .song-table-head { height: 42px; background: none; border-color: var(--record-rule); color: var(--ink); }
+.library-page .song-row { min-height: 44px; height: clamp(45px,5vh,56px); background: none; border-color: var(--border); }
+.library-page .song-row:hover { background: var(--surface-muted); }
+.library-page .song-cell .vinyl-tiny { width: 31px; height: 31px; box-shadow: 0 2px 4px #0002; }
+.library-page .song-row .song-title { font-weight: 600; }
+@keyframes record-arrive { from { opacity: .35; transform: translateX(8px); } }
+@media(max-width: 980px) {
+  .recent-records { grid-template-columns: 56% minmax(0,1fr); grid-template-rows: 1fr auto; gap: 6px 20px; }
+  .record-stage { grid-row: 1 / 3; margin-left: 14%; }
+  .record-info { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 10px; align-self: end; align-items: center; }
+  .record-info h3, .record-actions { grid-column: 1 / -1; }
+  .record-info h3 { font-size: 28px; }
+  .record-info time { max-width: 16ch; }
+  .record-pager { align-self: start; justify-content: flex-start; padding: 4px 0; }
+  .record-pager button { width: 28px; height: 28px; }
+}
+@media(max-height: 700px) {
+  .library-page .recent-section h2 { top: 8px; }
+  .library-page .recent-section .recent-toggle { font-size: 15px; }
+  .recent-records { --disc: clamp(165px,min(22vw,30vh),220px); }
+}
+@media(prefers-reduced-motion:reduce) {
+  .record-disc, .record-disc .vinyl-label, .record-disc .record-print { transition: none; }
+  .record-info { animation: none; }
+}

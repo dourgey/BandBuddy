@@ -3,9 +3,12 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BandBuddyDatabase, type VocalSplitJobPayload, type StoredStemInput } from '../src/main/database.js'
+import { JobScheduler } from '../src/main/jobs.js'
+import { ImportService } from '../src/main/imports.js'
 import { LEGACY_STEM_ORDER, STEM_ORDER, VOCAL_SPLIT_STEMS, isStemVisible, isTrackAudible, normalizeTrackStates, stemPlaybackGain, type StemType } from '@shared/domain.js'
 import { appSettingsSchema, practiceStateSchema } from '@shared/ipc.js'
 
+vi.mock('electron', () => ({ Notification: { isSupported: () => false } }))
 vi.mock('better-sqlite3', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   class TestDatabase extends DatabaseSync {
@@ -101,6 +104,19 @@ describe('vocal refinement publication', () => {
     expect(db.getSong(id)!.practice.vocalSplitEnabled).toBe(false)
     expect(db.getSong(id)!.stems.filter(stem => (VOCAL_SPLIT_STEMS as readonly StemType[]).includes(stem.type))).toHaveLength(2)
   })
+  it('preserves both completion phases for the initial active version', () => {
+    const { db, id } = setup()
+    db.sqlite.prepare('UPDATE songs SET active_separation_id=NULL WHERE id=?').run(id)
+    const baseJob = db.createJob('separate', id, 'queued', '', {})
+    const published = db.publishBaseSeparationAndQueueGuitar(id, baseJob, 'independent-base', 'cuda', stems(LEGACY_STEM_ORDER), { sourceRelPath: 'source.wav', storageFormat: 'flac24', baseEncodingGain: 1, targetDurationMs: 1000 })
+    const { job, payload } = queue(db, id)
+    db.completeVocalSplit(id, job, payload, stems(VOCAL_SPLIT_STEMS), {})
+    expect(db.getSong(id)!.phase).toBe('基础分轨可练习，细分处理中')
+    db.completeGuitarSplit(id, published.guitarJobId, { baseSeparationId: published.separationId, expectedActiveSeparationId: published.separationId }, 'guitar-only', 'cpu', stems(['acoustic_guitar', 'lead_guitar', 'rhythm_guitar']))
+    expect(db.getSong(id)!.stems).toHaveLength(11)
+    expect(db.getSong(id)!.phase).toBe('分离完成')
+    expect(db.sqlite.prepare('SELECT model_revision FROM separation_runs WHERE id=?').get(published.separationId)).toMatchObject({ model_revision: 'independent-base' })
+  })
   it('keeps vocal and guitar provenance independent when their jobs complete in either order', () => {
     const { db, id } = setup(); const baseJob = db.createJob('separate', id, 'queued', '', {})
     const published = db.publishBaseSeparationAndQueueGuitar(id, baseJob, 'independent-base', 'cuda', stems(LEGACY_STEM_ORDER), { sourceRelPath: 'source.wav', storageFormat: 'flac24', baseEncodingGain: 1, targetDurationMs: 1000 })
@@ -115,15 +131,88 @@ describe('vocal refinement publication', () => {
     expect(db.getSong(id)!.stems).toHaveLength(6)
     expect(db.sqlite.prepare('SELECT model_revision FROM separation_runs WHERE id=?').get(published.separationId)).toMatchObject({ model_revision: 'independent-base' })
   })
+  it('honors a request to enable guitar tracks made after the background job started', () => {
+    const { db, id, base } = setup()
+    const payload = { baseSeparationId: base, expectedActiveSeparationId: base, enableGuitarSplitOnSuccess: false }
+    const job = db.createJob('guitarSplit', id, 'separating', '正在处理', payload)
+    const imports = new ImportService({} as never, db, {} as never, {} as never, {} as never, vi.fn(), vi.fn())
+    expect(imports.requestGuitarSplit(id)).toBe(job)
+    db.completeGuitarSplit(id, job, payload, 'guitar-only', 'cpu', stems(['acoustic_guitar', 'lead_guitar', 'rhythm_guitar']))
+    expect(db.getSong(id)!.practice.guitarSplitEnabled).toBe(true)
+    const { job: vocal, payload: vocalPayload } = queue(db, id)
+    db.setJobState(vocal, 'separating', '处理中', .4)
+    db.completeVocalSplit(id, vocal, vocalPayload, stems(VOCAL_SPLIT_STEMS), {})
+    expect(db.getSong(id)!.phase).toBe('分离完成')
+  })
+  it('skips queued refinements from a superseded base without launching workers or changing the new mix', async () => {
+    const { db, id, base } = setup()
+    const guitar = db.createJob('guitarSplit', id, 'queued', '', { baseSeparationId: base, expectedActiveSeparationId: base })
+    const { job: vocal } = queue(db, id)
+    db.activateSeparation(id, db.createJob('separate', id, 'queued', '', {}), 'new', 'cpu', stems(LEGACY_STEM_ORDER))
+    expect(db.listSongs()[0]).toMatchObject({ guitarSplitStatus: 'missing', vocalSplitStatus: 'missing' })
+    const newSong = db.getSong(id)
+    const runtime = { onChange: vi.fn(), ensureDetected: vi.fn() }
+    const scheduler = new JobScheduler({} as never, db, runtime as never, {} as never,
+      { error: vi.fn() } as never, vi.fn(), vi.fn())
+    scheduler.kick()
+    await vi.waitFor(() => expect(scheduler.isBusy()).toBe(false))
+    for (const job of [guitar, vocal]) {
+      expect(db.getJob(job)).toMatchObject({ status: 'cancelled', errorCode: 'STALE_REFINEMENT' })
+      scheduler.retry(job)
+      expect(db.getJob(job)?.status).toBe('cancelled')
+    }
+    await scheduler.shutdown()
+    expect(db.getSong(id)).toEqual(newSong)
+    expect(runtime.ensureDetected).not.toHaveBeenCalled()
+  })
+  it('does not enqueue two simultaneous attempts when an older failure is retried', async () => {
+    const { db, id } = setup()
+    const { job } = queue(db, id)
+    db.setJobState(job, 'failed', '旧任务', 0)
+    const current = queue(db, id).job
+    const scheduler = new JobScheduler({} as never, db, { onChange: vi.fn() } as never, {} as never,
+      { error: vi.fn() } as never, vi.fn(), vi.fn())
+    scheduler.retry(job, true)
+    expect(db.getJob(job)?.status).toBe('failed')
+    expect(db.getJob(job)?.payload).not.toHaveProperty('deviceOverride')
+    expect(db.activeSeparationJob(id, 'vocalSplit')).toBe(current)
+    await scheduler.shutdown()
+  })
+  it.each(['vocals', 'guitar'] as const)('creates a separate %s candidate and rolls back the fork if enqueue fails', async group => {
+    const { db, id, base } = setup()
+    const paths = { resolveLibraryPath: (root: string, file: string) => path.join(root, file) }
+    const changed = vi.fn(), kick = vi.fn()
+    const imports = new ImportService(paths as never, db, {} as never, {} as never, {} as never, changed, kick)
+    const runs = () => db.sqlite.prepare('SELECT id FROM separation_runs WHERE song_id=?').all(id)
+    const create = vi.spyOn(db, 'createJob').mockImplementationOnce(() => { throw new Error('queue failed') })
+    await expect(imports.refine(id, group, 'fast')).rejects.toThrow('queue failed')
+    create.mockRestore()
+    expect(runs()).toEqual([{ id: base }])
+    expect(changed).not.toHaveBeenCalled()
+    expect(kick).not.toHaveBeenCalled()
+    const job = db.getJob(await imports.refine(id, group, 'fast'))!
+    const version = (job.payload as VocalSplitJobPayload).baseSeparationId
+    expect(job).toMatchObject({ type: group === 'vocals' ? 'vocalSplit' : 'guitarSplit', status: 'queued', payload: { candidate: true } })
+    expect(version).not.toBe(base)
+    expect(db.versionFiles(id, version)).toHaveLength(LEGACY_STEM_ORDER.length)
+    expect(db.separationVersions(id).map(item => item.id)).toEqual([base])
+    expect(db.getSongRow(id)?.active_separation_id).toBe(base)
+    expect(changed).toHaveBeenCalledOnce()
+    expect(kick).toHaveBeenCalledOnce()
+  })
   it('persists measured beats separately and reuses the unaffected stems of a reversible refinement', () => {
     const { db, id, base } = setup()
     const grid = { bpm: 121, beatOffsetMs: 12, confidence: .95, beatsMs: [12,505,1000], downbeatsMs: [12] }
     db.saveBeatGrid(id, grid)
+    const before = db.getSong(id)
     const version = db.forkVersion(id, base, 'vocals', 'model')
     const job = db.queueVocalSplit(id, 'a'.repeat(64), 'mel-karaoke-aufr33-viperx', 'flac24', false, version)!
     expect(db.separationVersions(id).map(v => v.id)).toEqual([base])
+    db.setJobState(job, 'separating', '细分中', .25)
+    expect(db.getSong(id)).toEqual(before)
     db.completeVocalSplit(id, job, db.getJob(job)!.payload as VocalSplitJobPayload, stems(VOCAL_SPLIT_STEMS), {})
     expect(db.getSongRow(id)!.active_separation_id).toBe(base)
+    expect(db.getSong(id)).toEqual(before)
     const old = db.getActiveStemFiles(id)
     const song = db.selectVersion(id, version)
     expect(song.beatGrid).toEqual(grid)

@@ -1,0 +1,4 @@
+# Additional imports exercised by the score adapter tests.
+-r tests/requirements.txt
+safetensors==0.7.0
+huggingface-hub==0.36.0

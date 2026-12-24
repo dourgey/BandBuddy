@@ -356,6 +356,9 @@ def command_separate_demucs(args: argparse.Namespace, batch=None) -> None:
         separator, reused = batch.get(model_root, demucs_callback)
     preparation_ms = round((time.perf_counter() - started) * 1000)
     emit("progress", stage="separating", progress=0.01, message="正在生成基础分轨")
+    if getattr(args, 'seed', None) is not None:
+        import random
+        random.seed(args.seed)
     _, separated = separator.separate_tensor(torch.from_numpy(mix), sr=SAMPLE_RATE)
     if set(separated) != set(SIX_STEMS):
         raise RuntimeError(f"UNEXPECTED_STEMS:{sorted(separated)}")
@@ -374,6 +377,11 @@ def command_separate_demucs(args: argparse.Namespace, batch=None) -> None:
     del separated, separator
     if args.device == "cuda":
         torch.cuda.empty_cache()
+    practice = {}
+    if getattr(args, "practice_dir", None):
+        from practice_flac import prepare_base
+        emit("progress", stage="postprocessing", progress=.97, message="正在生成练习分轨和波形")
+        practice = {"practice": prepare_base(outputs, statistics, args.practice_dir, expected_frames)}
     emit("progress", stage="postprocessing", progress=1.0, message="基础分轨完成")
     emit(
         "result",
@@ -383,6 +391,7 @@ def command_separate_demucs(args: argparse.Namespace, batch=None) -> None:
         channels=2,
         frames=expected_frames,
         device=args.device,
+        **practice,
         reusedModel=reused,
         modelPreparationMs=preparation_ms,
     )
@@ -662,12 +671,15 @@ def parser() -> argparse.ArgumentParser:
     ensure = commands.add_parser("ensure-model")
     ensure.add_argument("--model-root", required=True)
 
-    for name in ("separate", "separate-demucs", "separate-guitar", "separate-vocals"):
+    for name in ("separate", "separate-demucs", "separate-subroformer", "separate-guitar", "separate-vocals"):
         separate = commands.add_parser(name)
         separate.add_argument("--input", required=True)
         separate.add_argument("--output", required=True)
         separate.add_argument("--model-root", required=True)
         separate.add_argument("--device", choices=("cuda", "mps", "cpu"), required=True)
+        if name == "separate-demucs":
+            separate.add_argument("--practice-dir", help="Write six playback FLACs and waveforms to a new directory")
+            separate.add_argument("--seed", type=int, help="Reproduce the base model's temporal shift")
         separate.add_argument(
             "--quality",
             choices=("fast", "balanced", "high"),
@@ -710,6 +722,15 @@ def main(argv=None, batch=None) -> int:
     if hasattr(args, "output"):
         os.environ["BANDBUDDY_MEMORY_DIR"] = str(Path(args.output).resolve() / ".scratch")
     try:
+        if (args.command == 'separate-demucs' and args.device == 'cuda' and os.name == 'nt' and
+                os.environ.get('BANDBUDDY_LOCAL_SIX') == '1'):
+            # A source checkout can opt into its own trained local model for this launch.
+            experiment = SOURCE_ROOT.parent / 'experiments/distillation'
+            if (experiment / 'local_library_cli.py').is_file():
+                sys.path.insert(0, str(experiment))
+                from local_library_cli import desktop_worker
+                desktop_worker(args, emit)
+                return 0
         if args.command not in ("ensure-model", "probe"):
             import torch
             torch.set_num_threads(max(1, int(os.environ.get("BANDBUDDY_CPU_THREADS", "2"))))
@@ -723,6 +744,18 @@ def main(argv=None, batch=None) -> int:
             command_separate(args)
         elif args.command == "separate-demucs":
             command_separate_demucs(args, batch)
+        elif args.command == "separate-subroformer":
+            from offline_subroformer import separate
+            # The desktop sends SIGTERM on Unix. Unwind temporary WAV writers
+            # through the same cancellation path as an interactive interrupt.
+            import signal
+            def cancel(_signal, _frame):
+                raise KeyboardInterrupt
+            previous = signal.signal(signal.SIGTERM, cancel)
+            try:
+                separate(args, emit)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
         elif args.command == "separate-guitar":
             command_separate_guitar(args)
         elif args.command == "separate-vocals":

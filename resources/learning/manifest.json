@@ -4,8 +4,8 @@
     {
       "id": "shared",
       "title": "共享基础",
-      "description": "乐理、节奏与听觉的共同语言。",
-      "context": "同一概念，多种乐器：选择标签查看发音、指法与音乐角色的差异。",
+      "description": "从零认音名、数拍子、看懂和弦。可切换乐器看例子。",
+      "context": "选一种乐器，跟着例子听一听、试一试。",
       "stages": [
         {
           "title": "音高与基本动作",
@@ -13,17 +13,20 @@
             {
               "id": "shared-1",
               "title": "音名、半音与全音",
-              "document": "documents/shared/shared-1.json"
+              "document": "documents/shared/shared-1.json",
+              "keywords": "乐理入门 零基础 升号 降号 黑键 白键 十二平均律"
             },
             {
               "id": "shared-2",
               "title": "八度、实际音高与弦序",
-              "document": "documents/shared/shared-2.json"
+              "document": "documents/shared/shared-2.json",
+              "keywords": "高八度 低八度 空弦"
             },
             {
               "id": "shared-3",
               "title": "音程、调号与调性中心",
-              "document": "documents/shared/shared-3.json"
+              "document": "documents/shared/shared-3.json",
+              "keywords": "调号 升降号 主音 什么调"
             },
             {
               "id": "shared-4",
@@ -38,7 +41,8 @@
             {
               "id": "shared-6",
               "title": "制音、音长与休止",
-              "document": "documents/shared/shared-6.json"
+              "document": "documents/shared/shared-6.json",
+              "keywords": "止音 消音 闷音"
             }
           ]
         },
@@ -48,17 +52,20 @@
             {
               "id": "shared-7",
               "title": "拍点与拍号",
-              "document": "documents/shared/shared-7.json"
+              "document": "documents/shared/shared-7.json",
+              "keywords": "怎么数拍子 数拍 节拍 节拍器 BPM 4/4 3/4 6/8 强弱拍"
             },
             {
               "id": "shared-8",
               "title": "八分、十六分与三连音",
-              "document": "documents/shared/shared-8.json"
+              "document": "documents/shared/shared-8.json",
+              "keywords": "八分音符 十六分音符 节奏细分"
             },
             {
               "id": "shared-9",
               "title": "切分、重音与稀疏提示",
-              "document": "documents/shared/shared-9.json"
+              "document": "documents/shared/shared-9.json",
+              "keywords": "反拍 弱拍 后半拍"
             }
           ]
         },
@@ -83,17 +90,20 @@
             {
               "id": "shared-13",
               "title": "五声音阶与短旋律",
-              "document": "documents/shared/shared-13.json"
+              "document": "documents/shared/shared-13.json",
+              "keywords": "五声调式 pentatonic"
             },
             {
               "id": "shared-14",
               "title": "大调、自然小调与听感对比",
-              "document": "documents/shared/shared-14.json"
+              "document": "documents/shared/shared-14.json",
+              "keywords": "大调和小调 大小调"
             },
             {
               "id": "shared-15",
               "title": "调式与和声背景",
-              "document": "documents/shared/shared-15.json"
+              "document": "documents/shared/shared-15.json",
+              "keywords": "多利亚 Dorian"
             }
           ]
         },
@@ -123,12 +133,14 @@
             {
               "id": "shared-19",
               "title": "三和弦的构成与转位",
-              "document": "documents/shared/shared-19.json"
+              "document": "documents/shared/shared-19.json",
+              "keywords": "和弦入门 大三和弦 小三和弦 根音 三音 五音 C和弦"
             },
             {
               "id": "shared-20",
               "title": "七和弦与琶音",
-              "document": "documents/shared/shared-20.json"
+              "document": "documents/shared/shared-20.json",
+              "keywords": "Cmaj7 C7 Cm7 大七 属七 小七"
             },
             {
               "id": "shared-21",
@@ -143,7 +155,8 @@
             {
               "id": "shared-22",
               "title": "听辨、读谱与唱回",
-              "document": "documents/shared/shared-22.json"
+              "document": "documents/shared/shared-22.json",
+              "keywords": "练耳 听音 视唱"
             },
             {
               "id": "shared-23",
@@ -162,7 +175,7 @@
     {
       "id": "guitar",
       "title": "吉他",
-      "description": "从清晰发音，到演奏、音色与完整作品。",
+      "description": "从调音和按弦开始，练伴奏、独奏，再学调音色和录音。",
       "context": "六弦标准定弦 E–A–D–G–B–E（低音到高音）；电吉他与原声吉他分别讲解。",
       "stages": [
         {
@@ -171,17 +184,20 @@
             {
               "id": "guitar-outline-0-1",
               "title": "乐器认识与基础动作",
-              "document": "documents/guitar/guitar-outline-0-1.json"
+              "document": "documents/guitar/guitar-outline-0-1.json",
+              "keywords": "入门 零基础 持琴 姿势 按弦 打品 杂音"
             },
             {
               "id": "guitar-outline-0-2",
               "title": "调音与最基本读谱",
-              "document": "documents/guitar/guitar-outline-0-2.json"
+              "document": "documents/guitar/guitar-outline-0-2.json",
+              "keywords": "调音器 调弦 定弦 音不准 跑音 六线谱 五线谱 TAB 识谱"
             },
             {
               "id": "guitar-outline-0-3",
               "title": "最小设备系统",
-              "document": "documents/guitar/guitar-outline-0-3.json"
+              "document": "documents/guitar/guitar-outline-0-3.json",
+              "keywords": "设备 连接 接线 无声 没声音"
             },
             {
               "id": "guitar-outline-0-4",
@@ -196,17 +212,20 @@
             {
               "id": "guitar-outline-1-1",
               "title": "单音与双手协调",
-              "document": "documents/guitar/guitar-outline-1-1.json"
+              "document": "documents/guitar/guitar-outline-1-1.json",
+              "keywords": "拨片 交替拨弦"
             },
             {
               "id": "guitar-outline-1-2",
               "title": "和弦与伴奏",
-              "document": "documents/guitar/guitar-outline-1-2.json"
+              "document": "documents/guitar/guitar-outline-1-2.json",
+              "keywords": "换和弦 和弦转换 和弦图 开放和弦 强力和弦 扫弦"
             },
             {
               "id": "guitar-outline-1-3",
               "title": "节奏与读谱",
-              "document": "documents/guitar/guitar-outline-1-3.json"
+              "document": "documents/guitar/guitar-outline-1-3.json",
+              "keywords": "扫弦 数拍 节拍器"
             },
             {
               "id": "guitar-outline-1-4",
@@ -226,12 +245,14 @@
             {
               "id": "guitar-outline-2-1",
               "title": "制音与发音长度",
-              "document": "documents/guitar/guitar-outline-2-1.json"
+              "document": "documents/guitar/guitar-outline-2-1.json",
+              "keywords": "闷音 消音 杂音 palm mute"
             },
             {
               "id": "guitar-outline-2-2",
               "title": "和弦扩展",
-              "document": "documents/guitar/guitar-outline-2-2.json"
+              "document": "documents/guitar/guitar-outline-2-2.json",
+              "keywords": "横按 大横按 F和弦"
             },
             {
               "id": "guitar-outline-2-3",
@@ -246,12 +267,14 @@
             {
               "id": "guitar-outline-2-5",
               "title": "过载、失真、Boost 与 EQ",
-              "document": "documents/guitar/guitar-outline-2-5.json"
+              "document": "documents/guitar/guitar-outline-2-5.json",
+              "keywords": "均衡器 失真效果器 overdrive distortion"
             },
             {
               "id": "guitar-outline-2-6",
               "title": "乐器维护基础",
-              "document": "documents/guitar/guitar-outline-2-6.json"
+              "document": "documents/guitar/guitar-outline-2-6.json",
+              "keywords": "换弦 琴弦 保养"
             }
           ]
         },
@@ -261,27 +284,32 @@
             {
               "id": "guitar-outline-3-1",
               "title": "旋律技术",
-              "document": "documents/guitar/guitar-outline-3-1.json"
+              "document": "documents/guitar/guitar-outline-3-1.json",
+              "keywords": "推弦 揉弦 滑音 击弦 勾弦"
             },
             {
               "id": "guitar-outline-3-2",
               "title": "音阶与句法",
-              "document": "documents/guitar/guitar-outline-3-2.json"
+              "document": "documents/guitar/guitar-outline-3-2.json",
+              "keywords": "五声音阶"
             },
             {
               "id": "guitar-outline-3-3",
               "title": "布鲁斯与短独奏",
-              "document": "documents/guitar/guitar-outline-3-3.json"
+              "document": "documents/guitar/guitar-outline-3-3.json",
+              "keywords": "solo 蓝调"
             },
             {
               "id": "guitar-outline-3-4",
               "title": "压缩与噪声门",
-              "document": "documents/guitar/guitar-outline-3-4.json"
+              "document": "documents/guitar/guitar-outline-3-4.json",
+              "keywords": "压缩器 降噪 gate"
             },
             {
               "id": "guitar-outline-3-5",
               "title": "延迟与混响",
-              "document": "documents/guitar/guitar-outline-3-5.json"
+              "document": "documents/guitar/guitar-outline-3-5.json",
+              "keywords": "delay reverb 回声"
             },
             {
               "id": "guitar-outline-3-6",
@@ -321,12 +349,14 @@
             {
               "id": "guitar-outline-4-6",
               "title": "音箱模拟、箱体与 IR",
-              "document": "documents/guitar/guitar-outline-4-6.json"
+              "document": "documents/guitar/guitar-outline-4-6.json",
+              "keywords": "脉冲响应 箱体模拟"
             },
             {
               "id": "guitar-outline-4-7",
               "title": "音频接口与软件录音",
-              "document": "documents/guitar/guitar-outline-4-7.json"
+              "document": "documents/guitar/guitar-outline-4-7.json",
+              "keywords": "声卡 DAW 录吉他 延迟"
             }
           ]
         },
@@ -336,12 +366,14 @@
             {
               "id": "guitar-outline-5-1",
               "title": "独立学习与扒谱",
-              "document": "documents/guitar/guitar-outline-5-1.json"
+              "document": "documents/guitar/guitar-outline-5-1.json",
+              "keywords": "听写 听歌找音"
             },
             {
               "id": "guitar-outline-5-2",
               "title": "移调与编配",
-              "document": "documents/guitar/guitar-outline-5-2.json"
+              "document": "documents/guitar/guitar-outline-5-2.json",
+              "keywords": "变调夹 转调"
             },
             {
               "id": "guitar-outline-5-3",
@@ -435,7 +467,7 @@
     {
       "id": "bass",
       "title": "贝斯",
-      "description": "用低音、音长与律动支撑音乐。",
+      "description": "学会让每个音准时响、准时停，和底鼓一起稳住节奏。",
       "context": "四弦贝斯 · 标准定弦 E1–A1–D2–G2（第四弦到第一弦）",
       "stages": [
         {
@@ -444,12 +476,14 @@
             {
               "id": "bass-1",
               "title": "持琴与有效按弦",
-              "document": "documents/bass/bass-1.json"
+              "document": "documents/bass/bass-1.json",
+              "keywords": "入门 零基础 打品"
             },
             {
               "id": "bass-2",
               "title": "标准定弦、弦序与低音谱",
-              "document": "documents/bass/bass-2.json"
+              "document": "documents/bass/bass-2.json",
+              "keywords": "调音 调弦 空弦 四弦贝斯 五线谱"
             },
             {
               "id": "bass-3",
@@ -459,7 +493,8 @@
             {
               "id": "bass-4",
               "title": "双手制音与音长",
-              "document": "documents/bass/bass-4.json"
+              "document": "documents/bass/bass-4.json",
+              "keywords": "消音 杂音 闷音"
             }
           ]
         },
@@ -484,7 +519,8 @@
             {
               "id": "bass-8",
               "title": "与底鼓配合和律动留白",
-              "document": "documents/bass/bass-8.json"
+              "document": "documents/bass/bass-8.json",
+              "keywords": "跟鼓 节奏 配合"
             }
           ]
         },
@@ -529,7 +565,8 @@
             {
               "id": "bass-15",
               "title": "Walking Bass 的四拍路径",
-              "document": "documents/bass/bass-15.json"
+              "document": "documents/bass/bass-15.json",
+              "keywords": "行走贝斯 走动低音"
             },
             {
               "id": "bass-16",
@@ -549,7 +586,8 @@
             {
               "id": "bass-18",
               "title": "Slap、Pop 与制音分工",
-              "document": "documents/bass/bass-18.json"
+              "document": "documents/bass/bass-18.json",
+              "keywords": "拍弦 勾弦"
             },
             {
               "id": "bass-19",
@@ -574,7 +612,8 @@
             {
               "id": "bass-22",
               "title": "音色、EQ 与压缩",
-              "document": "documents/bass/bass-22.json"
+              "document": "documents/bass/bass-22.json",
+              "keywords": "均衡器 压缩器"
             },
             {
               "id": "bass-23",
@@ -593,7 +632,7 @@
     {
       "id": "ukulele",
       "title": "尤克里里",
-      "description": "从和弦伴奏到旋律与声部连接。",
+      "description": "先学换和弦与扫弦，再试着边弹边唱、给旋律配伴奏。",
       "context": "四弦尤克里里 · 高 G 定弦 G4–C4–E4–A4（第四弦到第一弦）",
       "stages": [
         {
@@ -602,12 +641,14 @@
             {
               "id": "ukulele-1",
               "title": "持琴、轻按与清晰起音",
-              "document": "documents/ukulele/ukulele-1.json"
+              "document": "documents/ukulele/ukulele-1.json",
+              "keywords": "入门 零基础 按弦"
             },
             {
               "id": "ukulele-2",
               "title": "高 G 定弦、弦序与读谱",
-              "document": "documents/ukulele/ukulele-2.json"
+              "document": "documents/ukulele/ukulele-2.json",
+              "keywords": "调音 调弦 空弦"
             },
             {
               "id": "ukulele-3",
@@ -627,17 +668,20 @@
             {
               "id": "ukulele-5",
               "title": "C、Am、F、G 的构成与抓形",
-              "document": "documents/ukulele/ukulele-5.json"
+              "document": "documents/ukulele/ukulele-5.json",
+              "keywords": "和弦入门 C和弦"
             },
             {
               "id": "ukulele-6",
               "title": "共同动作与换和弦",
-              "document": "documents/ukulele/ukulele-6.json"
+              "document": "documents/ukulele/ukulele-6.json",
+              "keywords": "和弦转换"
             },
             {
               "id": "ukulele-7",
               "title": "下上扫弦与空扫",
-              "document": "documents/ukulele/ukulele-7.json"
+              "document": "documents/ukulele/ukulele-7.json",
+              "keywords": "扫弦节奏"
             },
             {
               "id": "ukulele-8",
@@ -751,7 +795,7 @@
     {
       "id": "blues",
       "title": "布鲁斯",
-      "description": "十二小节、Shuffle 与即兴句法。",
+      "description": "听懂十二小节的和弦走向，用短句练问答和即兴。",
       "context": "以十二小节、节奏与问答为共同框架，按乐器选择演奏方法。",
       "stages": [
         {
@@ -760,17 +804,20 @@
             {
               "id": "blues-1",
               "title": "布鲁斯的来源、形式与听感",
-              "document": "documents/blues/blues-1.json"
+              "document": "documents/blues/blues-1.json",
+              "keywords": "蓝调 起源"
             },
             {
               "id": "blues-2",
               "title": "十二小节与 I7–IV7–V7",
-              "document": "documents/blues/blues-2.json"
+              "document": "documents/blues/blues-2.json",
+              "keywords": "12小节"
             },
             {
               "id": "blues-3",
               "title": "Straight、Shuffle、Swing 与 12/8",
-              "document": "documents/blues/blues-3.json"
+              "document": "documents/blues/blues-3.json",
+              "keywords": "摇摆节奏 摇摆律动"
             }
           ]
         },
@@ -839,7 +886,7 @@
     {
       "id": "ensemble",
       "title": "跨乐器基础",
-      "description": "拍点、听觉与合奏的共同基础",
+      "description": "准备和别人合奏？从一起数拍、听声部，练到整首配合。",
       "context": "拍点、听觉、乐理与合奏：按自己的乐器理解和应用。",
       "stages": [
         {
@@ -853,7 +900,8 @@
             {
               "id": "ensemble-C01-2",
               "title": "内部拍点与静音",
-              "document": "documents/ensemble/ensemble-C01-2.json"
+              "document": "documents/ensemble/ensemble-C01-2.json",
+              "keywords": "节拍不稳 节奏不稳 跟不上节拍 抢拍 拖拍 节拍器"
             }
           ]
         },
@@ -863,7 +911,8 @@
             {
               "id": "ensemble-C02-1",
               "title": "时值、休止与延音",
-              "document": "documents/ensemble/ensemble-C02-1.json"
+              "document": "documents/ensemble/ensemble-C02-1.json",
+              "keywords": "休止符 延音线"
             },
             {
               "id": "ensemble-C02-2",
@@ -943,12 +992,14 @@
             {
               "id": "ensemble-C07-1",
               "title": "难点拆解与诊断",
-              "document": "documents/ensemble/ensemble-C07-1.json"
+              "document": "documents/ensemble/ensemble-C07-1.json",
+              "keywords": "卡住 练不好 慢练"
             },
             {
               "id": "ensemble-C07-2",
               "title": "记忆与随机入口",
-              "document": "documents/ensemble/ensemble-C07-2.json"
+              "document": "documents/ensemble/ensemble-C07-2.json",
+              "keywords": "背谱"
             }
           ]
         },
@@ -972,7 +1023,7 @@
     {
       "id": "drums",
       "title": "鼓",
-      "description": "拍点、四肢协调、律动与完整鼓组编配",
+      "description": "从握棒和回弹开始，练手脚配合、加花和回到第一拍。",
       "context": "架子鼓 · 原声鼓与电子鼓",
       "stages": [
         {
@@ -982,7 +1033,8 @@
             {
               "id": "ensemble-D01-1",
               "title": "鼓组位置与握棒",
-              "document": "documents/drums/ensemble-D01-1.json"
+              "document": "documents/drums/ensemble-D01-1.json",
+              "keywords": "入门 零基础 鼓棒 坐姿"
             },
             {
               "id": "ensemble-D01-2",
@@ -1023,12 +1075,14 @@
             {
               "id": "ensemble-D05-1",
               "title": "后拍与律动骨架",
-              "document": "documents/drums/ensemble-D05-1.json"
+              "document": "documents/drums/ensemble-D05-1.json",
+              "keywords": "动次打次 基本节奏"
             },
             {
               "id": "ensemble-D08-1",
               "title": "鼓谱图例与声部读取",
-              "document": "documents/drums/ensemble-D08-1.json"
+              "document": "documents/drums/ensemble-D08-1.json",
+              "keywords": "看鼓谱 识谱 读谱"
             },
             {
               "id": "ensemble-D-S2",
@@ -1044,12 +1098,14 @@
             {
               "id": "ensemble-D02-2",
               "title": "复合跳与重音",
-              "document": "documents/drums/ensemble-D02-2.json"
+              "document": "documents/drums/ensemble-D02-2.json",
+              "keywords": "paradiddle"
             },
             {
               "id": "ensemble-D07-1",
               "title": "加花长度与准确回归",
-              "document": "documents/drums/ensemble-D07-1.json"
+              "document": "documents/drums/ensemble-D07-1.json",
+              "keywords": "过门 fill"
             },
             {
               "id": "ensemble-D07-2",
@@ -1101,7 +1157,8 @@
             {
               "id": "ensemble-D06-1",
               "title": "主击、幽灵音与平衡",
-              "document": "documents/drums/ensemble-D06-1.json"
+              "document": "documents/drums/ensemble-D06-1.json",
+              "keywords": "ghost note"
             },
             {
               "id": "ensemble-D06-2",
@@ -1218,7 +1275,7 @@
     {
       "id": "piano",
       "title": "钢琴",
-      "description": "读谱、触键、多声部与独立作品",
+      "description": "用琴键认五线谱，练双手配合、踏板和旋律的强弱。",
       "context": "钢琴 · 实际音高 · 中央 C = C4",
       "stages": [
         {
@@ -1228,12 +1285,14 @@
             {
               "id": "ensemble-P01-1",
               "title": "触键、离键与释放",
-              "document": "documents/piano/ensemble-P01-1.json"
+              "document": "documents/piano/ensemble-P01-1.json",
+              "keywords": "入门 零基础 手型 琴键"
             },
             {
               "id": "ensemble-P02-1",
               "title": "键位锚点与大谱表",
-              "document": "documents/piano/ensemble-P02-1.json"
+              "document": "documents/piano/ensemble-P02-1.json",
+              "keywords": "五线谱 识谱 读谱 中央C 高音谱号 低音谱号"
             },
             {
               "id": "ensemble-P-S1",
@@ -1264,7 +1323,8 @@
             {
               "id": "ensemble-P05-1",
               "title": "双手独立与声部时值",
-              "document": "documents/piano/ensemble-P05-1.json"
+              "document": "documents/piano/ensemble-P05-1.json",
+              "keywords": "左右手 双手配合"
             },
             {
               "id": "ensemble-P11-1",
@@ -1295,7 +1355,8 @@
             {
               "id": "ensemble-P07-1",
               "title": "延音踏板与和声清晰度",
-              "document": "documents/piano/ensemble-P07-1.json"
+              "document": "documents/piano/ensemble-P07-1.json",
+              "keywords": "踩踏板 换踏板"
             },
             {
               "id": "ensemble-P-S3",
@@ -1459,7 +1520,7 @@
     {
       "id": "keyboard",
       "title": "现代键盘",
-      "description": "和弦伴奏、音色、编配与现场系统",
+      "description": "给歌曲配和弦，选音色、分键盘，准备乐队演出。",
       "context": "现代键盘 · 实际音高 · 自动伴奏为可选支线",
       "stages": [
         {
@@ -1469,7 +1530,8 @@
             {
               "id": "ensemble-K01-1",
               "title": "键位、音域与级数",
-              "document": "documents/keyboard/ensemble-K01-1.json"
+              "document": "documents/keyboard/ensemble-K01-1.json",
+              "keywords": "入门 零基础"
             },
             {
               "id": "ensemble-K02-1",
@@ -1479,7 +1541,8 @@
             {
               "id": "ensemble-K10-1",
               "title": "MIDI、音源与音频路径",
-              "document": "documents/keyboard/ensemble-K10-1.json"
+              "document": "documents/keyboard/ensemble-K10-1.json",
+              "keywords": "无声 没声音 接线"
             },
             {
               "id": "ensemble-K-S1",
@@ -1705,7 +1768,7 @@
     {
       "id": "synth",
       "title": "合成器",
-      "description": "声音原理、合成方式、调制与音色设计",
+      "description": "听懂旋钮怎样改变声音，从一个简单波形做出自己的音色。",
       "context": "建议先掌握共享基础中的音名、音程与节拍，再按 9 个阶段学习 36 课。操作示例可在你使用的软硬件合成器中完成；参数数值仅作为起点，具体名称、范围与触发行为以设备手册为准。",
       "stages": [
         {
@@ -1715,7 +1778,8 @@
             {
               "id": "synth-01",
               "title": "合成器、音源与控制器",
-              "document": "documents/synth/synth-01.json"
+              "document": "documents/synth/synth-01.json",
+              "keywords": "入门 零基础 无声 没声音"
             },
             {
               "id": "synth-02",
@@ -1725,7 +1789,8 @@
             {
               "id": "synth-03",
               "title": "振幅、分贝与增益结构",
-              "document": "documents/synth/synth-03.json"
+              "document": "documents/synth/synth-03.json",
+              "keywords": "响度 音量 dB"
             },
             {
               "id": "synth-04",
@@ -1746,7 +1811,8 @@
             {
               "id": "synth-06",
               "title": "振荡器、混音与失谐",
-              "document": "documents/synth/synth-06.json"
+              "document": "documents/synth/synth-06.json",
+              "keywords": "OSC"
             },
             {
               "id": "synth-07",
@@ -1756,7 +1822,8 @@
             {
               "id": "synth-08",
               "title": "滤波器类型、斜率与共振",
-              "document": "documents/synth/synth-08.json"
+              "document": "documents/synth/synth-08.json",
+              "keywords": "低通 高通 cutoff 截止频率"
             }
           ]
         },
@@ -1767,7 +1834,8 @@
             {
               "id": "synth-09",
               "title": "ADSR 与振幅包络",
-              "document": "documents/synth/synth-09.json"
+              "document": "documents/synth/synth-09.json",
+              "keywords": "起音 衰减 保持 释放 attack decay sustain release"
             },
             {
               "id": "synth-10",
@@ -1777,7 +1845,8 @@
             {
               "id": "synth-11",
               "title": "LFO、同步与重触发",
-              "document": "documents/synth/synth-11.json"
+              "document": "documents/synth/synth-11.json",
+              "keywords": "低频振荡器"
             },
             {
               "id": "synth-12",
@@ -1819,7 +1888,8 @@
             {
               "id": "synth-17",
               "title": "FM、载波与调制器",
-              "document": "documents/synth/synth-17.json"
+              "document": "documents/synth/synth-17.json",
+              "keywords": "调频合成"
             },
             {
               "id": "synth-18",

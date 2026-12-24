@@ -4,10 +4,11 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
-import { GUITAR_SPLIT_STEMS, LEGACY_STEM_ORDER, VOCAL_SPLIT_STEMS, type StemStorageFormat, type StemType } from '@shared/domain.js'
+import { FOUR_STEM_ORDER, GUITAR_SPLIT_STEMS, LEGACY_STEM_ORDER, VOCAL_SPLIT_STEMS, type StemStorageFormat, type StemType } from '@shared/domain.js'
 import { BandBuddyDatabase, type StoredStemInput } from '../src/main/database.js'
 import { JobScheduler } from '../src/main/jobs.js'
 import { ImportService } from '../src/main/imports.js'
+import { RuntimeManager } from '../src/main/runtime.js'
 import { MediaService } from '../src/main/media.js'
 import { AppPaths } from '../src/main/paths.js'
 import { removeTestAnalysisWorker, testAnalysisWorker } from './helpers/analysis-worker.js'
@@ -83,6 +84,12 @@ async function setup(format: StemStorageFormat = 'flac24') {
   let beforeVerify: (() => Promise<void> | void) | undefined, busy = false
   const runWorker = vi.fn(async (args: string[]) => {
     const value = (key: string): string => args[args.indexOf(key) + 1]!
+    if (args[0] === 'separate-subroformer') {
+      return { code: 0, error: null, result: {
+        files: Object.fromEntries(FOUR_STEM_ORDER.map(type => [type, value('--input')])),
+        stats: Object.fromEntries(FOUR_STEM_ORDER.map(type => [type, { peak: .4 }])), frames
+      } }
+    }
     if (args[0] === 'separate-demucs' || args[0] === 'separate-guitar') {
       const types = args[0] === 'separate-demucs' ? LEGACY_STEM_ORDER : GUITAR_SPLIT_STEMS
       return { code: 0, error: null, result: {
@@ -112,7 +119,7 @@ async function setup(format: StemStorageFormat = 'flac24') {
     await writeFile(files.lead_vocals!, lead); await writeFile(files.backing_vocals!, backing)
     return { code: 0, error: null, result: { frames: inputFrames, files, stats: { lead_vocals: { peak: 1.2 }, backing_vocals: { peak: .8 } } } }
   })
-  const runtime = { onChange: vi.fn(), ensureDetected: vi.fn().mockResolvedValue({ status: 'ready', selectedDevice: 'cpu' }), getInfo: () => ({ status: 'ready', selectedDevice: 'cpu' }), runWorker }
+  const runtime = { prepareOfflineFour: vi.fn(), onChange: vi.fn(), ensureDetected: vi.fn().mockResolvedValue({ status: 'ready', selectedDevice: 'cpu' }), getInfo: () => ({ status: 'ready', selectedDevice: 'cpu' }), runWorker }
   const completed = vi.fn()
   const busyRead = vi.fn(() => busy)
   const scheduler = new JobScheduler(paths, db, runtime as never, media, logger as never, vi.fn(), vi.fn(), vi.fn(), completed, busyRead)
@@ -120,10 +127,10 @@ async function setup(format: StemStorageFormat = 'flac24') {
   const hash = createHash('sha256').update(await readFile(input)).digest('hex')
   const job = db.queueVocalSplit(id, hash, 'mel-karaoke-aufr33-viperx', format)!
   const imports = new ImportService(paths, db, media, runtime as never, logger as never, vi.fn(), vi.fn())
-  return { root, db, id, base, baseStems, job, media, scheduler, runWorker, completed, runtime, busyRead, imports,
+  return { root, paths, logger, db, id, base, baseStems, job, media, scheduler, runWorker, completed, runtime, busyRead, imports,
     setBeforeVerify(fn: () => Promise<void> | void) { beforeVerify = fn }, setBusy(value: boolean) { busy = value },
-    async finish(status: string, targetJob = job) {
-      await vi.waitFor(() => expect(['completed', 'failed', 'cancelled']).toContain(db.getJob(targetJob)?.status), { timeout: 15000, interval: 25 })
+    async finish(status: string, targetJob = job, timeout = 15000) {
+      await vi.waitFor(() => expect(['completed', 'failed', 'cancelled']).toContain(db.getJob(targetJob)?.status), { timeout, interval: 25 })
       expect(db.getJob(targetJob)?.status, JSON.stringify({ job: db.getJob(targetJob), failures: logger.error.mock.calls })).toBe(status)
       await vi.waitFor(() => expect(existsSync(path.join(root, db.getJob(targetJob)!.songId!, '.tasks', targetJob))).toBe(false))
     }
@@ -131,6 +138,77 @@ async function setup(format: StemStorageFormat = 'flac24') {
 }
 
 const hasTools = existsSync(path.join(process.cwd(), 'resources/bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'))
+describe.skipIf(!hasTools)('offline separation modes', () => {
+  it('publishes a four-track candidate without phantom guitar jobs and switches back without losing the original', async () => {
+    const f = await setup()
+    await f.scheduler.cancel(f.job)
+    f.db.savePractice({ ...f.db.getSong(f.id)!.practice, selectedStem: 'guitar', listen: 'solo' })
+    const job = f.imports.reSeparate(f.id, 'subroformer')
+    expect(() => f.imports.reSeparate(f.id, 'auto')).toThrow('已有分轨任务')
+    f.scheduler.kick()
+    await f.finish('completed', job)
+    expect(f.runtime.prepareOfflineFour).toHaveBeenCalledOnce()
+    expect(f.runWorker).toHaveBeenCalledOnce()
+    const [candidate] = f.db.separationVersions(f.id)
+    expect(candidate).toMatchObject({ tracks: 4, active: false, pending: false })
+    expect(f.db.getSong(f.id)!.stems).toHaveLength(6)
+    const four = f.db.selectVersion(f.id, candidate!.id)
+    expect(four.practice).toMatchObject({ selectedStem: 'vocals', listen: 'mix', guitarSplitEnabled: false })
+    expect(four.stems.map(s => s.type).sort()).toEqual([...FOUR_STEM_ORDER].sort())
+    expect(() => f.imports.requestGuitarSplit(f.id)).toThrow('没有独立吉他轨')
+    expect(f.db.selectVersion(f.id, f.base).stems).toHaveLength(6)
+  }, 25000)
+
+  it('keeps a four-track request blocked when only native six is present, including after restart', async () => {
+    const f = await setup()
+    await f.scheduler.cancel(f.job)
+    f.runtime.getInfo = () => ({ nativeSix: true, status: 'missing', selectedDevice: 'cpu' })
+    const job = f.imports.reSeparate(f.id, 'subroformer')
+    const old = f.db.createJob('separate', f.id, 'blockedRuntime', 'old', { sourceRelPath: 'saved-vocals.wav' })
+    expect(f.db.unblockBaseJobs()).toBe(1)
+    expect(f.db.getJob(old)?.status).toBe('queued')
+    expect(f.db.getJob(job)?.status).toBe('blockedRuntime')
+    expect(f.db.getSong(f.id)!.status).toBe('ready')
+  })
+
+  it.skipIf(!process.env.BANDBUDDY_OFFLINE_FIXTURE)('runs both engines through import, FFmpeg, the database and version switching', async () => {
+    const f = await setup()
+    await f.scheduler.cancel(f.job)
+    f.runtime.getInfo = () => ({ nativeSix: true, status: 'missing', selectedDevice: 'cpu' })
+    Object.assign(f.runtime, { pythonExecutable: () => path.join(f.root, 'no-python') })
+    const bundled = process.env.BANDBUDDY_OFFLINE_RESOURCES
+    if (bundled) f.paths.separationDirectory = () => path.join(bundled, 'separation', 'win32-x64')
+    const imported = await f.imports.importSource({ filePath: process.env.BANDBUDDY_OFFLINE_FIXTURE, separationMode: 'auto' })
+    const id = imported.songId!
+    f.scheduler.kick()
+    await f.finish('completed', imported.jobId!, 100000)
+    expect(f.runtime.ensureDetected).not.toHaveBeenCalled()
+    expect(f.runWorker).not.toHaveBeenCalled()
+    const [original] = f.db.separationVersions(id)
+    expect(original).toMatchObject({ active: true, tracks: 6, pending: false, model: 'htdemucs-6s-onnx-23b89985' })
+    expect(f.db.getSong(id)!.stems).toHaveLength(6)
+    if (!process.env.BANDBUDDY_OFFLINE_PYTHON || !process.env.BANDBUDDY_OFFLINE_MODELS) return
+    const models = process.env.BANDBUDDY_OFFLINE_MODELS
+    expect(existsSync(path.join(models, 'subroformer', 'perceptual-fp16.safetensors'))).toBe(true)
+    f.db.saveSettings({ ...f.db.getSettings(), modelRoot: models, highQualityStems: true })
+    Object.assign(f.paths, { cacheRoot: f.root })
+    const real = new RuntimeManager(f.paths, f.db, f.logger as never)
+    real.pythonExecutable = () => process.env.BANDBUDDY_OFFLINE_PYTHON!
+    if (bundled) real.workerScript = () => path.join(bundled, 'worker', 'worker.py')
+    Object.assign(f.runtime, { getInfo: () => ({ status: 'ready', selectedDevice: 'cuda', nativeSix: true }),
+      runWorker: real.runWorker.bind(real), prepareOfflineFour: real.prepareOfflineFour.bind(real) })
+    try {
+      const job = f.imports.reSeparate(id, 'subroformer')
+      f.scheduler.kick()
+      await f.finish('completed', job, 100000)
+      const [four] = f.db.separationVersions(id)
+      expect(four).toMatchObject({ active: false, tracks: 4, pending: false })
+      expect(f.db.selectVersion(id, four!.id).stems).toHaveLength(4)
+      expect(f.db.selectVersion(id, original!.id).stems).toHaveLength(6)
+    } finally { await real.shutdown() }
+  }, 220000)
+})
+
 describe.skipIf(!hasTools)('vocal task lifecycle with real FFmpeg and isolated library', () => {
   it.each([
     ['fast', 'mel-karaoke-aufr33-viperx'], ['high', 'bs-karaoke-frazer-becruily']

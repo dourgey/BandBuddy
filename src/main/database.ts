@@ -15,6 +15,7 @@ import {
   type VocalModelId,
   type VocalSplitCompleted,
   LEGACY_STEM_ORDER,
+  FOUR_STEM_ORDER,
   createDefaultRecordingAudioSettings,
   createDefaultPracticeState,
   normalizeSelectedStemForGuitarMode,
@@ -27,6 +28,7 @@ import {
   type JobStatus,
   type MusicalKeyAnalysis,
   type MusicalKeySource,
+  type PlaybackSong,
   type PracticeState,
   type RecordingTake,
   type RecordingDeviceSnapshot,
@@ -40,6 +42,7 @@ import {
 } from '@shared/domain.js'
 import { parseLyrics } from '@shared/lyrics.js'
 import { RUNTIME_SOURCE_PRESETS } from '@shared/runtime-sources.js'
+import { finishedStatuses } from './job-state.js'
 import type {
   RehearsalItem,
   RehearsalRecordingTake,
@@ -50,6 +53,28 @@ import type {
   RehearsalSetSummary,
   SaveRehearsalRequest
 } from '@shared/rehearsal.js'
+
+export const RUNNING_JOB_STATUSES: readonly JobStatus[] = ['preparing', 'separating', 'transcribing', 'postprocessing', 'cancelling']
+export const RUNNING_JOB_STATUS_PARAMS = RUNNING_JOB_STATUSES.map(() => '?').join(', ')
+const ACTIVE_JOB_CONDITION = `status IN ('queued', 'blockedRuntime', ${RUNNING_JOB_STATUS_PARAMS})`
+
+// The startup probe and repair must agree. Old interrupted attempts are history,
+// not evidence that a new run or an already playable version needs repair.
+export const INTERRUPTED_SONG_IDS = `
+  SELECT song.id FROM jobs AS job JOIN songs AS song ON song.id = job.song_id
+  WHERE job.status = 'interrupted'
+    AND job.rowid = (SELECT rowid FROM jobs WHERE song_id = song.id AND type = job.type
+      ORDER BY created_at DESC, rowid DESC LIMIT 1)
+    AND (
+      (song.active_separation_id IS NULL AND job.type IN ('separate', 'normalizeStems')
+        AND (song.status != 'failed' OR song.phase IS NOT '任务已中断'))
+      OR (song.active_separation_id IS NOT NULL AND job.type IN ('guitarSplit', 'vocalSplit')
+        AND COALESCE(json_extract(job.payload_json, '$.baseSeparationId'), song.active_separation_id) = song.active_separation_id
+        AND (song.status != 'ready' OR song.progress != 1 OR song.phase = '基础分轨可练习，细分处理中')
+        AND NOT EXISTS (SELECT 1 FROM jobs WHERE song_id = song.id AND type IN ('guitarSplit', 'vocalSplit')
+          AND status IN ('queued', 'blockedRuntime') AND json_extract(payload_json, '$.baseSeparationId') = song.active_separation_id))
+    )
+`
 
 /** Only serializable paths are needed by the database and its startup worker. */
 export interface DatabasePaths {
@@ -595,7 +620,22 @@ export const DATABASE_MIGRATIONS = [
    CREATE TABLE score_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
    ALTER TABLE jobs ADD COLUMN score_project_id TEXT;
    CREATE INDEX jobs_score_project_idx ON jobs(score_project_id);`,
-  `CREATE TABLE song_beats (song_id TEXT PRIMARY KEY REFERENCES songs(id) ON DELETE CASCADE, grid_json TEXT NOT NULL);`
+  `CREATE INDEX IF NOT EXISTS jobs_created_idx ON jobs(created_at);`,
+  `CREATE INDEX songs_favorite_order_idx ON songs(COALESCE(last_practiced_at, updated_at) DESC, id)
+     WHERE favorite = 1;
+   CREATE INDEX songs_processing_order_idx ON songs(COALESCE(last_practiced_at, updated_at) DESC, id)
+     WHERE status IN ('blockedRuntime', 'queued', 'processing');
+   ALTER TABLE songs ADD COLUMN library_search_text TEXT;
+   DROP INDEX IF EXISTS songs_library_order_idx;
+   CREATE INDEX songs_library_order_idx ON songs(COALESCE(last_practiced_at, updated_at) DESC, id, library_search_text);
+   CREATE INDEX songs_search_pending_idx ON songs(library_search_text) WHERE library_search_text IS NULL;
+   CREATE TRIGGER songs_search_invalidate AFTER UPDATE OF title, artist ON songs
+     WHEN OLD.title IS NOT NEW.title OR OLD.artist IS NOT NEW.artist
+     BEGIN UPDATE songs SET library_search_text = NULL WHERE rowid = NEW.rowid; END;`,
+  // The two existing v16 databases shipped different changes. Apply both
+  // idempotently so either history upgrades without rewriting user data.
+  `CREATE TABLE IF NOT EXISTS song_beats (song_id TEXT PRIMARY KEY REFERENCES songs(id) ON DELETE CASCADE, grid_json TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS jobs_created_idx ON jobs(created_at);`
 
 ]
 
@@ -618,6 +658,8 @@ function parseDeviceSnapshot(row: RecordingTakeRow): RecordingDeviceSnapshot {
     : JSON.parse(row.input_channels_json) as number[]
   return {
     backend: saved.backend ?? row.backend,
+    ...(Number.isFinite(saved.initialAlignmentOffsetMs) ? { initialAlignmentOffsetMs: saved.initialAlignmentOffsetMs } : {}),
+    ...(saved.segment ? { segment: saved.segment } : {}),
     ...(saved.compactRecording ? { compactRecording: true, clockCorrectionRatio: saved.clockCorrectionRatio ?? 1 } : {}),
     inputDeviceId: saved.inputDeviceId ?? '',
     inputDeviceName: saved.inputDeviceName ?? row.input_device_name,
@@ -651,6 +693,8 @@ export interface LibraryPageResult {
 
 const SUMMARY_COLUMNS = 'id, title, artist, duration_ms, artwork_rel_path, favorite, status, progress, phase, active_separation_id, created_at, updated_at, last_practiced_at'
 const LIBRARY_ORDER = 'COALESCE(last_practiced_at, updated_at) DESC, id'
+const RECENT_ORDER = 'last_practiced_at DESC, id'
+const LIBRARY_SEARCH_SCHEMA_VERSION = 17
 
 export class BandBuddyDatabase {
   readonly sqlite: Database.Database
@@ -665,7 +709,11 @@ export class BandBuddyDatabase {
       this.sqlite.pragma('journal_mode = WAL')
       this.sqlite.pragma('foreign_keys = ON')
       this.sqlite.pragma('busy_timeout = 5000')
+      // Read frequently scanned pages directly from the OS cache. SQLite maps
+      // only existing pages and can fall back to ordinary reads.
+      this.sqlite.pragma('mmap_size = 67108864')
       this.sqlite.function('bb_casefold', { deterministic: true }, (value: unknown) => String(value ?? '').toLocaleLowerCase())
+      this.sqlite.function('bb_lower', { deterministic: true }, (value: unknown) => String(value ?? '').toLowerCase())
       if (options.prepared) this.assertPreparedSchema()
       else {
         this.backupBeforeMigrate()
@@ -716,9 +764,11 @@ export class BandBuddyDatabase {
     DATABASE_MIGRATIONS.forEach((migration, index) => {
       const version = index + 1
       if (version <= current.version) return
-      const statements = migration.split(';').map((statement) => statement.trim()).filter(Boolean)
       this.orm.transaction((transaction) => {
-        for (const statement of statements) transaction.run(statement)
+        // Let SQLite parse trigger bodies, whose internal semicolons aren't
+        // statement boundaries. This connection shares the ORM transaction.
+        this.sqlite.exec(migration)
+        if (version >= LIBRARY_SEARCH_SCHEMA_VERSION) this.refreshSongSearch()
         transaction.run(sql`INSERT INTO schema_version(version, applied_at) VALUES (${version}, ${new Date().toISOString()})`)
       })
     })
@@ -729,18 +779,15 @@ export class BandBuddyDatabase {
     this.sqlite.prepare(`
       UPDATE jobs SET status = 'interrupted', phase = '应用异常退出，可重新尝试',
         error_code = 'APP_INTERRUPTED', error_message = '应用在任务完成前退出', finished_at = ?
-      WHERE status IN ('preparing', 'separating', 'transcribing', 'postprocessing', 'cancelling')
-    `).run(now)
+      WHERE status IN (${RUNNING_JOB_STATUS_PARAMS})
+    `).run(now, ...RUNNING_JOB_STATUSES)
     this.sqlite.prepare(`
-      UPDATE songs SET status = 'ready', progress = 1,
-        phase = '细分未完成，基础分轨可继续', updated_at = ?
-      WHERE active_separation_id IS NOT NULL
-        AND id IN (SELECT song_id FROM jobs WHERE status = 'interrupted' AND type IN ('guitarSplit', 'vocalSplit'))
-    `).run(now)
-    this.sqlite.prepare(`
-      UPDATE songs SET status = 'failed', phase = '任务已中断', updated_at = ?
-      WHERE active_separation_id IS NULL
-        AND id IN (SELECT song_id FROM jobs WHERE status = 'interrupted' AND type != 'transcribe' AND song_id IS NOT NULL)
+      UPDATE songs SET
+        status = CASE WHEN active_separation_id IS NULL THEN 'failed' ELSE 'ready' END,
+        progress = CASE WHEN active_separation_id IS NULL THEN progress ELSE 1 END,
+        phase = CASE WHEN active_separation_id IS NULL THEN '任务已中断' ELSE '细分未完成，基础分轨可继续' END,
+        updated_at = ?
+      WHERE id IN (${INTERRUPTED_SONG_IDS})
     `).run(now)
   }
 
@@ -804,20 +851,36 @@ export class BandBuddyDatabase {
   }
 
   createSong(input: CreateSongInput, id = randomUUID()): string {
+    this.sqlite.transaction(() => this.insertSong(input, id))()
+    return id
+  }
+
+  createSongWithJob(
+    input: CreateSongInput & { status: 'queued' | 'blockedRuntime'; phase: string },
+    id: string,
+    type: 'separate' | 'normalizeStems',
+    payload: unknown
+  ): string {
+    return this.sqlite.transaction(() => {
+      this.insertSong(input, id)
+      return this.createJob(type, id, input.status, input.phase, payload)
+    })()
+  }
+
+  private insertSong(input: CreateSongInput, id: string): void {
     const now = new Date().toISOString()
     this.sqlite.prepare(`
       INSERT INTO songs(
         id, title, artist, source_rel_path, source_hash, source_format, duration_ms, sample_rate,
-        channels, artwork_rel_path, status, phase, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        channels, artwork_rel_path, status, phase, created_at, updated_at, library_search_text
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, input.title, input.artist, input.sourceRelPath, input.sourceHash, input.sourceFormat,
       input.durationMs, input.sampleRate, input.channels, input.artworkRelPath, input.status,
-      input.phase ?? null, now, now
+      input.phase ?? null, now, now, `${input.title}\n${input.artist}`.toLowerCase()
     )
-    const state = createDefaultPracticeState(id)
-    this.writePractice(state, true)
-    return id
+    // Initial mix defaults are not a practice session.
+    this.writePractice(createDefaultPracticeState(id), false)
   }
 
   findBySourceHash(hash: string): SongSummary | null {
@@ -830,24 +893,34 @@ export class BandBuddyDatabase {
   }
 
   listSongs(query = '', filter: 'all' | 'favorite' | 'processing' | 'recent' = 'all'): SongSummary[] {
-    const { where, values } = this.libraryFilter(query, filter)
-    const rows = this.sqlite.prepare(`SELECT ${SUMMARY_COLUMNS} FROM songs ${where} ORDER BY ${LIBRARY_ORDER}`).all(...values) as SongRow[]
+    const { where, values, order } = this.libraryFilter(query, filter)
+    const rows = this.sqlite.prepare(`SELECT ${SUMMARY_COLUMNS} FROM songs ${where} ORDER BY ${order}`).all(...values) as SongRow[]
     return this.summarizeSongs(rows)
+  }
+
+  listPlaybackSongs(songId?: string): PlaybackSong[] {
+    return this.sqlite.prepare(`
+      SELECT id, title, artist, status, duration_ms AS durationMs, phase,
+        CASE WHEN artwork_rel_path <> '' THEN 'bandbuddy-media://song/' || id || '/artwork' END AS artworkUrl,
+        updated_at AS updatedAt, last_practiced_at AS lastPracticedAt
+      FROM songs ${songId ? 'WHERE id = ?' : `ORDER BY ${LIBRARY_ORDER}`}
+    `).all(...(songId ? [songId] : [])) as PlaybackSong[]
   }
 
   listSongsPage(input: LibraryPageRequest = {}): LibraryPageResult {
     const limit = Number.isFinite(input.limit) ? Math.min(200, Math.max(1, Math.trunc(input.limit!))) : 80
     const offset = Number.isFinite(input.offset) ? Math.max(0, Math.trunc(input.offset!)) : 0
-    const { where, values } = this.libraryFilter(input.query ?? '', input.filter ?? 'all')
+    const { where, values, order } = this.libraryFilter(input.query ?? '', input.filter ?? 'all')
     const { total } = this.sqlite.prepare(`SELECT COUNT(*) AS total FROM songs ${where}`).get(...values) as { total: number }
-    const rows = this.sqlite.prepare(`SELECT ${SUMMARY_COLUMNS} FROM songs ${where} ORDER BY ${LIBRARY_ORDER} LIMIT ? OFFSET ?`).all(...values, limit, offset) as SongRow[]
+    if (offset >= total) return { items: [], total, offset, limit }
+    const rows = this.sqlite.prepare(`SELECT ${SUMMARY_COLUMNS} FROM songs ${where} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...values, limit, offset) as SongRow[]
     const items = this.summarizeSongs(rows)
     return { items: input.filter === 'recent' ? this.resumeSummaries(items) : items, total, offset, limit }
   }
 
   recentSongs(limit = 3): SongSummary[] {
     const count = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.trunc(limit))) : 3
-    const rows = this.sqlite.prepare(`SELECT ${SUMMARY_COLUMNS} FROM songs WHERE last_practiced_at IS NOT NULL ORDER BY last_practiced_at DESC, id LIMIT ?`).all(count) as SongRow[]
+    const rows = this.sqlite.prepare(`SELECT ${SUMMARY_COLUMNS} FROM songs WHERE last_practiced_at IS NOT NULL ORDER BY ${RECENT_ORDER} LIMIT ?`).all(count) as SongRow[]
     return this.resumeSummaries(this.summarizeSongs(rows))
   }
 
@@ -860,20 +933,33 @@ export class BandBuddyDatabase {
     return songs.map(song => labels.has(song.id) ? { ...song, resumeLabel: labels.get(song.id) } : song)
   }
 
-  private libraryFilter(query: string, filter: LibraryPageRequest['filter']): { where: string; values: string[] } {
+  private refreshSongSearch(): void {
+    // The partial index is empty between imports/renames. Plain SQLite
+    // writers can invalidate keys without having to register JS functions.
+    if (this.sqlite.prepare('SELECT 1 FROM songs WHERE library_search_text IS NULL LIMIT 1').get()) {
+      this.sqlite.exec('UPDATE songs SET library_search_text = bb_lower(title || char(10) || artist) WHERE library_search_text IS NULL')
+    }
+  }
+
+  private libraryFilter(query: string, filter: LibraryPageRequest['filter']) {
     const predicates: string[] = []
     const values: string[] = []
     const normalized = query.trim().toLocaleLowerCase()
     if (normalized) {
-      // instr treats '%' and '_' literally; Unicode folding preserves the
-      // previous substring search semantics rather than SQLite's ASCII lower().
-      predicates.push("instr(bb_casefold(title || char(10) || artist), ?) > 0")
+      // instr treats '%' and '_' literally. Cache locale-independent Unicode
+      // lowercase only. Turkish, Azeri and Lithuanian have special casing.
+      if (/^(tr|az|lt)(-|$)/i.test(Intl.DateTimeFormat().resolvedOptions().locale)) {
+        predicates.push('instr(bb_casefold(title || char(10) || artist), ?) > 0')
+      } else {
+        this.refreshSongSearch()
+        predicates.push('instr(library_search_text, ?) > 0')
+      }
       values.push(normalized)
     }
     if (filter === 'favorite') predicates.push('favorite = 1')
     if (filter === 'processing') predicates.push("status IN ('blockedRuntime', 'queued', 'processing')")
     if (filter === 'recent') predicates.push('last_practiced_at IS NOT NULL')
-    return { where: predicates.length ? `WHERE ${predicates.join(' AND ')}` : '', values }
+    return { where: predicates.length ? `WHERE ${predicates.join(' AND ')}` : '', values, order: filter === 'recent' ? RECENT_ORDER : LIBRARY_ORDER }
   }
 
   private summarizeSongs(rows: SongRow[]): SongSummary[] {
@@ -890,12 +976,24 @@ export class BandBuddyDatabase {
           stems.set(record.separation_id, group)
         }
       }
-      const records = this.sqlite.prepare(`SELECT id, (SELECT status FROM jobs WHERE song_id = songs.id AND type = 'guitarSplit' AND COALESCE(json_extract(payload_json, '$.baseSeparationId'), songs.active_separation_id) = songs.active_separation_id ORDER BY created_at DESC, rowid DESC LIMIT 1) AS status FROM songs WHERE id IN (${batch.map(() => '?').join(',')})`).all(...batch.map(row => row.id)) as Array<{ id: string; status: JobStatus | null }>
-      for (const record of records) if (record.status) latestJobs.set(record.id, record.status)
-      const vocalJobs = this.sqlite.prepare(`SELECT id, (SELECT status FROM jobs WHERE song_id = songs.id AND type = 'vocalSplit' AND json_extract(payload_json, '$.baseSeparationId') = songs.active_separation_id ORDER BY created_at DESC, rowid DESC LIMIT 1) AS status FROM songs WHERE id IN (${batch.map(() => '?').join(',')})`).all(...batch.map(row => row.id)) as Array<{ id: string; status: JobStatus | null }>
-      for (const record of vocalJobs) if (record.status) latestJobs.set(`${record.id}:vocal`, record.status)
+      for (const type of ['guitarSplit', 'vocalSplit'] as const) {
+        const required = type === 'guitarSplit' ? GUITAR_SPLIT_STEMS : VOCAL_SPLIT_STEMS
+        const missing = batch.filter(row => {
+          if (!row.active_separation_id) return false
+          const available = stems.get(row.active_separation_id)
+          return !required.every(stem => available?.some(item => item.type === stem))
+        })
+        if (!missing.length) continue
+        const records = this.sqlite.prepare(`
+          SELECT id, (SELECT status FROM jobs WHERE song_id = songs.id AND type = ?
+            AND COALESCE(json_extract(payload_json, '$.baseSeparationId'), CASE WHEN type = 'guitarSplit' THEN songs.active_separation_id END) = songs.active_separation_id
+            ORDER BY created_at DESC, rowid DESC LIMIT 1) AS status
+          FROM songs WHERE id IN (${missing.map(() => '?').join(',')})
+        `).all(type, ...missing.map(row => row.id)) as Array<{ id: string; status: JobStatus | null }>
+        for (const record of records) if (record.status) latestJobs.set(`${record.id}:${type}`, record.status)
+      }
     }
-    return rows.map(row => this.songRowToSummary(row, stems.get(row.active_separation_id ?? '') ?? [], latestJobs.get(row.id) ?? null, latestJobs.get(`${row.id}:vocal`) ?? null))
+    return rows.map(row => this.songRowToSummary(row, stems.get(row.active_separation_id ?? '') ?? [], latestJobs.get(`${row.id}:guitarSplit`) ?? null, latestJobs.get(`${row.id}:vocalSplit`) ?? null))
   }
 
   getSong(id: string): SongDetail | null {
@@ -924,6 +1022,10 @@ export class BandBuddyDatabase {
         : normalizeSelectedStemForVocalMode(normalizeSelectedStemForGuitarMode(savedPractice.selectedStem ?? defaults.selectedStem, guitarSplitEnabled), vocalSplitEnabled),
       tracks: normalizeTrackStates(savedPractice.tracks),
       trackOrder: normalizeTrackOrder(savedPractice.trackOrder, recordingTracks.map((track) => track.id))
+    }
+    if (practice.selectedStem && stems.length && !stems.some(stem => stem.type === practice.selectedStem)) {
+      practice.selectedStem = stems.find(stem => stem.type === 'vocals')?.type ?? stems[0]!.type
+      practice.listen = 'mix'
     }
     const grid = this.sqlite.prepare('SELECT grid_json FROM song_beats WHERE song_id=?').get(id) as { grid_json: string } | undefined
     return {
@@ -972,17 +1074,23 @@ export class BandBuddyDatabase {
       phase: row.phase,
       stemTypes: stemRows.map((stem) => stem.type),
       stemNames: Object.fromEntries(stemRows.filter((stem) => stem.name).map((stem) => [stem.type, stem.name!])),
-      guitarSplitStatus: this.guitarSplitStatus(row.id, stemRows.map((stem) => stem.type), latestJob),
-      vocalSplitStatus: this.refinementStatus(row.id, stemRows.map(stem => stem.type), latestVocalJob),
+      guitarSplitStatus: this.refinementStatus(row, 'guitarSplit', stemRows.map(stem => stem.type), latestJob),
+      vocalSplitStatus: this.refinementStatus(row, 'vocalSplit', stemRows.map(stem => stem.type), latestVocalJob),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       lastPracticedAt: row.last_practiced_at
     }
   }
 
-  private refinementStatus(songId: string, types: StemType[], supplied?: JobStatus | null): GuitarSplitStatus {
-    if (VOCAL_SPLIT_STEMS.every(type => types.includes(type))) return 'ready'
-    const latest = supplied === undefined ? (this.sqlite.prepare("SELECT status FROM jobs WHERE song_id = ? AND type = 'vocalSplit' AND json_extract(payload_json, '$.baseSeparationId') = (SELECT active_separation_id FROM songs WHERE id = jobs.song_id) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(songId) as { status: JobStatus } | undefined)?.status : supplied
+  private refinementStatus(song: SongRow, kind: 'guitarSplit' | 'vocalSplit', types: StemType[], supplied?: JobStatus | null): GuitarSplitStatus {
+    const required = kind === 'guitarSplit' ? GUITAR_SPLIT_STEMS : VOCAL_SPLIT_STEMS
+    if (required.every(type => types.includes(type))) return 'ready'
+    if (!song.active_separation_id) return 'missing'
+    const latest = supplied === undefined ? (this.sqlite.prepare(`
+      SELECT status FROM jobs WHERE song_id = ? AND type = ?
+        AND COALESCE(json_extract(payload_json, '$.baseSeparationId'), CASE WHEN type = 'guitarSplit' THEN ? END) = ?
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(song.id, kind, song.active_separation_id, song.active_separation_id) as { status: JobStatus } | undefined)?.status : supplied
     if (!latest || latest === 'completed') return 'missing'
     return ['failed', 'cancelled', 'interrupted'].includes(latest) ? 'failed' : 'pending'
   }
@@ -1089,23 +1197,18 @@ export class BandBuddyDatabase {
         }, false)
       }
       this.sqlite.prepare("UPDATE jobs SET status='completed', phase='主唱与和声细分完成', progress=1, finished_at=? WHERE id=?").run(now, jobId)
-      this.sqlite.prepare("UPDATE songs SET status='ready', progress=1, updated_at=? WHERE id=?").run(now, songId)
+      if (!payload.candidate) this.finishRefinement(songId, now)
     })()
     return { songId, baseSeparationId: payload.baseSeparationId, refinementId, enableVocalSplitOnSuccess }
   }
 
-  private guitarSplitStatus(songId: string, activeStemTypes: StemType[], suppliedStatus?: JobStatus | null): GuitarSplitStatus {
-    const available = new Set(activeStemTypes)
-    if (GUITAR_SPLIT_STEMS.every((stem) => available.has(stem))) return 'ready'
-    const latest = suppliedStatus === undefined ? this.sqlite.prepare(`
-      SELECT status FROM jobs WHERE song_id = ? AND type = 'guitarSplit'
-        AND (json_extract(payload_json, '$.baseSeparationId') IS NULL OR json_extract(payload_json, '$.baseSeparationId') = (SELECT active_separation_id FROM songs WHERE id=jobs.song_id))
-        ORDER BY created_at DESC, rowid DESC LIMIT 1
-    `).get(songId) as { status: JobStatus } | undefined : suppliedStatus ? { status: suppliedStatus } : undefined
-    if (!latest) return 'missing'
-    if (['queued', 'blockedRuntime', 'preparing', 'separating', 'transcribing', 'postprocessing', 'cancelling'].includes(latest.status)) return 'pending'
-    if (['failed', 'cancelled', 'interrupted'].includes(latest.status)) return 'failed'
-    return 'missing'
+  private finishRefinement(songId: string, now: string): void {
+    const song = this.getSongSummary(songId)
+    if (!song) return
+    const states = [song.guitarSplitStatus, song.vocalSplitStatus]
+    const phase = states.includes('pending') ? '基础分轨可练习，细分处理中'
+      : states.includes('failed') ? '细分未完成，基础分轨可继续' : '分离完成'
+    this.sqlite.prepare("UPDATE songs SET status='ready', progress=1, phase=?, updated_at=? WHERE id=?").run(phase, now, songId)
   }
 
   private stemRowToRecord = (row: StemRow): StemRecord => ({
@@ -1218,9 +1321,51 @@ export class BandBuddyDatabase {
     return id
   }
 
+  // Keep song names local to the task panel and payloads out of renderer events.
+  listTaskSummaries(jobId?: string, activeOnly = false, limit?: number): JobRecord[] {
+    const select = `
+      SELECT j.id, j.song_id, j.score_project_id, j.type, j.status, j.phase, j.progress,
+             j.error_code, j.error_message, j.created_at, j.started_at, j.finished_at, s.title AS song_title
+      FROM jobs j LEFT JOIN songs s ON s.id = j.song_id
+      WHERE j.type != 'transcribe'
+    `
+    const read = (clause: string, ...params: (string | number)[]): JobRecord[] => {
+      const rows = this.sqlite.prepare(`${select} ${clause}`).all(...params) as Array<JobRow & { song_title: string | null }>
+      return rows.map(row => ({ ...this.jobRowToRecord(row), ...(row.song_title ? { songTitle: row.song_title } : {}) }))
+    }
+    if (jobId) return read('AND j.id = ?', jobId)
+    const order = 'ORDER BY j.created_at DESC, j.rowid DESC'
+    if (!activeOnly && limit === undefined) return read(order)
+    const active = read(`AND j.${ACTIVE_JOB_CONDITION} ${order}`, ...RUNNING_JOB_STATUSES)
+    if (activeOnly || !limit) return active
+    const history = read(`AND NOT (j.${ACTIVE_JOB_CONDITION}) ${order} LIMIT ?`, ...RUNNING_JOB_STATUSES, limit)
+    return [...active, ...history]
+  }
+
+  activeSongJobIds(songId: string): string[] {
+    const rows = this.sqlite.prepare(`SELECT id FROM jobs WHERE song_id = ? AND type != 'transcribe' AND ${ACTIVE_JOB_CONDITION}`)
+      .all(songId, ...RUNNING_JOB_STATUSES) as { id: string }[]
+    return rows.map(row => row.id)
+  }
+
+  hasBlockedSeparationJobs(): boolean {
+    return Boolean(this.sqlite.prepare("SELECT 1 FROM jobs WHERE status = 'blockedRuntime' AND type != 'transcribe' LIMIT 1").get())
+  }
+
   listJobs(): JobRecord[] {
     const rows = this.sqlite.prepare('SELECT * FROM jobs ORDER BY created_at DESC').all() as JobRow[]
     return rows.map(this.jobRowToRecord)
+  }
+
+  activeSeparationJob(songId: string, type: 'separate' | 'guitarSplit' | 'vocalSplit'): string | null {
+    const row = this.sqlite.prepare(`
+      SELECT j.id FROM jobs j JOIN songs s ON s.id = j.song_id
+      WHERE j.song_id = ? AND j.type = ?
+        AND j.status IN ('queued', 'blockedRuntime', 'preparing', 'separating', 'postprocessing')
+        AND (j.type = 'separate' OR json_extract(j.payload_json, '$.baseSeparationId') = s.active_separation_id)
+      ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1
+    `).get(songId, type) as { id: string } | undefined
+    return row?.id ?? null
   }
 
   getJob(id: string): (JobRecord & { payload: unknown }) | null {
@@ -1238,14 +1383,19 @@ export class BandBuddyDatabase {
   }
 
   nextQueuedJob(liveAudio = false): (JobRecord & { payload: unknown }) | null {
-    const row = this.sqlite.prepare("SELECT * FROM jobs WHERE status = 'queued' AND (? = 0 OR type NOT IN ('separate','guitarSplit','vocalSplit','transcribe')) ORDER BY created_at, rowid LIMIT 1").get(liveAudio ? 1 : 0) as JobRow | undefined
+    // Keep queued score projects dormant while the score service is unavailable.
+    const row = this.sqlite.prepare(`
+      SELECT * FROM jobs WHERE status = 'queued' AND type != 'transcribe'
+        AND (? = 0 OR type NOT IN ('separate', 'guitarSplit', 'vocalSplit'))
+      ORDER BY created_at, rowid LIMIT 1
+    `).get(liveAudio ? 1 : 0) as JobRow | undefined
     return row ? { ...this.jobRowToRecord(row), payload: JSON.parse(row.payload_json) as unknown } : null
   }
 
   setJobState(id: string, status: JobStatus, phase: string, progress: number, errorCode: string | null = null, errorMessage: string | null = null): void {
     const now = new Date().toISOString()
     const started = ['preparing', 'separating', 'transcribing', 'postprocessing'].includes(status) ? now : null
-    const finished = ['completed', 'failed', 'cancelled', 'interrupted'].includes(status) ? now : null
+    const finished = finishedStatuses.includes(status) ? now : null
     this.sqlite.prepare(`
       UPDATE jobs SET status = ?, phase = ?, progress = ?, error_code = ?, error_message = ?,
         started_at = COALESCE(started_at, ?), finished_at = COALESCE(?, finished_at) WHERE id = ?
@@ -1253,26 +1403,35 @@ export class BandBuddyDatabase {
     const row = this.sqlite.prepare(`
       SELECT jobs.song_id, jobs.type, songs.active_separation_id
       FROM jobs LEFT JOIN songs ON songs.id = jobs.song_id WHERE jobs.id = ?
+        AND (jobs.type NOT IN ('guitarSplit', 'vocalSplit') OR
+          COALESCE(json_extract(jobs.payload_json, '$.baseSeparationId'), songs.active_separation_id) = songs.active_separation_id)
     `).get(id) as { song_id: string | null; type: JobRecord['type']; active_separation_id: string | null } | undefined
-    if (row?.song_id && ['guitarSplit', 'vocalSplit'].includes(row.type) && row.active_separation_id) {
-      const songPhase = ['failed', 'cancelled', 'interrupted'].includes(status)
-        ? '细分未完成，基础分轨可继续'
-        : '基础分轨可练习，细分处理中'
-      this.sqlite.prepare("UPDATE songs SET status = 'ready', progress = 1, phase = ?, updated_at = ? WHERE id = ?")
-        .run(songPhase, now, row.song_id)
+    if (row?.song_id && ['guitarSplit', 'vocalSplit'].includes(row.type) && row.active_separation_id && errorCode !== 'STALE_REFINEMENT') {
+      if (finished) this.finishRefinement(row.song_id, now)
+      else this.sqlite.prepare("UPDATE songs SET status = 'ready', progress = 1, phase = '基础分轨可练习，细分处理中', updated_at = ? WHERE id = ?")
+        .run(now, row.song_id)
     }
     if (row?.song_id && row.type !== 'export' && row.type !== 'transcribe' && !['guitarSplit', 'vocalSplit'].includes(row.type)) {
       const preservedPreviousSeparation = Boolean(row.active_separation_id)
       const songStatus: SongStatus = preservedPreviousSeparation ? 'ready'
         : status === 'blockedRuntime' ? 'blockedRuntime'
           : status === 'queued' ? 'queued'
-            : ['preparing', 'separating', 'transcribing', 'postprocessing', 'cancelling'].includes(status) ? 'processing'
+            : RUNNING_JOB_STATUSES.includes(status) ? 'processing'
               : status === 'completed' ? 'ready' : 'failed'
       const songProgress = preservedPreviousSeparation ? 1 : progress
       const songPhase = preservedPreviousSeparation ? '已保留原分轨' : phase
       this.sqlite.prepare('UPDATE songs SET status = ?, progress = ?, phase = ?, updated_at = ? WHERE id = ?')
         .run(songStatus, songProgress, songPhase, now, row.song_id)
     }
+  }
+
+  unblockBaseJobs(): number {
+    const jobs = this.sqlite.prepare(`SELECT id FROM jobs WHERE type='separate' AND status='blockedRuntime'
+      AND COALESCE(json_extract(payload_json, '$.separationMode'), 'auto') IN ('auto', 'onnx')`).all() as { id: string }[]
+    this.sqlite.transaction(() => {
+      for (const job of jobs) this.setJobState(job.id, 'queued', '等待基础分轨', 0)
+    })()
+    return jobs.length
   }
 
   unblockRuntimeJobs(): number {
@@ -1283,14 +1442,17 @@ export class BandBuddyDatabase {
 
   retryJob(id: string): void {
     const now = new Date().toISOString()
-    this.sqlite.prepare(`
+    const retried = this.sqlite.prepare(`
       UPDATE jobs SET status = 'queued', phase = '等待重试', progress = 0, error_code = NULL,
         error_message = NULL, started_at = NULL, finished_at = NULL, created_at = ?
       WHERE id = ? AND status IN ('failed', 'cancelled', 'interrupted')
     `).run(now, id)
+    if (!retried.changes) return
     const row = this.sqlite.prepare(`
       SELECT jobs.song_id, jobs.type, songs.active_separation_id
       FROM jobs LEFT JOIN songs ON songs.id = jobs.song_id WHERE jobs.id = ?
+        AND (jobs.type NOT IN ('guitarSplit', 'vocalSplit') OR
+          COALESCE(json_extract(jobs.payload_json, '$.baseSeparationId'), songs.active_separation_id) = songs.active_separation_id)
     `).get(id) as { song_id: string | null; type: JobRecord['type']; active_separation_id: string | null } | undefined
     if (row?.song_id && row.type !== 'export' && row.type !== 'transcribe' && !['guitarSplit', 'vocalSplit'].includes(row.type) && !row.active_separation_id) {
       this.sqlite.prepare("UPDATE songs SET status = 'queued', phase = '等待重试', progress = 0 WHERE id = ?").run(row.song_id)
@@ -1300,7 +1462,7 @@ export class BandBuddyDatabase {
   }
 
   clearFinishedJobs(): void {
-    this.sqlite.prepare("DELETE FROM jobs WHERE status IN ('completed', 'cancelled')").run()
+    this.sqlite.prepare("DELETE FROM jobs WHERE type != 'transcribe' AND status IN ('completed', 'cancelled')").run()
   }
 
   activateSeparation(
@@ -1357,22 +1519,30 @@ export class BandBuddyDatabase {
     stems: StoredStemInput[],
     guitar: Omit<GuitarSplitJobPayload, 'baseSeparationId' | 'expectedActiveSeparationId'>
   ): { separationId: string; guitarJobId: string; activated: boolean } {
+    const guitarJobId = randomUUID()
+    const published = this.publishBaseVersion(songId, baseJobId, modelRevision, device, stems, 'six', { ...guitar, guitarJobId })
+    return { ...published, guitarJobId }
+  }
+
+  publishBaseVersion(
+    songId: string,
+    baseJobId: string,
+    modelRevision: string,
+    device: string,
+    stems: StoredStemInput[],
+    layout: 'four' | 'six',
+    refinement?: Omit<GuitarSplitJobPayload, 'baseSeparationId' | 'expectedActiveSeparationId'> & { guitarJobId: string }
+  ): { separationId: string; activated: boolean } {
     const song = this.getSongRow(songId)
     if (!song) throw new Error('SONG_NOT_FOUND')
     const stemTypes = new Set(stems.map((stem) => stem.type))
-    if (!LEGACY_STEM_ORDER.every((stem) => stemTypes.has(stem)) || stems.length !== LEGACY_STEM_ORDER.length) {
+    const expected = layout === 'four' ? FOUR_STEM_ORDER : LEGACY_STEM_ORDER
+    if ((layout === 'four' && refinement) || !expected.every(stem => stemTypes.has(stem)) || stems.length !== expected.length) {
       throw new Error('INCOMPLETE_BASE_STEMS')
     }
     const separationId = randomUUID()
-    const guitarJobId = randomUUID()
-    const expectedActiveSeparationId = separationId
     const activated = !song.active_separation_id
-    const payload: GuitarSplitJobPayload = {
-      ...guitar,
-      candidate: !activated,
-      baseSeparationId: separationId,
-      expectedActiveSeparationId
-    }
+    const phase = layout === 'four' ? '高质量四轨完成' : '基础分轨完成'
     const now = new Date().toISOString()
     const durationMs = Math.max(...stems.map((stem) => stem.durationMs))
     this.sqlite.transaction(() => {
@@ -1390,26 +1560,36 @@ export class BandBuddyDatabase {
       if (activated) {
         this.sqlite.prepare(`
           UPDATE songs SET active_separation_id = ?, status = 'ready', progress = 1,
-            phase = '基础分轨完成，吉他细分中', duration_ms = ?, sample_rate = 44100,
+            phase = ?, duration_ms = ?, sample_rate = 44100,
             channels = 2, updated_at = ? WHERE id = ?
-        `).run(separationId, durationMs, now, songId)
+        `).run(separationId, refinement ? '基础分轨完成，吉他细分中' : phase, durationMs, now, songId)
       } else {
         this.sqlite.prepare(`
           UPDATE songs SET status = 'ready', progress = 1,
-            phase = '原分轨可继续使用，正在生成新分轨', updated_at = ? WHERE id = ?
+            phase = '新版本已生成，原分轨可继续使用', updated_at = ? WHERE id = ?
         `).run(now, songId)
       }
       const previousPractice = this.getSong(songId)?.practice
       if (activated && previousPractice) this.writePractice({ ...previousPractice, guitarSplitEnabled: false, vocalSplitEnabled: false }, false)
       this.sqlite.prepare(`
-        UPDATE jobs SET status = 'completed', phase = '基础分轨完成', progress = 1, finished_at = ? WHERE id = ?
-      `).run(now, baseJobId)
-      this.sqlite.prepare(`
-        INSERT INTO jobs(id, song_id, type, status, phase, progress, payload_json, created_at)
-        VALUES (?, ?, 'guitarSplit', 'queued', '等待吉他细分', 0, ?, ?)
-      `).run(guitarJobId, songId, JSON.stringify(payload), now)
+        UPDATE jobs SET status = 'completed', phase = ?, progress = 1, finished_at = ? WHERE id = ?
+      `).run(phase, now, baseJobId)
+      if (refinement) {
+        const { guitarJobId, ...guitar } = refinement
+        const payload: GuitarSplitJobPayload = {
+          ...guitar,
+          enableGuitarSplitOnSuccess: (this.getJob(baseJobId)?.payload as GuitarSplitJobPayload | undefined)?.enableGuitarSplitOnSuccess ?? guitar.enableGuitarSplitOnSuccess,
+          candidate: !activated,
+          baseSeparationId: separationId,
+          expectedActiveSeparationId: separationId
+        }
+        this.sqlite.prepare(`
+          INSERT INTO jobs(id, song_id, type, status, phase, progress, payload_json, created_at)
+          VALUES (?, ?, 'guitarSplit', 'queued', '等待吉他细分', 0, ?, ?)
+        `).run(guitarJobId, songId, JSON.stringify(payload), now)
+      }
     })()
-    return { separationId, guitarJobId, activated }
+    return { separationId, activated }
   }
 
   completeGuitarSplit(
@@ -1436,7 +1616,8 @@ export class BandBuddyDatabase {
       throw new Error('STALE_GUITAR_SPLIT')
     }
     const now = new Date().toISOString()
-    const currentPractice = payload.enableGuitarSplitOnSuccess ? this.getSong(songId)?.practice ?? null : null
+    const enable = (job.payload as GuitarSplitJobPayload).enableGuitarSplitOnSuccess ?? payload.enableGuitarSplitOnSuccess
+    const currentPractice = enable && !payload.candidate ? this.getSong(songId)?.practice ?? null : null
     const activatedPractice = currentPractice ? {
       ...currentPractice,
       guitarSplitEnabled: true,
@@ -1463,13 +1644,15 @@ export class BandBuddyDatabase {
       `).run(now, payload.baseSeparationId)
       this.sqlite.prepare(`INSERT INTO stem_refinements(id, song_id, base_separation_id, stem_group, input_stem_id, input_sha256, model_id, manifest_json, created_at) VALUES (?, ?, ?, 'guitar', '', '', ?, ?, ?)`).run(randomUUID(), songId, payload.baseSeparationId, modelRevision, JSON.stringify({ device, stems }), now)
       if (!payload.candidate) this.sqlite.prepare(`
-        UPDATE songs SET active_separation_id = ?, status = 'ready', progress = 1,
-          phase = '分离完成', duration_ms = ?, sample_rate = 44100, channels = 2, updated_at = ? WHERE id = ?
-      `).run(payload.baseSeparationId, duration.duration_ms, now, songId)
+        UPDATE songs SET active_separation_id = ?, duration_ms = ?, sample_rate = 44100, channels = 2 WHERE id = ?
+      `).run(payload.baseSeparationId, duration.duration_ms, songId)
       this.sqlite.prepare(`
         UPDATE jobs SET status = 'completed', phase = '吉他细分完成', progress = 1, finished_at = ? WHERE id = ?
       `).run(now, guitarJobId)
-      if (activatedPractice && !payload.candidate) this.writePractice(activatedPractice, false)
+      if (!payload.candidate) {
+        this.finishRefinement(songId, now)
+        if (activatedPractice) this.writePractice(activatedPractice, false)
+      }
     })()
   }
 
@@ -1540,7 +1723,7 @@ export class BandBuddyDatabase {
     const createdAt = new Date().toISOString()
     const recordingTrack = this.getRecordingTrack(input.recordingTrackId)
     if (!recordingTrack || recordingTrack.songId !== input.songId) throw new Error('RECORDING_TRACK_NOT_FOUND')
-    this.sqlite.transaction(() => {
+    return this.sqlite.transaction(() => {
       this.sqlite.prepare(`
         INSERT INTO recording_takes(
           id, song_id, recording_track_id, name, source_rel_path, preview_rel_path, peaks_rel_path, duration_ms,
@@ -1549,17 +1732,19 @@ export class BandBuddyDatabase {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id, input.songId, input.recordingTrackId, input.name, input.sourceRelPath, input.previewRelPath, input.peaksRelPath,
-        Math.round(input.durationMs), input.startPositionMs, input.endPositionMs, input.playbackRate, input.pitchSemitones,
+        Math.max(1, Math.round(input.durationMs)), input.startPositionMs, input.endPositionMs, input.playbackRate, input.pitchSemitones,
         input.sampleRate, input.channels, input.alignmentOffsetMs, input.backend, input.inputDeviceName,
         JSON.stringify(input.inputChannels), Number(Boolean(input.interrupted)), createdAt, JSON.stringify(input.deviceSnapshot)
       )
       this.sqlite.prepare(`
         UPDATE recording_tracks SET active_take_id = ?, updated_at = ? WHERE id = ?
       `).run(id, createdAt, input.recordingTrackId)
+      // Publication rolls the file back on any exception. A failed readback
+      // must roll back the row and previous take selection as well.
+      const take = this.getRecordingTake(id)
+      if (!take) throw new Error('RECORDING_TAKE_CREATE_FAILED')
+      return take
     })()
-    const take = this.getRecordingTake(id)
-    if (!take) throw new Error('RECORDING_TAKE_CREATE_FAILED')
-    return take
   }
 
   updateRecordingTake(id: string, patch: { name?: string; alignmentOffsetMs?: number; previewRelPath?: string; peaksRelPath?: string | null }): RecordingTake {
@@ -2078,7 +2263,7 @@ export class BandBuddyDatabase {
   }
 
   hasActiveJobs(): boolean {
-    const row = this.sqlite.prepare(`SELECT COUNT(*) AS count FROM jobs WHERE status IN ('queued','preparing','separating','transcribing','postprocessing','cancelling')`).get() as { count: number }
+    const row = this.sqlite.prepare(`SELECT COUNT(*) AS count FROM jobs WHERE type != 'transcribe' AND status IN ('queued', ${RUNNING_JOB_STATUS_PARAMS})`).get(...RUNNING_JOB_STATUSES) as { count: number }
     return row.count > 0
   }
 

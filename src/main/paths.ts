@@ -97,6 +97,11 @@ export class AppPaths {
     return app.isPackaged ? this.packagedResource('cabinet-irs') : path.join(process.cwd(), 'resources', 'cabinet-irs')
   }
 
+  separationDirectory(): string {
+    const target = ['separation', process.platform + '-' + process.arch]
+    return app.isPackaged ? this.packagedResource(...target) : path.join(process.cwd(), 'resources', ...target)
+  }
+
   audioHostExecutable(): string {
     if (process.env.BANDBUDDY_AUDIO_HOST) return path.resolve(process.env.BANDBUDDY_AUDIO_HOST)
     const target = `${process.platform}-${process.arch}`

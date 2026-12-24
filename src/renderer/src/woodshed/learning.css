@@ -1,29 +1,46 @@
 .ws-learning-home, .ws-learning-map { max-width: 1080px; margin: 12px auto 60px; }
 .ws-learning-home h2, .ws-learning-map h2, .ws-knowledge-article h2 { font-family: var(--serif); font-size: 30px; line-height: 1.35; margin: 0 0 32px; font-weight: 600; }
 .ws-system-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
-.ws-system-card { display: flex; align-items: center; gap: 22px; min-height: 132px; padding: 28px; background: transparent; border: 1px solid #dcd5c8; border-radius: 9px; color: #39352c; text-align: left; }
+.ws-system-card { display: flex; align-items: center; gap: 18px; min-height: 112px; padding: 22px; background: transparent; border: 1px solid var(--border); border-radius: 9px; color: inherit; text-align: left; }
 .ws-system-card > span { flex: 1; }
 .ws-system-card strong { display: block; font-family: var(--serif); font-size: 23px; font-weight: 600; }
-.ws-system-card small { display: block; margin-top: 12px; font-size: 13px; line-height: 1.7; color: #817867; }
-.ws-system-card:hover { background: #eeeade; border-color: #a9b6a8; }
-.ws-system-card > svg { flex-shrink: 0; color: #596e60; }
+.ws-system-card small { display: block; margin-top: 8px; font-size: 13px; line-height: 1.7; color: var(--muted); }
+.ws-system-card:hover, .ws-lesson-results button:hover { background: var(--surface-muted); border-color: var(--border-strong); }
+.ws-system-card > svg, .ws-lesson-results svg { flex-shrink: 0; color: var(--ws-green); }
+.ws-lesson-search-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 24px; }
+.ws-lesson-search-header h2 { margin: 0; }
+.ws-lesson-search { display: flex; align-items: center; gap: 8px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 7px; color: var(--muted); width: min(100%, 356px); padding: 0 12px; }
+.ws-lesson-search:focus-within { outline: 2px solid var(--ws-green); outline-offset: 2px; }
+.ws-lesson-search input { flex: 1; min-width: 0; height: 40px; padding: 0; font-size: 13px; color: var(--ink); background: transparent; border: none; }
+.ws-lesson-search input:focus-visible { outline: none; }
+.ws-lesson-search input::-webkit-search-cancel-button { display: none; }
+.ws-lesson-search button { display: grid; place-items: center; padding: 6px; background: transparent; color: inherit; }
+.ws-lesson-result-count, .ws-lesson-results small { font-size: 13px; line-height: 1.7; color: var(--muted); }
+.ws-lesson-results { display: grid; }
+.ws-lesson-results button { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; text-align: left; background: transparent; color: inherit; font-size: 15px; padding: 16px 10px; border-bottom: 1px solid var(--border); }
+.ws-lesson-results button span { flex: 1 1 45%; }
+.ws-lesson-snippet { flex: 1 0 100%; overflow-wrap: anywhere; }
+.ws-lesson-return { display: flex; align-items: center; gap: 16px; padding: 8px 24px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--border-soft); }
+.ws-lesson-return button { display: inline-flex; align-items: center; flex-shrink: 0; padding: 7px; gap: 6px; background: transparent; color: var(--ws-green); font-weight: 600; }
+.ws-lesson-return svg { transform: rotate(180deg); }
 .ws-knowledge-roadmap { list-style: none; padding: 0; margin: 0; }
 .ws-knowledge-roadmap > li { position: relative; display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 30px; padding: 0 0 36px 25px; }
 .ws-knowledge-roadmap > li::before { content: ''; position: absolute; left: 5px; top: 20px; bottom: -20px; border-left: 1px solid #9cafa3; }
 .ws-knowledge-roadmap > li:last-child::before { display: none; }
 .ws-knowledge-roadmap > li::after { content: ''; position: absolute; top: 19px; left: 0; width: 11px; height: 11px; border-radius: 50%; background: #496d64; box-shadow: 0 0 0 4px #f7f4ed; }
 .ws-stage-label { display: flex; align-items: flex-start; gap: 10px; padding-top: 12px; }
-.ws-stage-label span { color: #918775; font-size: 11px; line-height: 24px; }
-.ws-stage-label h3 { margin: 0; color: #496d64; font-size: 16px; font-weight: 600; line-height: 24px; }
+.ws-stage-label span { color: var(--muted); font-size: 11px; line-height: 24px; }
+.ws-stage-label h3 { margin: 0; color: var(--ws-green); font-size: 16px; font-weight: 600; line-height: 24px; }
 .ws-knowledge-nodes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; position: relative; }
 .ws-knowledge-nodes::before { content: ''; position: absolute; top: 24px; left: -26px; width: 26px; border-top: 1px solid #c0cabc; }
-.ws-knowledge-nodes button { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: transparent; border: 1px solid #d8d2c5; border-radius: 5px; padding: 14px 16px; font-size: 13px; line-height: 1.6; text-align: left; color: #524d42; }
+.ws-knowledge-nodes button { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: transparent; border: 1px solid var(--border); border-radius: 5px; padding: 14px 16px; font-size: 13px; line-height: 1.6; text-align: left; color: inherit; }
 .ws-knowledge-nodes button svg { flex-shrink: 0; color: #969985; }
-.ws-knowledge-nodes button:hover { color: #365c50; border-color: #8fa397; background: #eaf0e6; }
+.ws-knowledge-nodes button:hover { color: var(--ws-green); border-color: var(--ws-green); background: var(--success-soft); }
 .ws-knowledge-article { max-width: 760px; margin: 14px auto 70px; }
 .ws-knowledge-article h2 { margin-bottom: 15px; }
 .ws-knowledge-article p { font-size: 15px; line-height: 2; white-space: pre-line; margin: 20px 0; }
-.ws-knowledge-article .ws-knowledge-context { font-size: 12px; line-height: 1.8; color: #8a806f; margin: 0 0 30px; }
+.ws-knowledge-article .ws-knowledge-context { font-size: 13px; line-height: 1.8; color: var(--muted); margin: 0 0 18px; }
+.ws-knowledge-article [role=alert] button { padding: 8px 14px; color: var(--ws-green); border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); }
 .ws-knowledge-article h3 { font-size: 17px; font-weight: 600; margin: 32px 0 10px; }
 .ws-lesson-tabs { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 0 14px; border-bottom: 1px solid #d8d2c5; }
 .ws-lesson-tabs button { padding: 9px 15px; border: 1px solid #d8d2c5; border-radius: 5px; background: transparent; color: #615b4f; font-size: 13px; }
@@ -33,9 +50,16 @@
 .ws-lesson-context { padding: 3px 20px 10px; border-left: 3px solid #8fa397; background: #edf0e7; margin: 18px 0; }
 .ws-lesson-context h3 { margin-top: 14px; }
 .ws-lesson-context p { font-size: 14px; margin: 14px 0; }
+.ws-lesson-context summary { cursor: pointer; font-size: 13px; color: var(--ws-green); padding-bottom: 5px; }
 .ws-knowledge-article ul, .ws-knowledge-article ol { padding-left: 24px; line-height: 1.95; font-size: 14px; }
+.ws-knowledge-article ol { list-style: decimal; }
+.ws-knowledge-article ul { list-style: disc; }
+.ws-knowledge-article li::marker { color: var(--ws-green); font-weight: 650; }
 .ws-knowledge-article li { margin: 9px 0; padding-left: 3px; }
 .ws-lesson-objectives { margin-bottom: 30px; }
+.ws-lesson-explanation { border-block: 1px solid var(--border); margin-block: 24px; }
+.ws-lesson-explanation summary { cursor: pointer; padding: 14px 0; font-size: 14px; color: var(--ws-green); font-weight: 600; }
+.ws-lesson-explanation summary:hover { text-decoration: underline; }
 .ws-lesson-mistakes > div { margin: 20px 0; }
 .ws-lesson-mistakes dt { color: #496d64; font-weight: 600; font-size: 14px; }
 .ws-lesson-mistakes dd { margin: 8px 0 0; font-size: 14px; line-height: 1.95; }
@@ -53,7 +77,7 @@
 .ws-lesson-practice-links h3 { flex-basis: 100%; }
 .ws-knowledge-figure { margin: 32px 0; padding: 24px 0; border-top: 1px solid #dfd8ca; border-bottom: 1px solid #dfd8ca; }
 .ws-knowledge-figure svg { width: 100%; display: block; font-family: inherit; font-size: 13px; fill: #4c5145; }
-.ws-knowledge-figure figcaption { font-size: 12px; line-height: 1.8; color: #8a806f; margin-top: 14px; }
+.ws-knowledge-figure figcaption { font-size: 12px; line-height: 1.8; color: var(--muted); margin-top: 14px; }
 .ws-signal-diagram { display: flex; flex-wrap: wrap; gap: 10px; }
 .ws-signal-diagram span { display: flex; align-items: center; gap: 10px; }
 .ws-signal-diagram svg { width: 16px; }
@@ -65,14 +89,15 @@
 .ws-sidebar-collapsed .ws-sidebar { padding: 20px 8px; }
 .ws-sidebar-collapsed .ws-sidebar-brand, .ws-sidebar-collapsed .ws-sidebar nav button span, .ws-sidebar-collapsed .ws-sidebar nav button > svg:last-child:not(:first-child), .ws-sidebar-collapsed .ws-local { display: none; }
 .ws-sidebar-collapsed .ws-sidebar nav button { justify-content: center; padding: 12px; min-height: 48px; }
-.ws-sidebar-toggle { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; margin: 0 0 20px auto; border: 1px solid #d7d0c1; border-radius: 5px; background: transparent; color: #6b705f; }
+.ws-sidebar-toggle { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; margin: 0 0 20px auto; border: 1px solid var(--border-strong); border-radius: 5px; background: transparent; color: var(--muted); }
 .ws-sidebar-collapsed .ws-sidebar-toggle { margin-right: auto; }
 .ws-breadcrumb button { background: none; padding: 3px 0; color: inherit; font-size: 12px; text-align: left; }
-.ws-breadcrumb button:hover { color: #496d64; text-decoration: underline; }
-.ws-breadcrumb [aria-current=page] { color: #496d64; }
+.ws-breadcrumb button:hover { color: var(--ws-green); text-decoration: underline; }
+.ws-breadcrumb [aria-current=page] { color: var(--ws-green); }
 .ws-topbar .ws-breadcrumb { display: flex; flex-wrap: wrap; min-width: 0; line-height: 1.7; }
-.ws-page button:focus-visible { outline: 2px solid #496d64; outline-offset: 3px; }
-@media (max-width: 1100px) { .ws-system-cards { grid-template-columns: 1fr; } .ws-knowledge-roadmap > li { grid-template-columns: 140px minmax(0, 1fr); gap: 18px; } .ws-knowledge-nodes::before { width: 16px; left: -16px; } }
+.ws-page button:focus-visible { outline: 2px solid var(--ws-green); outline-offset: 3px; }
+@media (max-width: 1100px) { .ws-knowledge-roadmap > li { grid-template-columns: 140px minmax(0, 1fr); gap: 18px; } .ws-knowledge-nodes::before { width: 16px; left: -16px; } }
+@media (max-width: 900px) { .ws-system-cards { grid-template-columns: 1fr; } }
 @media (max-width: 720px) {
   .ws-page:not(.ws-sidebar-collapsed) { grid-template-columns: 160px minmax(0, 1fr); }
   .ws-page:not(.ws-sidebar-collapsed) .ws-sidebar nav button span { display: block; }

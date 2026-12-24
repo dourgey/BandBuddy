@@ -5,6 +5,41 @@ import { patchTrackStates, usePlayerStore } from '../src/renderer/src/player-sto
 import { hasEffectiveSolo, isImpliedMuted } from '../src/renderer/src/utils.js'
 
 describe('practice track button rules', () => {
+  it('releases the selected guitar when switching to four stems without losing fader settings', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    const store = usePlayerStore.getState()
+    store.loadSong(song)
+    store.patchPractice({ selectedStem: 'guitar', listen: 'solo', guitarSplitEnabled: false })
+    const tracks = usePlayerStore.getState().practice!.tracks
+    store.updateSongDetails({ ...song, stems: song.stems.filter(s => ['vocals', 'drums', 'bass', 'other'].includes(s.type)) })
+    const next = usePlayerStore.getState()
+    expect(next.selectedStem).toBe('vocals')
+    expect(next.practice).toMatchObject({ listen: 'mix', selectedStem: 'vocals' })
+    expect(next.practice!.tracks).toBe(tracks)
+    store.unload()
+  })
+
+  it('restores an imported stem that exists and drops obsolete positions and loop bounds', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.sourceFormat = 'existing-stems'
+    song.stems = song.stems.filter(stem => stem.type === 'bass')
+    song.practice = {
+      ...song.practice, selectedStem: 'vocals', guitarSplitEnabled: true, positionMs: song.durationMs,
+      loopStartMs: song.durationMs, loopEndMs: song.durationMs + 1000, loopEnabled: true,
+      playbackRate: 0, metronomeBpm: NaN
+    }
+    usePlayerStore.getState().loadSong(song)
+    const state = usePlayerStore.getState()
+    expect(state.currentMs).toBe(0)
+    expect(state.selectedStem).toBe('bass')
+    expect(state.practice).toMatchObject({
+      selectedStem: 'bass', guitarSplitEnabled: false, positionMs: 0, playbackRate: 1,
+      metronomeBpm: 120, loopStartMs: null, loopEndMs: null, loopEnabled: false
+    })
+    expect(state.song?.practice).toBe(state.practice)
+    usePlayerStore.getState().unload()
+  })
+
   it('keeps Solo exclusive and prevents a track from being both muted and soloed', () => {
     let tracks = createDefaultPracticeState('song').tracks
     tracks = patchTrackStates(tracks, 'drums', { solo: true })

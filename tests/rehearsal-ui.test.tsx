@@ -72,7 +72,7 @@ describe('RehearsalRoom', () => {
       songId: expect.any(String)
     })
 
-    await waitFor(() => expect(screen.getByText('已自动保存')).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('status', { name: '编排单保存状态' }).textContent).toBe('已自动保存'))
     unmount()
   })
 })

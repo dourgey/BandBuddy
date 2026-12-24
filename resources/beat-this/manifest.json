@@ -10,6 +10,9 @@
     "filename": "final0.ckpt",
     "size": 81058141,
     "sha256": "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331",
-    "urls": ["https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt"]
+    "urls": [
+      "https://modelscope.cn/models/Zzzzzzorz/BandBuddy-Models/resolve/21bca986212932da93630973f78af5b9579bbe61/final0.ckpt",
+      "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt"
+    ]
   }
 }

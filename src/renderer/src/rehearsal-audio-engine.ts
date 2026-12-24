@@ -1,4 +1,6 @@
-import { arsenalDestination, retainArsenalSink } from './arsenal/native-output.js'
+import { arsenalDestination } from './arsenal/native-output.js'
+import { watchAudioOutput } from './watch-audio-output.js'
+import { mixSelection, practiceMix } from '@shared/practice-mix.js'
 import {
   dbToGain,
   type SongDetail
@@ -10,7 +12,7 @@ import {
   type RehearsalTimeline,
   type RehearsalTimelinePosition
 } from '@shared/rehearsal.js'
-import { MultiTrackAudioEngine } from './audio-engine.js'
+import { MultiTrackAudioEngine, setAudioContextOutputDevice } from './audio-engine.js'
 
 interface RehearsalPlaybackConfiguration {
   timeline: RehearsalTimeline
@@ -49,7 +51,9 @@ export class RehearsalAudioEngine {
   private overlayDelay: DelayNode | null = null
   private overlayMasterConnected = false
   private overlays = new Map<string, OverlayAudio>()
-  private clickContext: AudioContext | null = null
+  private stopOutputWatch?: () => void
+  private overlaySolo = false
+  private overlaySink = ''
   private lastCountInBeat = -1
   private generation = 0
   private preloadedSongId: string | null = null
@@ -57,8 +61,24 @@ export class RehearsalAudioEngine {
 
   constructor() {
     this.songEngine.onTime(() => undefined)
-    this.songEngine.onEnded(() => void this.finishCurrentSegment())
-    this.songEngine.onError?.((error) => this.errorListener?.(error))
+    this.songEngine.onEnded(() => {
+      const generation = this.generation
+      void this.finishCurrentSegment().catch(error => this.failTransition(generation, error))
+    })
+    this.songEngine.onError?.((error) => {
+      if (!/SIGNALSMITH|PITCH/i.test(String(error))) {
+        if (this.playing) this.failTransition(this.generation, error)
+        return
+      }
+      this.errorListener?.(error)
+    })
+  }
+
+  private failTransition(generation: number, error: unknown): void {
+    if (generation !== this.generation) return
+    this.pause()
+    this.currentSegmentId = null
+    this.errorListener?.(error)
   }
 
   onTime(listener: (position: RehearsalTimelinePosition, playing: boolean) => void): void {
@@ -164,22 +184,16 @@ export class RehearsalAudioEngine {
   destroy(): void {
     this.pause()
     this.songEngine.destroy()
-    for (const overlay of this.overlays.values()) {
-      overlay.element.pause()
-      overlay.element.removeAttribute('src')
-      overlay.element.load()
-      overlay.source.disconnect()
-      overlay.gain.disconnect()
-    }
-    this.overlays.clear()
+    this.configuration = null
+    this.songs.clear()
+    this.clearOverlays()
     this.clearPreloads()
-    void this.overlayContext?.close()
-    void this.clickContext?.close()
+    void this.overlayContext?.close().catch(() => undefined)
     this.overlayContext = null
     this.overlayMaster = null
     this.overlayDelay = null
     this.overlayMasterConnected = false
-    this.clickContext = null
+    this.overlaySink = ''
   }
 
   private async prepareCurrentSegment(generation: number): Promise<boolean> {
@@ -218,10 +232,6 @@ export class RehearsalAudioEngine {
     this.currentSegmentId = null
     const source = this.songs.get(segment.songId)
     if (!source) throw new Error('REHEARSAL_SONG_UNAVAILABLE')
-    const hasRehearsalSolo = configuration.recordingTracks.some((track) => {
-      const take = configuration.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
-      return Boolean(take && take.timelineFingerprint === configuration.timeline.fingerprint && track.solo && !track.muted)
-    })
     const song: SongDetail = {
       ...source,
       practice: {
@@ -230,7 +240,8 @@ export class RehearsalAudioEngine {
         loopEnabled: false,
         loopStartMs: null,
         loopEndMs: null,
-        masterGainDb: hasRehearsalSolo ? -60 : source.practice.masterGainDb
+        metronomeEnabled: !this.overlaySolo && source.practice.metronomeEnabled,
+        masterGainDb: this.overlaySolo ? -60 : source.practice.masterGainDb
       }
     }
     await this.songEngine.load(song, configuration.outputDeviceId, configuration.latencyMode)
@@ -285,11 +296,13 @@ export class RehearsalAudioEngine {
     if (current.segment?.id !== previous.segment?.id) {
       this.clockPositionMs = this.currentMs
       this.clockStartedAt = performance.now()
-      void this.prepareCurrentSegment(this.generation).then((prepared) => {
-        if (!prepared || !this.playing) return
+      const generation = this.generation
+      void this.prepareCurrentSegment(generation).then((prepared) => {
+        if (generation !== this.generation || !this.playing) return
+        if (!prepared) throw new Error('下一首歌未能开始播放，请检查音频设备后重试')
         this.clockPositionMs = this.currentMs
         this.clockStartedAt = performance.now()
-      })
+      }).catch(error => this.failTransition(generation, error))
     } else if (current.segment?.kind === 'countIn') {
       this.maybeClickCountIn(current)
     }
@@ -319,9 +332,9 @@ export class RehearsalAudioEngine {
   }
 
   private click(accent: boolean): void {
-    this.clickContext ??= new AudioContext({ latencyHint: 'interactive' })
-    const context = this.clickContext
-    if (context.state === 'suspended') void context.resume()
+    // Count-in and rehearsal takes must follow the same selected output.
+    const context = this.overlayContext
+    if (!context) return
     const oscillator = context.createOscillator()
     const gain = context.createGain()
     oscillator.frequency.value = accent ? 1560 : 1080
@@ -329,39 +342,55 @@ export class RehearsalAudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.22, context.currentTime + 0.002)
     gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.045)
     oscillator.connect(gain).connect(arsenalDestination(context))
+    oscillator.onended = () => { oscillator.disconnect(); gain.disconnect() }
     oscillator.start()
     oscillator.stop(context.currentTime + 0.05)
   }
 
-  private async configureOverlays(configuration: RehearsalPlaybackConfiguration): Promise<void> {
+  private clearOverlays(): void {
+    this.stopOutputWatch?.()
+    this.stopOutputWatch = undefined
+    this.overlaySolo = false
     for (const overlay of this.overlays.values()) {
       overlay.element.pause()
+      overlay.element.removeAttribute('src')
+      overlay.element.load()
       overlay.source.disconnect()
       overlay.gain.disconnect()
     }
     this.overlays.clear()
+  }
+
+  private async configureOverlays(configuration: RehearsalPlaybackConfiguration): Promise<void> {
+    this.clearOverlays()
+    const matching = configuration.recordingTracks.flatMap((track) => {
+      const take = configuration.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
+      return take && take.timelineFingerprint === configuration.timeline.fingerprint ? [{ track, take }] : []
+    })
+    const selection = mixSelection(matching.map(({ track }) => track))
+    const audible = matching.filter(({ track }) => selection.audible(track))
+    if (!audible.length && !configuration.timeline.segments.some(segment => segment.kind === 'countIn')) return
     this.overlayContext ??= new AudioContext({ latencyHint: configuration.latencyMode })
     this.overlayMaster ??= this.overlayContext.createGain()
     this.overlayDelay ??= typeof this.overlayContext.createDelay === 'function'
       ? this.overlayContext.createDelay(2)
       : null
-    try {
-      const selector = this.overlayContext as AudioContext & { setSinkId?: (deviceId: string) => Promise<void> }
-      if (!retainArsenalSink(this.overlayContext,configuration.outputDeviceId)&&selector.setSinkId) await selector.setSinkId(configuration.outputDeviceId)
-    } catch {
-      // The song engine reports device selection failures; keep overlays on the default output.
+    const context = this.overlayContext
+    if (configuration.outputDeviceId || this.overlaySink) {
+      await setAudioContextOutputDevice(context, configuration.outputDeviceId)
+      if (context !== this.overlayContext || configuration !== this.configuration) return
+      this.overlaySink = configuration.outputDeviceId
+      this.stopOutputWatch = watchAudioOutput(context, this.overlaySink, available => {
+        if (!available && this.playing) this.failTransition(this.generation, new Error('排练输出设备已断开。重新连接后请按播放。'))
+      })
     }
     if (!this.overlayMasterConnected) {
       if (this.overlayDelay) this.overlayMaster.connect(this.overlayDelay).connect(arsenalDestination(this.overlayContext))
       else this.overlayMaster.connect(arsenalDestination(this.overlayContext))
       this.overlayMasterConnected = true
     }
-    const matching = configuration.recordingTracks.flatMap((track) => {
-      const take = configuration.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
-      return take && take.timelineFingerprint === configuration.timeline.fingerprint ? [{ track, take }] : []
-    })
-    const hasSolo = matching.some(({ track }) => track.solo && !track.muted)
-    for (const { track, take } of matching) {
+    this.overlaySolo = selection.solo
+    for (const { track, take } of audible) {
       const element = new Audio()
       element.preload = 'auto'
       element.crossOrigin = 'anonymous'
@@ -369,7 +398,7 @@ export class RehearsalAudioEngine {
       element.src = take.previewMediaUrl
       const source = this.overlayContext.createMediaElementSource(element)
       const gain = this.overlayContext.createGain()
-      gain.gain.value = !track.muted && (!hasSolo || track.solo) ? dbToGain(track.gainDb) : 0
+      gain.gain.value = dbToGain(track.gainDb)
       source.connect(gain).connect(this.overlayMaster)
       this.overlays.set(track.id, { element, source, gain })
     }
@@ -392,8 +421,11 @@ export class RehearsalAudioEngine {
 
   private playOverlays(): void {
     this.seekOverlays()
-    if (this.overlayContext?.state === 'suspended') void this.overlayContext.resume()
-    for (const overlay of this.overlays.values()) void overlay.element.play().catch(() => undefined)
+    const generation = this.generation
+    if (this.overlayContext?.state === 'suspended') void this.overlayContext.resume().catch(error => this.failTransition(generation, error))
+    for (const overlay of this.overlays.values()) void overlay.element.play().catch(() => {
+      this.failTransition(generation, new Error('排练录音无法回放，请检查当前录音版本后重试。'))
+    })
   }
 
   private emitTime(force = true): void {
@@ -409,24 +441,22 @@ export class RehearsalAudioEngine {
 
   private preloadNextSong(afterMs: number): void {
     const configuration = this.configuration
-    if (!configuration) return
+    if (!configuration || this.overlaySolo) { this.clearPreloads(); return }
     const segment = configuration.timeline.segments.find((candidate) => {
       return candidate.kind === 'song' && candidate.songId && candidate.startMs >= afterMs - 1
     })
-    if (!segment?.songId || segment.songId === this.preloadedSongId) return
+    if (!segment?.songId) { this.clearPreloads(); return }
+    if (segment.songId === this.preloadedSongId) return
     const song = this.songs.get(segment.songId)
     if (!song) return
     this.clearPreloads()
-    const urls = [
-      ...song.stems.map((stem) => stem.mediaUrl),
-      ...song.recordingTracks.flatMap((track) => {
-        const take = song.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
-        return take && Math.abs(take.playbackRate - song.practice.playbackRate) < 0.0001
-          && (take.pitchSemitones ?? 0) === (song.practice.pitchSemitones ?? 0)
-          ? [take.previewMediaUrl]
-          : []
-      })
-    ]
+    // A take preview launches a streaming effects render. The actual player
+    // requests a different URL with its pitch and tone revision, so a speculative
+    // preview cannot be reused. Only warm audible, file-backed stems here.
+    const { gains } = practiceMix(song, song.practice)
+    const urls = dbToGain(song.practice.masterGainDb) > 0
+      ? song.stems.filter(stem => stem.mediaUrl && (gains.get(stem.type) ?? 0) > 0).map(stem => stem.mediaUrl)
+      : []
     this.preloadedSongId = song.id
     this.preloads = urls.map((url) => {
       const element = new Audio()

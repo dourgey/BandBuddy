@@ -1,9 +1,7 @@
-import { listeningTracks } from '@shared/practice-mix.js'
 import type { ArsenalService } from './arsenal.js'
 import type { RecordingPlaybackService } from './recording-playback.js'
-import { constants, existsSync, lstatSync, mkdirSync } from 'node:fs'
-import { copyFile, writeFile, link, mkdtemp, rename, rm } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { constants, existsSync, lstatSync } from 'node:fs'
+import { copyFile, link, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { dialog } from 'electron'
 import {
@@ -22,6 +20,7 @@ import { runProcess } from './process.js'
 import { buildAtempoChain, buildMixFilter } from './export-filter.js'
 import type { SongDetail } from '@shared/domain.js'
 import { renderPitchedStemBus } from './pitch-shift.js'
+import { listeningTracks, mixSelection } from '@shared/practice-mix.js'
 
 export { buildMixFilter } from './export-filter.js'
 
@@ -49,6 +48,14 @@ export function exportRecordings(song: Pick<SongDetail, 'recordingTracks' | 'rec
   })
 }
 
+interface ExportSnapshot {
+  title: string
+  durationMs: number
+  practice: SongDetail['practice']
+  files: ReturnType<BandBuddyDatabase['getActiveStemFiles']>
+  recordings: ReturnType<typeof exportRecordings>
+}
+
 export type RenderRequest = ExportRequest & {
   snapshot?: {
     song: Pick<SongDetail, 'practice' | 'recordingTracks' | 'recordingTakes' | 'sourceFormat' | 'durationMs' | 'stems'>
@@ -63,23 +70,42 @@ function identity(file: string): string {
   if (!s.isFile()) throw new Error('请选择普通音频文件')
   return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('/')
 }
-function scratch(output: string): string {
-  return path.join(path.dirname(output), '.bb-' + randomUUID() + path.extname(output))
+
+export interface ExportPayload {
+  request: RenderRequest
+  outputPaths: string[]
+  snapshot?: ExportSnapshot
+  outputPolicies?: Record<string, 'overwrite' | { numberFrom: string }>
 }
-async function publish(temporary: string, output: string, request: RenderRequest): Promise<void> {
-  const replace = request.snapshot?.replacements[output]
-  if (replace) {
-    if (identity(output) !== replace) throw new Error('目标文件已变化，请重新选择导出位置')
+
+function numberedPath(file: string, index: number): string {
+  const extension = path.extname(file)
+  return file.slice(0, file.length - extension.length) + ` (${index})${extension}`
+}
+
+async function publishExport(temporary: string, output: string, policy?: 'overwrite' | { numberFrom: string }): Promise<string> {
+  if (policy === 'overwrite') {
     await rename(temporary, output)
-    return
+    return output
   }
-  try { await link(temporary, output) }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('目标文件已存在，请重新选择导出位置')
-    // FAT/exFAT may not support hard links. The exclusive copy still rejects a late collision.
-    await copyFile(temporary, output, constants.COPYFILE_EXCL)
+  let candidate = output
+  for (let index = 2; index <= 10_000; index++) {
+    try {
+      try {
+        await link(temporary, candidate)
+      } catch (error) {
+        // Some filesystems (e.g. exFAT) do not support hard links.
+        if (!['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+        await copyFile(temporary, candidate, constants.COPYFILE_EXCL)
+      }
+      return candidate
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (!policy) throw new Error(`EXPORT_DESTINATION_EXISTS:${candidate}`)
+      candidate = numberedPath(policy.numberFrom, index)
+    }
   }
-  await rm(temporary, { force: true }).catch(() => undefined)
+  throw new Error('NO_AVAILABLE_EXPORT_NAME')
 }
 
 export class ExportService {
@@ -108,135 +134,196 @@ export class ExportService {
   }
 
   async start(request: ExportRequest): Promise<ExportResult> {
-    const current = this.database.getSong(request.songId)
-    if (!current) throw new Error('SONG_NOT_FOUND')
-    const song = request.kind === 'mix' && current.practice.listen && current.practice.listen !== 'mix' ? {
-      ...current, practice: { ...current.practice, tracks: listeningTracks(current.practice), listen: 'mix' as const },
-      recordingTracks: current.recordingTracks.map(track => ({ ...track, solo: false }))
-    } : current
+    const song = this.database.getSong(request.songId)
+    if (!song) throw new Error('SONG_NOT_FOUND')
     if (!request.outputPath) throw new Error('EXPORT_PATH_REQUIRED')
-    const effectiveRequest: ExportRequest = request.kind === 'mix'
-      ? {
-          ...request,
-          stemTypes: request.stemTypes.filter((type) =>
-            (song.sourceFormat === 'existing-stems' || isStemVisible(type, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled))
-          )
-        }
-      : { ...request }
-    const activeRecordings = exportRecordings(song, effectiveRequest)
-    if (!effectiveRequest.stemTypes.length && !activeRecordings.length) throw new Error('NO_STEMS_TO_EXPORT')
-    if (effectiveRequest.stemTypes.some(type => !song.stems.some(stem => stem.type === type))) throw new Error('NO_STEMS_TO_EXPORT')
-    effectiveRequest.includeActiveTake = activeRecordings.length > 0
-    if (effectiveRequest.kind === 'mix') {
-      if (effectiveRequest.includeActiveTake && activeRecordings.length === 0) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
-      const hasSolo = song.practice.tracks.some((track) =>
-        (song.sourceFormat === 'existing-stems' || isStemVisible(track.stemType, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled)) && track.solo && !track.muted
-      ) || (effectiveRequest.includeActiveTake && activeRecordings.some(({ track }) => track.solo && !track.muted))
-      const states = song.practice.tracks.filter((track) => effectiveRequest.stemTypes.includes(track.stemType))
-      const audibleStems = states.some((track) => !track.muted && (!hasSolo || track.solo))
-      const audibleRecordings = effectiveRequest.includeActiveTake
-        ? activeRecordings.filter(({ track }) => !track.muted && (!hasSolo || track.solo))
-        : []
-      if (!this.recordingPlayback && audibleRecordings.some(({ take }) => Math.abs((effectiveRequest.applyPlaybackRate ? effectiveRequest.playbackRate : 1) - take.playbackRate) > 0.0001)) {
-        throw new Error('RECORDING_TAKE_SPEED_MISMATCH')
-      }
-      const effectivePitch = effectiveRequest.applyPitchShift ? effectiveRequest.pitchSemitones : 0
-      if (!this.recordingPlayback && audibleRecordings.some(({ take }) => (take.pitchSemitones ?? 0) !== effectivePitch)) {
-        throw new Error('RECORDING_TAKE_PITCH_MISMATCH')
-      }
-      if (!audibleStems && audibleRecordings.length === 0) throw new Error('NO_AUDIBLE_TRACKS')
-    }
-    const { practice, sourceFormat, durationMs, stems } = song
-    const snapshot = {
-      song: { practice, sourceFormat, durationMs, stems,
-        recordingTracks: activeRecordings.map(r => r.track), recordingTakes: activeRecordings.map(r => r.take) },
-      files: this.database.getActiveStemFiles(song.id),
-      replacements: {} as Record<string, string>
-    }
-    const proposed = await this.planOutputPaths(effectiveRequest, song, snapshot.replacements)
-    // Recheck after the last asynchronous dialog. No await between claiming names
-    // and publishing the job into the persistent queue.
+    const effectiveRequest = structuredClone(request)
+    const snapshot = this.capture(effectiveRequest, song)
+    effectiveRequest.includeActiveTake = snapshot.recordings.length > 0
+    // Validate the same inputs that the worker will use.
+    if (effectiveRequest.kind === 'mix') this.mixInputs(effectiveRequest, snapshot)
+    const { outputPaths, outputPolicies, replacements } = await this.planOutputPaths(effectiveRequest, song, snapshot)
+    // Claim names after the last asynchronous dialog and enqueue without yielding.
     const claimed = new Set((this.database.pendingExportPaths?.() ?? []).map(pathKey))
-    const outputPaths = proposed.map(file => {
-      const output = claimed.has(pathKey(file)) ? this.numberedPath(file, claimed) : file
-      claimed.add(pathKey(output))
-      return output
-    })
-    const jobId = this.database.createJob('export', effectiveRequest.songId, 'queued', '等待导出', { request: { ...effectiveRequest, snapshot }, outputPaths })
+    for (const [i, output] of outputPaths.entries()) {
+      if (claimed.has(pathKey(output))) {
+        const next = this.nextFreePath(output, claimed)
+        if (request.overwriteMode === 'rename') outputPolicies[next] = { numberFrom: output }
+        outputPaths[i] = next
+      }
+      claimed.add(pathKey(outputPaths[i]!))
+    }
+    const { practice, durationMs, files, recordings } = snapshot
+    const render: RenderRequest = { ...effectiveRequest, snapshot: {
+      song: { practice, durationMs, sourceFormat: song.sourceFormat, stems: song.stems,
+        recordingTracks: recordings.map(r => r.track), recordingTakes: recordings.map(r => r.take) },
+      files, replacements
+    } }
+    const payload: ExportPayload = { request: render, outputPaths, outputPolicies }
+    const jobId = this.database.createJob('export', effectiveRequest.songId, 'queued', '等待导出', payload)
     this.changed()
     this.kickJobs()
     return { jobId, outputPaths }
   }
 
-  private async planOutputPaths(request: ExportRequest, song: SongDetail, replacements: Record<string, string>): Promise<string[]> {
-    if (!request.outputPath) return []
-    const title = song.title
-    const names = song.stems
+  private capture(request: ExportRequest, song: NonNullable<RenderRequest['snapshot']>['song'] & { title?: string },
+    available = this.database.getActiveStemFiles(request.songId)): ExportSnapshot {
+    const stemTypes = request.kind === 'mix' && song.sourceFormat !== 'existing-stems'
+      ? request.stemTypes.filter((type) => isStemVisible(type, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled))
+      : request.stemTypes
+    const files = stemTypes.map((type) => {
+      const file = available.find((candidate) => candidate.type === type)
+      if (!file) throw new Error('NO_STEMS_TO_EXPORT')
+      return file
+    })
+    const recordings = exportRecordings(song, request)
+    if (!files.length && !recordings.length) throw new Error('NO_STEMS_TO_EXPORT')
+    const practice = { ...song.practice }
+    if (request.kind === 'mix' && practice.listen && practice.listen !== 'mix' && practice.selectedStem) {
+      practice.tracks = listeningTracks(practice)
+      practice.listen = 'mix'
+      for (const recording of recordings) recording.track = { ...recording.track, solo: false }
+    }
+    if (request.kind === 'mix' && song.sourceFormat !== 'existing-stems') {
+      practice.tracks = practice.tracks.filter(({ stemType }) =>
+        isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
+    }
+    return structuredClone({ title: song.title ?? '', durationMs: song.durationMs, practice, files, recordings })
+  }
+
+  private mixInputs(request: ExportRequest, snapshot: ExportSnapshot) {
+    if (request.includeActiveTake && snapshot.recordings.length === 0) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
+    const available = snapshot.practice.tracks.flatMap((state) => {
+      const file = snapshot.files.find((candidate) => candidate.type === state.stemType)
+      return file ? [{ state, file }] : []
+    })
+    const { audible } = mixSelection([...available.map(input => input.state), ...snapshot.recordings.map(input => input.track)])
+    const inputFiles = available.filter(({ state }) => audible(state))
+    const audibleRecordings = snapshot.recordings.filter(({ track }) => audible(track))
+    if (!this.recordingPlayback) {
+      const rate = request.applyPlaybackRate ? request.playbackRate : 1
+      if (audibleRecordings.some(({ take }) => Math.abs(rate - take.playbackRate) > 0.0001)) throw new Error('RECORDING_TAKE_SPEED_MISMATCH')
+      const pitch = request.applyPitchShift ? request.pitchSemitones : 0
+      if (audibleRecordings.some(({ take }) => (take.pitchSemitones ?? 0) !== pitch)) throw new Error('RECORDING_TAKE_PITCH_MISMATCH')
+    }
+    if (!inputFiles.length && !audibleRecordings.length) throw new Error('NO_AUDIBLE_TRACKS')
+    return { inputFiles, audibleRecordings }
+  }
+
+  private nextFreePath(file: string, claimed = new Set<string>()): string {
+    for (let index = 2; index < 10_000; index++) {
+      const candidate = numberedPath(file, index)
+      if (!claimed.has(pathKey(candidate)) && !existsSync(candidate)) return candidate
+    }
+    throw new Error('NO_AVAILABLE_EXPORT_NAME')
+  }
+
+  private async planOutputPaths(request: ExportRequest, song: SongDetail, snapshot: ExportSnapshot) {
+    const directory = path.resolve(request.outputPath!)
     const proposed = request.kind === 'mix'
-      ? [path.resolve(request.outputPath)]
-      : [...request.stemTypes.map((stem, index) => {
-          const name = names.find((item) => item.type === stem)?.name
-          const label = name ? `${String(index + 1).padStart(2, '0')} ${safeName(name)}` : STEM_META[stem].shortLabel
-          return path.join(path.resolve(request.outputPath!), `${safeName(title)} - ${label}.${request.format}`)
-        }), ...exportRecordings(song, request).map(({ track }, index) =>
-          path.join(path.resolve(request.outputPath!), `${safeName(title)} - REC ${String(index + 1).padStart(2, '0')} ${safeName(track.name)}.${request.format}`))]
-    if (request.alignedPack) proposed.push(path.join(path.resolve(request.outputPath!), safeName(title) + ' - session.json'))
-    const outputs: string[] = []
-    for (const file of proposed) {
-      let output = file
+      ? [directory]
+      : [...snapshot.files.map(({ type }, index) => {
+          const name = song.stems.find((item) => item.type === type)?.name
+          const label = name ? `${String(index + 1).padStart(2, '0')} ${safeName(name)}` : STEM_META[type].shortLabel
+          return path.join(directory, `${safeName(snapshot.title)} - ${label}.${request.format}`)
+        }), ...snapshot.recordings.map(({ track }, index) =>
+          path.join(directory, `${safeName(snapshot.title)} - REC ${String(index + 1).padStart(2, '0')} ${safeName(track.name)}.${request.format}`))]
+    if (request.alignedPack) proposed.push(path.join(directory, safeName(snapshot.title) + ' - session.json'))
+    const replacements: Record<string, string> = {}
+    const outputPolicies: NonNullable<ExportPayload['outputPolicies']> = {}
+    const outputPaths: string[] = []
+    for (const output of proposed) {
+      let mode = request.overwriteMode
+      let planned = output
       if (existsSync(output)) {
-        const previous = identity(output)
-        if (request.overwriteMode === 'ask') {
+        const original = identity(output)
+        if (mode === 'ask') {
           const answer = await dialog.showMessageBox({
             type: 'question', title: '文件已存在', message: path.basename(output),
             detail: '是否覆盖这个文件？', buttons: ['覆盖', '自动编号', '取消'], defaultId: 1, cancelId: 2
           })
           if (answer.response === 2) throw new Error('EXPORT_CANCELLED')
-          if (answer.response === 1) output = this.numberedPath(output)
-        } else if (request.overwriteMode === 'rename') output = this.numberedPath(output)
-        if (output === file) replacements[file] = previous
+          mode = answer.response === 0 ? 'overwrite' : 'rename'
+        }
+        if (mode === 'rename') planned = this.nextFreePath(output)
+        else replacements[output] = original
       }
-      outputs.push(output)
+      if (mode === 'rename') outputPolicies[planned] = { numberFrom: output }
+      outputPaths.push(planned)
     }
-    return outputs
-  }
-
-  private numberedPath(file: string, claimed = new Set<string>()): string {
-    const extension = path.extname(file)
-    const base = file.slice(0, -extension.length)
-    for (let index = 2; index < 10_000; index += 1) {
-      const candidate = `${base} (${index})${extension}`
-      if (!claimed.has(pathKey(candidate)) && !existsSync(candidate)) return candidate
-    }
-    throw new Error('NO_AVAILABLE_EXPORT_NAME')
+    return { outputPaths, outputPolicies, replacements }
   }
 
   async run(
     request: RenderRequest,
     outputPaths: string[],
     signal: AbortSignal,
-    onProgress: (progress: number, phase: string) => void
+    onProgress: (progress: number, phase: string) => void,
+    saved?: Pick<ExportPayload, 'snapshot' | 'outputPolicies'>
   ): Promise<void> {
     const ffmpeg = await this.media.tool('ffmpeg')
     if (!ffmpeg) throw new Error('FFMPEG_MISSING')
     const settings = this.database.getSettings()
-    const song = request.snapshot?.song ?? this.database.getSong(request.songId)
-    if (!song) throw new Error('SONG_NOT_FOUND')
-    const allFiles = request.snapshot?.files ?? this.database.getActiveStemFiles(request.songId)
-    const requestedStemTypes = request.kind === 'mix'
-      ? request.stemTypes.filter((type) => (song.sourceFormat === 'existing-stems' || isStemVisible(type, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled)))
-      : request.stemTypes
-    const files = requestedStemTypes.map((type) => allFiles.find((file) => file.type === type)).filter((file) => file !== undefined)
-    const activeRecordings = exportRecordings(song, request)
-    if (files.length !== requestedStemTypes.length) throw new Error('NO_STEMS_TO_EXPORT')
-    if (!files.length && !activeRecordings.length) throw new Error('NO_STEMS_TO_EXPORT')
+    let snapshot = saved?.snapshot
+    if (!snapshot) {
+      const song = request.snapshot?.song ?? this.database.getSong(request.songId)
+      if (!song) throw new Error('SONG_NOT_FOUND')
+      snapshot = this.capture(request, song, request.snapshot?.files)
+    }
+    const { files, recordings: activeRecordings, practice, durationMs } = snapshot
+    const expectedFiles = request.kind === 'mix' ? 1 : files.length + activeRecordings.length + Number(!!request.alignedPack)
+    if (outputPaths.length !== expectedFiles) throw new Error('EXPORT_INPUTS_CHANGED')
+    const staged: Array<{ temporary: string; output: string }> = []
+    const scratch = new Set<string>()
+    const stageOutput = async (output: string): Promise<string> => {
+      await mkdir(path.dirname(output), { recursive: true })
+      const directory = await mkdtemp(path.join(path.dirname(output), '.bandbuddy-export-'))
+      scratch.add(directory)
+      const temporary = path.join(directory, path.basename(output))
+      staged.push({ temporary, output })
+      return temporary
+    }
+    const cleanup = () => Promise.allSettled([...scratch].map(dir => rm(dir, { recursive: true, force: true })))
+    const writeOutput = async (output: string, args: string[], onStdoutLine?: (line: string) => void): Promise<void> => {
+      signal.throwIfAborted()
+      const temporary = await stageOutput(output)
+      const result = await runProcess(ffmpeg, [...args, temporary], { signal, onStdoutLine })
+      if (signal.aborted) throw new Error('EXPORT_CANCELLED')
+      if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
+    }
+    const policyFor = (output: string) => {
+      if (request.snapshot?.replacements[output]) return 'overwrite'
+      if (saved?.outputPolicies) return saved.outputPolicies[output]
+      if (request.overwriteMode === 'rename') return { numberFrom: output }
+      return !request.snapshot && request.overwriteMode === 'overwrite' ? 'overwrite' : undefined
+    }
+    const validate = (output: string) => {
+      const previous = request.snapshot?.replacements[output]
+      if (previous) {
+        if (!existsSync(output) || identity(output) !== previous) throw new Error('目标文件已变化，请重新选择导出位置')
+      } else if (existsSync(output) && (!policyFor(output) || request.alignedPack)) {
+        throw new Error(`EXPORT_DESTINATION_EXISTS:${output}`)
+      }
+    }
+    const publish = async () => {
+      // Validate the entire batch before touching any destination. Check
+      // replacement identity again immediately before committing each file.
+      for (const { output } of staged) validate(output)
+      signal.throwIfAborted()
+      const published: string[] = []
+      for (const { temporary, output } of staged) {
+        validate(output)
+        const policy = policyFor(output)
+        published.push(await publishExport(temporary, output, request.alignedPack && policy !== 'overwrite' ? undefined : policy))
+      }
+      return published
+    }
 
     if (request.kind === 'stems') {
       const effectivePitch = request.applyPitchShift ? request.pitchSemitones : 0
-      const frames = allFiles.find(file => file.numFrames && Math.abs(file.numFrames / 44.1 - song.durationMs) < 1)?.numFrames
-        ?? Math.round(song.durationMs * 44.1)
-      const align = request.alignedPack ? [`aresample=44100`, `apad=whole_len=${frames}`, `atrim=end_sample=${frames}`] : []
-      const staged: Array<{ temporary: string; output: string }> = []
+      const frames = files.find(file => file.numFrames && Math.abs(file.numFrames / 44.1 - durationMs) < 1)?.numFrames
+        ?? Math.round(durationMs * 44.1)
+      const align = request.alignedPack ? ['aresample=44100', `apad=whole_len=${frames}`, `atrim=end_sample=${frames}`] : []
       let stemPitchRoot: string | null = null
       try {
         if (activeRecordings.length || (effectivePitch !== 0 && files.some((file) => file.type !== 'drums'))) {
@@ -245,8 +332,6 @@ export class ExportService {
         for (let index = 0; index < files.length; index += 1) {
           const file = files[index]!
           const output = outputPaths[index]!
-          mkdirSync(path.dirname(output), { recursive: true })
-          const temporary = scratch(output)
           const source = this.paths.resolveLibraryPath(settings.libraryRoot, file.relPath)
           let input = source
           if (stemPitchRoot && exportedStemPitchSemitones(request, file.type) !== 0) {
@@ -265,44 +350,27 @@ export class ExportService {
               signal
             }) ?? source
           }
-          let completed = false
-          try {
-            const result = await runProcess(ffmpeg, [
-              '-n', '-v', 'error', '-i', input,
-              '-map_metadata', '-1', '-vn',
-              '-af', [`volume=${stemPlaybackGain(file)}`, ...(request.applyPlaybackRate ? buildAtempoChain(request.playbackRate) : []), ...align].join(','),
-              ...outputArgs(request.format), temporary
-            ], { signal })
-            if (signal.aborted) throw new Error('EXPORT_CANCELLED')
-            if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
-            staged.push({ temporary, output })
-            completed = true
-            onProgress((index + 1) / (files.length + activeRecordings.length), `已准备 ${STEM_META[file.type].shortLabel}`)
-          } finally {
-            if (!completed) await rm(temporary, { force: true }).catch(() => undefined)
-          }
+          await writeOutput(output, [
+            '-n', '-v', 'error', '-i', input,
+            '-map_metadata', '-1', '-vn',
+            '-af', [`volume=${stemPlaybackGain(file)}`, ...(request.applyPlaybackRate ? buildAtempoChain(request.playbackRate) : []), ...align].join(','),
+            ...outputArgs(request.format)
+          ])
+          onProgress((index + 1) / (files.length + activeRecordings.length), `已准备 ${STEM_META[file.type].shortLabel}`)
         }
         for (let index = 0; index < activeRecordings.length; index++) {
           const { track, take } = activeRecordings[index]!
           if (!this.recordingPlayback) throw new Error('RECORDING_PLAYBACK_UNAVAILABLE')
-          const source = await this.recordingPlayback.renderRange(take, song.durationMs,
-            { ...song.practice, playbackRate: request.applyPlaybackRate ? request.playbackRate : 1, pitchSemitones: effectivePitch },
-            track.effects, 44100, 0, song.durationMs, path.join(stemPitchRoot!, `${take.id}.wav`), signal)
+          const source = await this.recordingPlayback.renderRange(take, durationMs,
+            { ...practice, playbackRate: request.applyPlaybackRate ? request.playbackRate : 1, pitchSemitones: effectivePitch },
+            track.effects, 44100, 0, durationMs, path.join(stemPitchRoot!, `${take.id}.wav`), signal)
           const output = outputPaths[files.length + index]!
-          mkdirSync(path.dirname(output), { recursive: true })
-          const temporary = scratch(output)
-          try {
-            const result = await runProcess(ffmpeg, ['-n', '-v', 'error', '-i', source, '-map_metadata', '-1', '-vn',
-              '-af', [`volume=${track.gainDb}dB`, ...align].join(','), ...outputArgs(request.format), temporary], { signal })
-            if (signal.aborted) throw new Error('EXPORT_CANCELLED')
-            if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
-            staged.push({ temporary, output })
-          } catch (error) { await rm(temporary, { force: true }); throw error }
+          await writeOutput(output, ['-n', '-v', 'error', '-i', source, '-map_metadata', '-1', '-vn',
+            '-af', [`volume=${track.gainDb}dB`, ...align].join(','), ...outputArgs(request.format)])
           onProgress((files.length + index + 1) / (files.length + activeRecordings.length), `已准备 ${track.name}`)
         }
         if (request.alignedPack) {
-          const output = outputPaths[staged.length]!, temporary = scratch(output)
-          const p = song.practice
+          const p = practice
           const manifest = {
             version: 1, sampleRate: 44100, frames, channels: 2, bits: 24,
             tempoBpm: p.metronomeBpm, beatOffsetMs: p.metronomeOffsetMs,
@@ -312,53 +380,23 @@ export class ExportService {
               stem: files[index]?.type, take: activeRecordings[index - files.length]?.take.name
             }))
           }
-          await writeFile(temporary, JSON.stringify(manifest, null, 2), { flag: 'wx', encoding: 'utf8' })
-          staged.push({ temporary, output })
+          await writeFile(await stageOutput(outputPaths[staged.length]!), JSON.stringify(manifest, null, 2), { flag: 'wx', encoding: 'utf8' })
         }
-        // Validate the complete batch before publishing any result. A cancelled
-        // render cannot expose a half-rendered set or overwrite an earlier mix.
-        for (const { output } of staged) {
-          const original = request.snapshot?.replacements[output]
-          if (original ? identity(output) !== original : existsSync(output)) throw new Error('导出目标已变化，请重新选择位置')
-        }
-        signal.throwIfAborted()
-        for (const { temporary, output } of staged) await publish(temporary, output, request)
+        await publish()
         this.logger.info('stems exported', { songId: request.songId, count: files.length + activeRecordings.length, format: request.format, pitchSemitones: effectivePitch })
       } finally {
-        await Promise.allSettled(staged.map(({ temporary }) => rm(temporary, { force: true })))
+        await cleanup()
         if (stemPitchRoot) await rm(stemPitchRoot, { recursive: true, force: true })
       }
       return
     }
 
-    if (request.includeActiveTake && activeRecordings.length === 0) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
-    const hasSolo = song.practice.tracks.some((track) =>
-      (song.sourceFormat === 'existing-stems' || isStemVisible(track.stemType, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled)) && track.solo && !track.muted
-    )
-      || (request.includeActiveTake && activeRecordings.some(({ track }) => track.solo && !track.muted))
-    const audibleStates = song.practice.tracks.filter((state) =>
-      requestedStemTypes.includes(state.stemType)
-      && (song.sourceFormat === 'existing-stems' || isStemVisible(state.stemType, song.practice.guitarSplitEnabled, song.practice.vocalSplitEnabled))
-      && !state.muted
-      && (!hasSolo || state.solo)
-    )
-    const audibleRecordings = activeRecordings.filter(({ track }) => !track.muted && (!hasSolo || track.solo))
-    if (!this.recordingPlayback && audibleRecordings.some(({ take }) => Math.abs((request.applyPlaybackRate ? request.playbackRate : 1) - take.playbackRate) > 0.0001)) {
-      throw new Error('RECORDING_TAKE_SPEED_MISMATCH')
-    }
+    const { inputFiles, audibleRecordings } = this.mixInputs(request, snapshot)
     const effectivePitch = request.applyPitchShift ? request.pitchSemitones : 0
-    if (!this.recordingPlayback && audibleRecordings.some(({ take }) => (take.pitchSemitones ?? 0) !== effectivePitch)) {
-      throw new Error('RECORDING_TAKE_PITCH_MISMATCH')
-    }
-    if (!audibleStates.length && !audibleRecordings.length) throw new Error('NO_AUDIBLE_TRACKS')
-    const inputFiles = audibleStates.map((state) => ({ state, file: files.find((candidate) => candidate.type === state.stemType) })).filter((entry) => entry.file !== undefined)
-    if (!inputFiles.length && !audibleRecordings.length) throw new Error('NO_AUDIBLE_TRACKS')
     const output = outputPaths[0]!
-    mkdirSync(path.dirname(output), { recursive: true })
-    const temporary = scratch(output)
     const expectedMs = request.applyLoopRange && request.loopStartMs !== null && request.loopEndMs !== null
       ? (request.loopEndMs - request.loopStartMs) / (request.applyPlaybackRate ? request.playbackRate : 1)
-      : song.durationMs / (request.applyPlaybackRate ? request.playbackRate : 1)
+      : durationMs / (request.applyPlaybackRate ? request.playbackRate : 1)
     let pitchRoot: string | null = null
     try {
       const harmonicInputs = effectivePitch === 0
@@ -372,11 +410,11 @@ export class ExportService {
           paths: this.paths,
           ffmpeg,
           stems: harmonicInputs.map(({ state, file }) => ({
-            path: this.paths.resolveLibraryPath(settings.libraryRoot, file!.relPath),
+            path: this.paths.resolveLibraryPath(settings.libraryRoot, file.relPath),
             gainDb: state.gainDb + 20 * Math.log10(stemPlaybackGain(file))
           })),
           startPositionMs: request.applyLoopRange ? request.loopStartMs ?? 0 : 0,
-          endPositionMs: request.applyLoopRange ? request.loopEndMs ?? song.durationMs : song.durationMs,
+          endPositionMs: request.applyLoopRange ? request.loopEndMs ?? durationMs : durationMs,
           playbackRate: request.applyPlaybackRate ? request.playbackRate : 1,
           sampleRate: 44_100,
           semitones: effectivePitch,
@@ -400,29 +438,29 @@ export class ExportService {
       }
       rawInputs.forEach(({ state, file }) => {
         const inputIndex = mixTracks.length
-        inputs.push('-i', this.paths.resolveLibraryPath(settings.libraryRoot, file!.relPath))
+        inputs.push('-i', this.paths.resolveLibraryPath(settings.libraryRoot, file.relPath))
         mixTracks.push({ inputIndex, state: { ...state, gainDb: state.gainDb + 20 * Math.log10(stemPlaybackGain(file)) } })
       })
       if (this.recordingPlayback && audibleRecordings.length && !pitchRoot) pitchRoot = await mkdtemp(path.join(this.paths.cacheRoot, 'export-recording-'))
-      const wetRecordings = await Promise.all(audibleRecordings.map(async ({track,take}) => {
-        const file=this.database.getRecordingTakeFile(take.id)
-        if(!file) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
-        const source=this.paths.resolveLibraryPath(settings.libraryRoot,file.sourceRelPath)
+      const renders = await Promise.allSettled(audibleRecordings.map(async ({ track, take }) => {
+        const file = this.database.getRecordingTakeFile(take.id)
+        if (!file) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
         if (this.recordingPlayback) {
           // Use the same placement, clock correction, pitch and effects as playback.
-          return this.recordingPlayback.renderRange(take, song.durationMs,
-            { ...song.practice, playbackRate: request.applyPlaybackRate ? request.playbackRate : 1, pitchSemitones: effectivePitch }, track.effects, 44100,
-            request.applyLoopRange ? request.loopStartMs ?? 0 : 0, request.applyLoopRange ? request.loopEndMs ?? song.durationMs : song.durationMs,
+          return this.recordingPlayback.renderRange(take, durationMs,
+            { ...practice, playbackRate: request.applyPlaybackRate ? request.playbackRate : 1, pitchSemitones: effectivePitch }, track.effects, 44100,
+            request.applyLoopRange ? request.loopStartMs ?? 0 : 0, request.applyLoopRange ? request.loopEndMs ?? durationMs : durationMs,
             path.join(pitchRoot!, `recording-${take.id}.wav`), signal)
         }
-        return this.arsenal?.render(source,track.effects,signal,request.applyLoopRange?0:10,
-          { tempo: song.practice.metronomeBpm * take.playbackRate, positionMs: Math.max(0, take.startPositionMs / take.playbackRate + take.alignmentOffsetMs), beatOffsetMs: song.practice.metronomeOffsetMs / take.playbackRate }) ?? source
+        const source = this.paths.resolveLibraryPath(settings.libraryRoot, file.sourceRelPath)
+        return this.arsenal?.render(source, track.effects, signal, request.applyLoopRange ? 0 : 10,
+          { tempo: practice.metronomeBpm * take.playbackRate, positionMs: Math.max(0, take.startPositionMs / take.playbackRate + take.alignmentOffsetMs), beatOffsetMs: practice.metronomeOffsetMs / take.playbackRate }) ?? source
       }))
-      const recordingInputs = audibleRecordings.map(({ track, take }) => {
-        const takeFile = this.database.getRecordingTakeFile(take.id)
-        if (!takeFile) throw new Error('ACTIVE_RECORDING_TAKE_MISSING')
+      const recordingInputs = audibleRecordings.map(({ track, take }, index) => {
+        const render = renders[index]!
+        if (render.status === 'rejected') throw render.reason
         const inputIndex = inputs.length / 2
-        inputs.push('-i', wetRecordings[audibleRecordings.findIndex(entry => entry.take.id === take.id)]!)
+        inputs.push('-i', render.value)
         return { track, take, inputIndex }
       })
       const filter = buildMixFilter({
@@ -435,34 +473,24 @@ export class ExportService {
           alignmentOffsetMs: take.alignmentOffsetMs,
           preprocessed: Boolean(this.recordingPlayback)
         })),
-        masterGainDb: song.practice.masterGainDb,
+        masterGainDb: practice.masterGainDb,
         playbackRate: request.applyPlaybackRate ? request.playbackRate : null,
         loopStartMs: request.applyLoopRange ? request.loopStartMs : null,
         loopEndMs: request.applyLoopRange ? request.loopEndMs : null,
-        sourceDurationMs: song.durationMs
+        sourceDurationMs: durationMs
       })
-      let completed = false
-      try {
-        const result = await runProcess(ffmpeg, [
-          '-n', '-v', 'error', ...inputs, '-filter_complex', filter, '-map', '[out]', '-map_metadata', '-1',
-          ...outputArgs(request.format), '-progress', 'pipe:1', '-nostats', temporary
-        ], {
-          signal,
-          onStdoutLine: (line) => {
-            const match = /^out_time_us=(\d+)$/.exec(line)
-            if (match && expectedMs > 0) onProgress(Math.min(0.99, Number(match[1]) / 1000 / expectedMs), '正在混合与限制峰值')
-          }
-        })
-        if (signal.aborted) throw new Error('EXPORT_CANCELLED')
-        if (result.code !== 0) throw new Error(`EXPORT_FAILED:${result.stderr.slice(-800)}`)
-        await publish(temporary, output, request)
-        completed = true
-        onProgress(1, '导出完成')
-        this.logger.info('mix exported', { songId: request.songId, output, format: request.format, pitchSemitones: effectivePitch })
-      } finally {
-        if (!completed) await rm(temporary, { force: true }).catch(() => undefined)
-      }
+      await writeOutput(output, [
+        '-n', '-v', 'error', ...inputs, '-filter_complex', filter, '-map', '[out]', '-map_metadata', '-1',
+        ...outputArgs(request.format), '-progress', 'pipe:1', '-nostats'
+      ], (line) => {
+        const match = /^out_time_us=(\d+)$/.exec(line)
+        if (match && expectedMs > 0) onProgress(Math.min(0.99, Number(match[1]) / 1000 / expectedMs), '正在混合与限制峰值')
+      })
+      const [published] = await publish()
+      onProgress(1, '导出完成')
+      this.logger.info('mix exported', { songId: request.songId, output: published, format: request.format, pitchSemitones: effectivePitch })
     } finally {
+      await cleanup()
       if (pitchRoot) await rm(pitchRoot, { recursive: true, force: true })
     }
   }

@@ -25,6 +25,8 @@ resources/bin/
 resources/.downloads/
 resources/.extract/
 resources/audio-host/
+resources/separation/
+native/separation/build/
 native/audio-host/build/
 native/effects/build/wasm/out/
 native/system-helper/build/

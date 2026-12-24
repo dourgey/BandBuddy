@@ -6,6 +6,8 @@ import { fixtureDetail, fixtureSongs } from '../src/renderer/src/fixtures.js'
 import { usePlayerStore } from '../src/renderer/src/player-store.js'
 import { PracticePersistence } from '../src/renderer/src/practice-persistence.js'
 import type { MultiTrackAudioEngine } from '../src/renderer/src/audio-engine.js'
+import { TrackMeter } from '../src/renderer/src/components/TrackMeter.js'
+import { publishNativeTrackLevels } from '../src/renderer/src/track-levels.js'
 
 const engine = { setEqVisualizationActive: vi.fn(), getEqVisualData: vi.fn(() => null) }
 const commit = vi.fn(async () => undefined), close = vi.fn()
@@ -20,6 +22,20 @@ beforeEach(() => {
 afterEach(() => { cleanup(); usePlayerStore.getState().unload(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('song EQ window', () => {
+  it('labels native EQ as a response curve and distinguishes missing measurements from silence', () => {
+    const native = { ...engine, usesNativeTransport: true }
+    render(<>
+      <EqWindow engine={native as unknown as MultiTrackAudioEngine} persistence={new PracticePersistence(async () => undefined)} locked={false} onCommit={commit} onClose={close} />
+      <TrackMeter id="bass" />
+    </>)
+    expect(screen.queryByText('实时频谱')).toBeNull()
+    expect(screen.getByRole('img', { name: 'EQ 响应曲线' })).toBeTruthy()
+    publishNativeTrackLevels()
+    expect(screen.getByLabelText('当前音频引擎未提供轨道电平')).toBeTruthy()
+    publishNativeTrackLevels({ bass: 0 })
+    expect(screen.getByLabelText('轨道实时电平').firstElementChild?.getAttribute('style')).toContain('scaleX(0)')
+  })
+
   it('edits ten bands, enables EQ on first adjustment, and flushes at gesture completion', () => {
     mount()
     expect(screen.getAllByRole('slider')).toHaveLength(10)

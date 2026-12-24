@@ -1,4 +1,4 @@
-import { PracticeTools } from '../components/PracticeTools.js'
+import { PracticeTools, PracticeTrainer } from '../components/PracticeTools.js'
 import { RecordingEffects } from '../arsenal/RecordingEffects.js'
 import { TrackMeter } from '../components/TrackMeter.js'
 import { promptAction } from '../components/ui/confirm.js'
@@ -39,10 +39,11 @@ import { usePlayerStore, useRecordingMeterStore } from '../player-store.js'
 import { SelectMenu } from '../components/SelectMenu.js'
 import { Waveform } from '../components/Waveform.js'
 import { VolumeControl } from '../components/VolumeControl.js'
-import { clamp, isImpliedMuted, isSilenced, silenceToggle } from '../utils.js'
+import { clamp, formatTime, isImpliedMuted, isSilenced, mixerMutePatch } from '../utils.js'
 import { restoreSegment } from '@shared/practice-training.js'
 import { listeningTracks, practiceMix } from '@shared/practice-mix.js'
 import '../vocal-split.css'
+import './practice-recording.css'
 
 const icons: Record<StemType, typeof Mic2> = {
   vocals: Mic2,
@@ -59,7 +60,6 @@ const icons: Record<StemType, typeof Mic2> = {
 }
 
 interface PracticeRoomProps {
-  onOpenScore?(): void
   song: SongDetail
   practice: PracticeState
   currentMs?: number
@@ -69,6 +69,8 @@ interface PracticeRoomProps {
   outputLatencyMs?: number
   recordingState: RecordingState
   recordingMeter?: RecordingMeter
+  revealTakeId?: string | null
+  onTakeRevealed?(): void
   locked: boolean
   guitarSplitPending?: boolean
   guitarSplitReady?: boolean
@@ -121,7 +123,7 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
   const trackOrder = normalizeTrackOrder(practice.trackOrder, song.recordingTracks.map((track) => track.id))
   const visibleTrackOrder = trackOrder.filter((key) => {
     const stemType = getStemTypeFromTrackOrderKey(key)
-    return stemType === null || (song.sourceFormat === 'existing-stems' ? stems.has(stemType) : isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
+    return stemType === null || stems.has(stemType) && (song.sourceFormat === 'existing-stems' || isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
   })
   const audibleTracks = listeningTracks(practice)
   const soloActive = practiceMix(song, practice).solo
@@ -129,12 +131,7 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
     track: Pick<TrackState, 'muted' | 'gainDb' | 'solo'>,
     update: (patch: Partial<Pick<TrackState, 'muted' | 'gainDb' | 'solo'>>) => void
   ): void => {
-    const restore = isSilenced(track) || isImpliedMuted(track, soloActive)
-    // Join the audible solo group without releasing the other tracks' implied mutes.
-    update({
-      ...silenceToggle(restore ? { ...track, muted: true } : track),
-      ...(restore && soloActive ? { solo: true } : {})
-    })
+    update(mixerMutePatch(track, soloActive))
   }
   const [draggedTrack, setDraggedTrack] = useState<TrackOrderKey | null>(null)
   const [dropTarget, setDropTarget] = useState<{ key: TrackOrderKey; placement: 'before' | 'after' } | null>(null)
@@ -142,14 +139,43 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
   const dropTargetRef = useRef<{ key: TrackOrderKey; placement: 'before' | 'after' } | null>(null)
   const dragListenerCleanupRef = useRef<() => void>(() => undefined)
   const trackListRef = useRef<HTMLDivElement>(null)
+  const previousSong = useRef(song)
   const dragAnimationOriginRef = useRef(new Map<TrackOrderKey, DOMRect>())
   const previewTrackOrder = draggedTrack && dropTarget
     ? moveTrackOrder(trackOrder, draggedTrack, dropTarget.key, dropTarget.placement)
     : trackOrder
   const renderedVisibleTrackOrder = previewTrackOrder.filter((key) => {
     const stemType = getStemTypeFromTrackOrderKey(key)
-    return stemType === null || (song.sourceFormat === 'existing-stems' ? stems.has(stemType) : isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
+    return stemType === null || stems.has(stemType) && (song.sourceFormat === 'existing-stems' || isStemVisible(stemType, practice.guitarSplitEnabled, practice.vocalSplitEnabled))
   })
+
+  useLayoutEffect(() => {
+    const previous = previousSong.current
+    previousSong.current = song
+    // A stop can finish on another page, or before the updated take list arrives.
+    // Wait for the selected take, not its separately generated waveform.
+    const take = props.revealTakeId ? song.recordingTakes.find(t => t.id === props.revealTakeId) : null
+    const target = take
+      ? song.recordingTracks.find(track => track.id === take.recordingTrackId && track.activeTakeId === take.id)
+      : previous.id === song.id && previous.recordingTracks !== song.recordingTracks
+        ? song.recordingTracks.find(track => !previous.recordingTracks.some(old => old.id === track.id))
+        : undefined
+    if (!target || !trackListRef.current) return
+    const row = Array.from(trackListRef.current.querySelectorAll<HTMLElement>('.recording-track'))
+      .find(element => element.dataset.trackOrderKey === `recording:${target.id}`)
+    if (!row) return
+    row.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    if (!take) return
+    if (practice.zoom > 1 && song.durationMs > 0) {
+      const span = 1 / practice.zoom
+      const position = take.startPositionMs / song.durationMs
+      const start = practice.scroll * (1 - span)
+      if (position < start || position > start + span * 0.8) {
+        onPatch({ scroll: clamp((position - span * 0.1) / (1 - span), 0, 1) })
+      }
+    }
+    props.onTakeRevealed?.()
+  }, [song, props.revealTakeId, props.onTakeRevealed, practice.zoom, practice.scroll, onPatch])
 
   const captureTrackPositions = (): void => {
     const next = new Map<TrackOrderKey, DOMRect>()
@@ -267,14 +293,17 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
   }, [currentMs, onPatch, playing, practice.scroll, practice.zoom, recordingState.phase, song.durationMs])
 
   return <main className="page practice-page">
-    <div className="practice-song-caption"><b>{song.title}</b><span>{song.artist || '未知艺术家'}</span></div>
+    <div className="practice-top-line">
+      <div className="practice-song-caption"><b title={song.title}>{song.title}</b><span>{song.artist || '未知艺术家'}</span></div>
+      <PracticeTools key={song.id} {...{ song, practice, selectedStem, locked, onSelected, onPatch, onRecordingTrack, onRestart }} />
+    </div>
     <section className="practice-heading">
       <button className="outline-button" onClick={onBack}><ArrowLeft size={17} />{backLabel}</button>
-      <PracticeTools key={song.id} {...props} />
+      <PracticeTrainer key={song.id} {...props} />
       <button className="outline-button" disabled={locked} onClick={onEdit}><Pencil size={16} />编辑信息</button>
       <button className="outline-button" disabled={locked} onClick={onExport}><Upload size={17} />导出</button>
       <button className="outline-button" disabled={locked} onClick={onAddRecordingTrack}><Plus size={17} />添加录音轨</button>
-      <div className="guitar-split-control">
+      {(stems.has('guitar') || song.sourceFormat === 'existing-stems') && <div className="guitar-split-control">
         <button
           className={`outline-button ${practice.guitarSplitEnabled ? 'active' : ''}`}
           disabled={locked || guitarSplitPending || song.sourceFormat === 'existing-stems'}
@@ -286,10 +315,10 @@ export function PracticeRoom(props: PracticeRoomProps): React.JSX.Element {
           正在分轨中，请耐心等待
         </span>}
         {guitarSplitReady && <aside className="guitar-split-ready" role="status">
-          <span><b>吉他分轨已完成</b><small>现在可以切换木吉他、Lead 和 Rhythm</small></span>
+          <span><b>吉他分轨已完成</b><small>可分别调节木吉他、主音吉他和节奏吉他</small></span>
           <button aria-label="关闭吉他分轨完成提示" onClick={onDismissGuitarSplitReady}>×</button>
         </aside>}
-      </div>
+      </div>}
       <div className="vocal-split-control">
         <button
           className={`outline-button ${practice.vocalSplitEnabled ? 'active' : ''}`}
@@ -519,15 +548,15 @@ function TrackRow(props: TrackRowProps): React.JSX.Element {
     onClick={onSelected}
   >
     <span className="track-identity" style={{ '--track': STEM_META[type].color } as React.CSSProperties}>
-      <i><Icon size={22} /></i><TrackName name={state.name || name || STEM_META[type].shortLabel} disabled={locked} onChange={name => onPatch({ name })} />{!exists && <small>未导入</small>}{vocalActions}
+      <i><Icon size={22} /></i><TrackName name={state.name || name || STEM_META[type].label} disabled={locked} onChange={name => onPatch({ name })} />{!exists && <small>未导入</small>}{vocalActions}
     </span>
     <div className="track-controls"><span className="ms-buttons">
-      <button title="静音 (M)" aria-label={`${name || STEM_META[type].label}静音`} className={isSilenced(state) ? 'active' : isImpliedMuted(state, soloActive && exists) ? 'is-implied-muted' : ''} disabled={!exists || locked} onClick={(event) => { event.stopPropagation(); onToggleMute() }}>M</button>
-      <button title="独奏 (S)" aria-label={`${name || STEM_META[type].label}独奏`} className={state.solo ? 'active' : ''} disabled={!exists || locked} onClick={(event) => { event.stopPropagation(); onPatch({ solo: !state.solo }) }}>S</button>
+      <button title={isImpliedMuted(state, soloActive) ? '加入独奏组 (M)' : isSilenced(state) ? '取消静音 (M)' : '静音 (M)'} aria-pressed={isSilenced(state) || isImpliedMuted(state, soloActive)} aria-label={`${state.name || name || STEM_META[type].label}静音`} className={isSilenced(state) ? 'active' : isImpliedMuted(state, soloActive && exists) ? 'is-implied-muted' : ''} disabled={!exists || locked} onClick={(event) => { event.stopPropagation(); onToggleMute() }}>M <span>静音</span></button>
+      <button title="独奏 (S)" aria-pressed={state.solo} aria-label={`${state.name || name || STEM_META[type].label}独奏`} className={state.solo ? 'active' : ''} disabled={!exists || locked} onClick={(event) => { event.stopPropagation(); onPatch({ solo: !state.solo }) }}>S <span>独奏</span></button>
     </span><TrackMeter id={type} /></div>
     <TrackGainControl label={`${STEM_META[type].label}电平`} value={state.gainDb} disabled={!exists || locked} onChange={(gainDb) => onPatch({ gainDb })} />
     <span className="track-output-route" onClick={(event) => event.stopPropagation()}>
-      <small>OUT</small>
+      <small>输出</small>
       <SelectMenu
         ariaLabel={`${STEM_META[type].label}输出通道`}
         value={selectedPair}
@@ -585,6 +614,9 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
   )
   const running = !['idle', 'failed'].includes(state.phase)
   const activeRunning = running && state.recordingTrackId === track.id
+  const saved = activeRunning ? null : activeTake
+  const startMs = saved ? saved.startPositionMs + saved.alignmentOffsetMs * saved.playbackRate : 0
+  const endMs = saved ? Math.min(song.durationMs, startMs + saved.durationMs * saved.playbackRate) : 0
   const peak = activeRunning ? Math.max(...meter.peak, 0) : 0
   const renameTake = async (take: RecordingTake): Promise<void> => {
     const name = (await promptAction({ title: '录音名称', defaultValue: take.name }))?.trim()
@@ -603,8 +635,8 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
       {meter.clipped && <small className="clip-warning">CLIP</small>}
     </span>
     <RecordingEffects track={track} busy={locked && (!activeRunning || !['armed', 'countIn', 'recording'].includes(state.phase))} recording={activeRunning} inputPeak={activeRunning ? Math.max(...meter.peak, 0) : undefined} onChanged={running ? undefined : onEffectsChanged} onDelete={onDeleteTrack} deleteDisabled={running || locked} controls={<>
-      <button title="静音 (M)" aria-label={`${track.name}静音`} className={isSilenced(track) ? 'active' : isImpliedMuted(track, soloActive && Boolean(activeTake)) ? 'is-implied-muted' : ''} disabled={locked || !activeTake} onClick={onToggleMute}>M</button>
-      <button title="独奏 (S)" aria-label={`${track.name}独奏`} className={track.solo ? 'active' : ''} disabled={locked || !activeTake} onClick={() => onTrack({ solo: !track.solo, ...(!track.solo ? { muted: false } : {}) })}>S</button>
+      <button title="静音 (M)" aria-pressed={isSilenced(track) || isImpliedMuted(track, soloActive)} aria-label={`${track.name}静音`} className={isSilenced(track) ? 'active' : isImpliedMuted(track, soloActive && Boolean(activeTake)) ? 'is-implied-muted' : ''} disabled={locked || !activeTake} onClick={onToggleMute}>M</button>
+      <button title="独奏 (S)" aria-pressed={track.solo} aria-label={`${track.name}独奏`} className={track.solo ? 'active' : ''} disabled={locked || !activeTake} onClick={() => onTrack({ solo: !track.solo, ...(!track.solo ? { muted: false } : {}) })}>S</button>
     </>} />
     <TrackGainControl label={`${track.name || '录音轨'}电平`} value={track.gainDb} disabled={locked || !activeTake} onChange={(gainDb) => onTrack({ gainDb })} />
     <span className="recording-actions">
@@ -616,15 +648,17 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
     </span>
     <div className="recording-wave-wrap">
       <div className="recording-take-actions">
-        <select aria-label={`${track.name} Take`} value={track.activeTakeId ?? ''} disabled={running || locked || !takes.length} onChange={event => onSelectTake(event.target.value || null)}>
-          <option value="">未选择 Take</option>
-          {takes.map(take => <option key={take.id} value={take.id}>{take.name}</option>)}
+        <select aria-label={`${track.name} Take`} value={saved?.id ?? ''} disabled={running || locked || !takes.length} onChange={event => onSelectTake(event.target.value || null)}>
+          <option value="">{activeRunning ? '录制新 Take' : '未选择 Take'}</option>
+          {takes.map(take => <option key={take.id} value={take.id}>{take.name}{take.interrupted ? '（中断后恢复）' : ''}</option>)}
         </select>
-        <button disabled={running || locked || !activeTake} title="仅删除当前 Take，保留录音轨和音色设置" onClick={() => { if (activeTake) onDeleteTake(activeTake.id) }}>删除 Take</button>
+        {saved && <small className="recording-saved" role="status">已保存 · {formatTime(startMs)} – {formatTime(endMs)}</small>}
+        <button disabled={running || locked || !saved} title="仅删除当前 Take，保留录音轨和音色设置" onClick={() => { if (saved) onDeleteTake(saved.id) }}>删除 Take</button>
       </div>
       <div className="meter-wave"><Waveform
         stemType="recording"
-        peaksUrl={activeTake?.peaksUrl ?? null}
+        peaksUrl={saved?.peaksUrl ?? null}
+        recordingRange={saved ? { startMs, endMs } : undefined}
         color="#b84f45"
         durationMs={song.durationMs}
         currentMs={currentMs}
@@ -632,14 +666,14 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
         loopEndMs={practice.loopEndMs}
         zoom={practice.zoom}
         scroll={practice.scroll}
-        disabled={!activeTake || locked}
+        disabled={!saved || locked}
         live={activeRunning ? { sessionId: state.sessionId, active: true, meter } : undefined}
         onSeek={onSeek}
         onRange={onRange}
         onViewChange={onViewChange}
       /></div>
       <div className="take-toolbar">
-        {activeTake && <>
+        {activeTake && !activeRunning && <>
           <button disabled={running} title="重命名" onClick={() => renameTake(activeTake)}><Pencil size={13} /></button>
           {([-10, -1, 1, 10] as const).map((delta) => <button key={delta} disabled={running || locked} onClick={() => onUpdateTake(activeTake.id, { alignmentOffsetMs: clamp(activeTake.alignmentOffsetMs + delta, -1000, 1000) })}>{delta > 0 ? '+' : ''}{delta} ms</button>)}
           {canRestoreOffset
@@ -649,7 +683,7 @@ function RecordingTrackRow(props: RecordingTrackRowProps): React.JSX.Element {
               </button>
             : <small>{activeTake.alignmentOffsetMs >= 0 ? '+' : ''}{activeTake.alignmentOffsetMs.toFixed(1)} ms</small>}
         </>}
-        {!practiceMatches && activeTake && <button className="speed-mismatch" onClick={() => onUseTakePractice(activeTake.playbackRate, activeTake.pitchSemitones ?? 0)}>切回 {activeTake.playbackRate.toFixed(2)}× · {(activeTake.pitchSemitones ?? 0) === 0 ? '原调' : `${(activeTake.pitchSemitones ?? 0) > 0 ? '+' : '−'}${Math.abs(activeTake.pitchSemitones ?? 0)} 半音`}</button>}
+        {!practiceMatches && saved && <button className="speed-mismatch" onClick={() => onUseTakePractice(saved.playbackRate, saved.pitchSemitones ?? 0)}>切回 {saved.playbackRate.toFixed(2)}× · {(saved.pitchSemitones ?? 0) === 0 ? '原调' : `${(saved.pitchSemitones ?? 0) > 0 ? '+' : '−'}${Math.abs(saved.pitchSemitones ?? 0)} 半音`}</button>}
         {activeRunning && <small className="recording-status">{state.message}{state.sampleRate > 0 ? ` · ${state.sampleRate} Hz · ${state.bufferFrames} f · ${state.latencyMs.toFixed(1)} ms` : ''}{state.xruns > 0 ? ` · xrun ${state.xruns}（可增大 buffer）` : ''}</small>}
       </div>
     </div>

@@ -148,6 +148,41 @@ describe('database startup probe and prepared open', () => {
     recovered.close()
     expect(databaseNeedsPreparation(paths)).toBe(false)
   })
+
+  it('recovers a standalone transcription interrupted by process exit', () => {
+    const paths = locations()
+    const database = new BandBuddyDatabase(paths)
+    const jobId = database.createJob('transcribe', null, 'transcribing', '转谱中', {})
+    database.close()
+    expect(databaseNeedsPreparation(paths)).toBe(true)
+
+    const recovered = new BandBuddyDatabase(paths)
+    expect(recovered.getJob(jobId)).toMatchObject({ status: 'interrupted', errorCode: 'APP_INTERRUPTED' })
+    expect(recovered.hasActiveJobs()).toBe(false)
+    recovered.close()
+    expect(databaseNeedsPreparation(paths)).toBe(false)
+  })
+
+  it('does not let historical interruptions replace a newer queue or an active mix on restart', () => {
+    const paths = locations()
+    const database = new BandBuddyDatabase(paths)
+    database.sqlite.exec(`
+      INSERT INTO songs(id,title,status,progress,phase,active_separation_id,created_at,updated_at) VALUES
+        ('mix','新版本','ready',1,'分离完成','new','now','now'),
+        ('queue','排队中','queued',0,'等待分离',NULL,'now','now');
+      INSERT INTO jobs(id,song_id,type,status,payload_json,created_at) VALUES
+        ('old-vocal','mix','vocalSplit','interrupted','{"baseSeparationId":"old"}','then'),
+        ('old-job','queue','separate','interrupted','{}','same'),
+        ('new-job','queue','separate','queued','{}','same');
+    `)
+    database.close()
+    expect(databaseNeedsPreparation(paths)).toBe(false)
+    const reopened = new BandBuddyDatabase(paths)
+    expect(reopened.getSong('mix')).toMatchObject({ status: 'ready', phase: '分离完成', updatedAt: 'now' })
+    expect(reopened.getSong('queue')).toMatchObject({ status: 'queued', phase: '等待分离', updatedAt: 'now' })
+    reopened.close()
+    expect(databaseNeedsPreparation(paths)).toBe(false)
+  })
 })
 
 describe('database preparation worker coordination', () => {

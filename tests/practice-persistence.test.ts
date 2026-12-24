@@ -4,6 +4,39 @@ import { PracticePersistence } from '../src/renderer/src/practice-persistence.js
 
 afterEach(() => vi.useRealTimers())
 describe('practice persistence queue', () => {
+  it('tries every song on shutdown, even if the first write fails', async () => {
+    vi.useFakeTimers()
+    const write = vi.fn().mockRejectedValueOnce(new Error('save failed')).mockResolvedValue(undefined)
+    const queue = new PracticePersistence(write)
+    queue.schedule(createDefaultPracticeState('A'))
+    queue.schedule(createDefaultPracticeState('B'))
+    await expect(queue.flushAll()).rejects.toThrow('save failed')
+    expect(write.mock.calls.map(([state]) => state.songId)).toEqual(['A', 'B'])
+    expect(queue.getStatus('A')).toBe('error')
+    expect(queue.getStatus('B')).toBe('saved')
+    await queue.flushAll()
+    expect(write.mock.calls.map(([state]) => state.songId)).toEqual(['A', 'B', 'A'])
+  })
+
+  it('ignores late save errors for discarded or superseded snapshots', async () => {
+    vi.useFakeTimers()
+    let fail!: (error: Error) => void
+    const delayed = new Promise<void>((_, reject) => { fail = reject })
+    const write = vi.fn().mockReturnValueOnce(delayed).mockResolvedValue(undefined)
+    const queue = new PracticePersistence(write)
+    queue.schedule(createDefaultPracticeState('A'))
+    const stale = queue.flush('A')
+    await vi.advanceTimersByTimeAsync(0)
+    queue.schedule(createDefaultPracticeState('A'))
+    fail(new Error('obsolete'))
+    await expect(stale).rejects.toThrow('obsolete')
+    expect(queue.getStatus('A')).toBe('saving')
+    queue.discard('A')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(queue.getStatus('A')).toBe('saved')
+  })
+
   it('debounces the latest snapshot and captures the song before a fast switch', async () => {
     vi.useFakeTimers()
     const write = vi.fn(async (_state: PracticeState) => undefined), queue = new PracticePersistence(write)

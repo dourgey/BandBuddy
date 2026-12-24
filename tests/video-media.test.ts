@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -201,6 +201,76 @@ describe.skipIf(!hasTools)('real local video preprocessing and library lifecycle
     expect(database.getSong(imported.songId!)?.stems).toHaveLength(9)
     const stored = database.getSongRow(imported.songId!)!
     expect(await readFile(paths.resolveLibraryPath(database.getSettings().libraryRoot, stored.source_rel_path!))).toEqual(original)
+  }, 20_000)
+
+  it('opens six cached stems without assigning the reference mix to a seventh instrument', async () => {
+    const directory = path.join(root, 'cached-six-track-recording')
+    await mkdir(directory)
+    const { writeFile } = await import('node:fs/promises')
+    for (const stem of [...LEGACY_STEM_ORDER, 'mixture']) await writeFile(path.join(directory, stem + '.flac'), '')
+    const imports = new ImportService(paths, database, media, {} as never, logger as never, () => undefined, () => undefined)
+    electron.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [directory] })
+    expect((await imports.chooseStems('folder')).map(f => f.inferredTitle).sort()).toEqual([...LEGACY_STEM_ORDER].sort())
+    await rm(path.join(directory, 'guitar.flac'))
+    electron.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [directory] })
+    expect((await imports.chooseStems('folder')).map(f => f.inferredTitle)).toContain('mixture')
+  })
+
+  it('publishes prepared base FLACs and their waveforms from the normal song job', async () => {
+    const modelRevision = `bandbuddy-local-six:${'a'.repeat(64)}`
+    const previousSettings = database.getSettings()
+    database.saveSettings({ ...previousSettings, highQualityStems: true })
+    const input = path.join(root, 'prepared-base.wav')
+    const ffmpeg = (await media.tool('ffmpeg'))!
+    expect((await runProcess(ffmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i',
+      'sine=frequency=981:sample_rate=44100:duration=0.25', '-ac', '2', '-c:a', 'pcm_f32le', input])).code).toBe(0)
+    const runtime = {
+      onChange: vi.fn(), ensureDetected: async () => ({ status: 'ready' }), getInfo: () => ({ status: 'ready', selectedDevice: 'cpu' }),
+      runWorker: vi.fn(async (args: string[]) => {
+        const source = args[args.indexOf('--input') + 1]!
+        if (args[0] !== 'separate-demucs') {
+          return { code: 0, result: { files: Object.fromEntries(GUITAR_SPLIT_STEMS.map(s => [s, source])),
+            stats: Object.fromEntries(GUITAR_SPLIT_STEMS.map(s => [s, { peak: .2 }])) } }
+        }
+        expect(args).toContain('--practice-dir')
+        const directory = args[args.indexOf('--practice-dir') + 1]!
+        const workerWave = path.join(path.dirname(directory), 'model.wav')
+        await copyFile(source, workerWave)
+        await mkdir(directory)
+        const first = path.join(directory, 'vocals.flac')
+        expect((await runProcess(ffmpeg, ['-v', 'error', '-i', workerWave, '-c:a', 'flac',
+          '-sample_fmt', 's32', '-bits_per_raw_sample', '24', first])).code).toBe(0)
+        const waveform = path.join(directory, 'vocals.peaks.json')
+        await media.generatePeaks(first, waveform, 250)
+        for (const stem of LEGACY_STEM_ORDER.filter(s => s !== 'vocals')) {
+          await copyFile(first, path.join(directory, stem + '.flac'))
+          await copyFile(waveform, path.join(directory, stem + '.peaks.json'))
+        }
+        return { code: 0, result: { modelRevision, files: Object.fromEntries(LEGACY_STEM_ORDER.map(s => [s, workerWave])),
+          stats: Object.fromEntries(LEGACY_STEM_ORDER.map(s => [s, { peak: .2 }])), frames: 11025,
+          practice: { version: 1, gain: 1, frames: 11025, durationMs: 250, folder: path.basename(directory) } } }
+      })
+    }
+    const imports = new ImportService(paths, database, media, runtime as never, logger as never, () => undefined, () => undefined)
+    const imported = await imports.importSource({ filePath: input })
+    database.saveSettings(previousSettings)
+    const scheduler = new JobScheduler(paths, database, runtime as never, media, logger as never, () => undefined, () => undefined)
+    scheduler.kick()
+    await vi.waitFor(() => expect(['completed', 'failed']).toContain(database.getJob(imported.jobId!)?.status), { timeout: 15_000 })
+    const job = database.getJob(imported.jobId!)
+    expect(job, JSON.stringify(job)).toMatchObject({ status: 'completed' })
+    const db = new DatabaseSync(paths.databasePath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT model_revision FROM separation_runs WHERE song_id = ?').get(imported.songId!))
+        .toMatchObject({ model_revision: modelRevision })
+    } finally { db.close() }
+    const vocals = database.getActiveStemFiles(imported.songId!).find(s => s.type === 'vocals')!
+    expect(vocals.numFrames).toBe(11025)
+    const file = paths.resolveLibraryPath(database.getSettings().libraryRoot, vocals.relPath)
+    expect(await media.probe(file)).toMatchObject({ format: 'flac', durationMs: 250 })
+    const peaks = JSON.parse(await readFile(file.replace(/\.flac$/, '.peaks.json'), 'utf8'))
+    expect(peaks.max).toHaveLength(1800)
+    await vi.waitFor(() => expect(database.getSong(imported.songId!)?.guitarSplitStatus).toBe('ready'), { timeout: 15_000 })
   }, 20_000)
 
   it('does not publish corrupt or cancelled audio decoding output', async () => {

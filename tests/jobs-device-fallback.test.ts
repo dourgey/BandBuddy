@@ -25,7 +25,7 @@ describe('stem worker accelerator fallback', () => {
         return result
       })
     const scheduler = new JobScheduler({} as never,
-      { setJobState: vi.fn(), updateJobPayload } as never,
+      { setJobState: vi.fn(), updateJobPayload, getJob: () => ({ payload: { enableGuitarSplitOnSuccess: true } }) } as never,
       { onChange: vi.fn(), getInfo: () => ({ selectedDevice: 'mps' }), recoverWorker: vi.fn().mockResolvedValue(true), runWorker } as never,
       {} as never, {} as never, vi.fn(), vi.fn())
     const payload = { sourceRelPath: 'source.wav', guitarQuality, retry: 0 }
@@ -42,7 +42,7 @@ describe('stem worker accelerator fallback', () => {
           signal, 0
         ])
       }
-      expect(updateJobPayload).toHaveBeenCalledWith('job', { ...payload, deviceOverride: 'cpu', retry: 1 })
+      expect(updateJobPayload).toHaveBeenCalledWith('job', { ...payload, enableGuitarSplitOnSuccess: true, deviceOverride: 'cpu', retry: 1 })
     } finally {
       await rm(workerRoot, { recursive: true, force: true })
     }

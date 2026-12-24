@@ -59,7 +59,8 @@ void testRealtimeSeparationBuffer() {
     std::array<float, bb::realtime::StemMixer::levelCount> peaks{};
     engine->mixer.readLevels(peaks.data());
     for (unsigned i = 0; i < 4; ++i) require(peaks[i] == .5f / 128, "meter includes the render fade");
-    require(peaks[4] == first.left && peaks[5] == -first.right && peaks[6] == 0, "master meters include the same fade");
+    require(peaks[4] == 0 && peaks[5] == 0, "four-stem models leave the remaining meters silent");
+    require(peaks[6] == first.left && peaks[7] == -first.right && peaks[8] == 0, "master meters include the same fade");
     require(std::abs(engine->latency.load() - (firstOutput - 9.8) * 1000) < 1e-8, "measured latency includes configured reserve");
     engine->mixer.beginBlock();
     for (unsigned i = 1; i < 5760; ++i) {
@@ -73,7 +74,7 @@ void testRealtimeSeparationBuffer() {
     const auto silent = engine->render(firstOutput + 5900 / 48000.0);
     engine->mixer.endBlock();
     engine->mixer.readLevels(peaks.data());
-    require(std::abs(peaks[4] - .784f) < 1e-6 && peaks[5] == .98f && std::abs(peaks[6] - .51f) < 1e-6,
+    require(std::abs(peaks[6] - .784f) < 1e-6 && peaks[7] == .98f && std::abs(peaks[8] - .51f) < 1e-6,
       "master reports the post-limiter output and maximum attenuation");
     require(silent.left == 0 && silent.right == 0 && engine->underruns == 1, "one starvation episode fades to silence");
     require(std::abs(engine->maxLatency.load() - (firstOutput - 9.8) * 1000) < 1e-8, "capture timestamps advance at render rate");
@@ -109,6 +110,22 @@ void testRealtimeSeparationBuffer() {
   engine->mixer.endBlock();
   require(engine->lateFrames == 9 && engine->underruns == 1 && last.left == -.5f && last.right == -.25f,
     "one gap drops only expired audio, even when the next block is also late");
+
+  // A stalled producer may resume at exactly realtime speed or below it.
+  // It cannot pay back an unbounded deficit by producing extra frames.
+  for (unsigned gap : {engine->rate, engine->rate / 20, engine->rate / 20}) {
+    for (unsigned i = 0; i < gap; ++i) engine->render(2);
+    const auto rendered = engine->rendered.load();
+    engine->mixer.beginBlock();
+    for (unsigned i = 0; i < 256; ++i) {
+      engine->output.push({{.25f, -.25f}, 1});
+      last = engine->render(2);
+    }
+    engine->mixer.endBlock();
+    require(engine->rendered == rendered + 256 && last.left == .25f && last.right == -.25f,
+      "long underrun fades back in without waiting for faster-than-realtime inference");
+  }
+  require(engine->underruns == 4 && engine->lateFrames == 9, "recovery counts each episode and only discarded frames");
 }
 void testRealtimeMaster() {
   using namespace bb::realtime;
@@ -118,11 +135,11 @@ void testRealtimeMaster() {
     engine->mixer.prepare(rate);
     engine->reserveSeconds = 0;
     constexpr unsigned count = 1024;
-    std::array<float, count * 8> stems{};
+    std::array<float, count * StemMixer::samplesPerFrame> stems{};
     std::array<float, count * 2> original{};
     std::array<double, count> stamps{};
     for (unsigned i = 0; i < count; ++i) {
-      stems[8*i] = .25f;
+      stems[StemMixer::samplesPerFrame*i + 10] = .25f;
       original[2*i] = -.25f;
       original[2*i + 1] = i / 2048.f;
       stamps[i] = 1 + i / double(rate);
@@ -133,7 +150,7 @@ void testRealtimeMaster() {
       for (unsigned n = 0; n < adjusted; ++n) {
         StemFrame sample;
         const auto position = n * double(count - 1) / (adjusted - 1);
-        require(engine->output.pop(sample) && std::abs(sample.original[1] - position / 2048.) < 1e-6 &&
+        require(engine->output.pop(sample) && sample.stems[10] == .25f && std::abs(sample.original[1] - position / 2048.) < 1e-6 &&
           std::abs(sample.time - (1 + position / rate)) < 1e-10, "original and timestamps share drift correction");
       }
     }
@@ -215,7 +232,8 @@ void testRealtimeSteadyClock() {
 void testRealtimeStemMixer() {
   using Mixer = bb::realtime::StemMixer;
   using Targets = std::array<float, Mixer::tracks * Mixer::controls>;
-  std::array<float, Mixer::samplesPerFrame> stems{.07f, -.02f, .11f, .03f, -.04f, .05f, .13f, -.09f};
+  static_assert(Mixer::samplesPerFrame == 12 && Mixer::tracks * Mixer::controls == 30 && Mixer::levelCount == 9);
+  std::array<float, Mixer::samplesPerFrame> stems{.07f, -.02f, .11f, .03f, -.04f, .05f, .13f, -.09f, .08f, .05f, .02f, -.06f};
   for (const unsigned rate : {44100u, 48000u}) {
     Mixer mixer;
     mixer.prepare(rate);
@@ -228,8 +246,8 @@ void testRealtimeStemMixer() {
       const auto modulation = float(std::sin(n * .42));
       for (auto& sample : frame) sample *= modulation;
       mixer.mix(frame.data(), 1, left, right);
-      require(left == frame[0] + frame[2] + frame[4] + frame[6] &&
-              right == frame[1] + frame[3] + frame[5] + frame[7], "neutral mixer reconstructs stereo sample-for-sample");
+      require(left == frame[0] + frame[2] + frame[4] + frame[6] + frame[8] + frame[10] &&
+              right == frame[1] + frame[3] + frame[5] + frame[7] + frame[9] + frame[11], "neutral mixer reconstructs stereo sample-for-sample");
     }
     mixer.endBlock();
     const auto apply = [&](unsigned frames) {
@@ -247,25 +265,25 @@ void testRealtimeStemMixer() {
     require(left < originalLeft && std::abs(left - originalLeft) < .001f &&
             right > originalRight && std::abs(right - originalRight) < .001f, "mute begins with a smooth stereo ramp");
     apply(rate / 20);
-    require(std::abs(left - (stems[2] + stems[4] + stems[6])) < 1e-6f &&
-            std::abs(right - (stems[3] + stems[5] + stems[7])) < 1e-6f, "mute leaves every other stem intact");
-    targets[5] = targets[6] = targets[10] = targets[11] = 0.f;
-    targets[15] = 1.f;
-    targets[16] = 2.f;
+    require(std::abs(left - (stems[2] + stems[4] + stems[6] + stems[8] + stems[10])) < 1e-6f &&
+            std::abs(right - (stems[3] + stems[5] + stems[7] + stems[9] + stems[11])) < 1e-6f, "mute leaves every other stem intact");
+    for (unsigned i = 1; i < Mixer::tracks - 1; ++i) targets[i * Mixer::controls] = targets[i * Mixer::controls + 1] = 0.f;
+    targets[25] = 1.f;
+    targets[26] = 2.f;
     apply(rate / 20);
     mixer.readLevels(peaks.data());
     apply(128);
     mixer.readLevels(peaks.data());
-    require(std::abs(left - stems[6]) < 1e-6f && std::abs(right - 2 * stems[7]) < 1e-6f, "solo gain and balance independently affect the stereo channels");
-    require(peaks[0] == 0 && peaks[1] == 0 && peaks[2] == 0 && std::abs(peaks[3] - .18f) < 1e-6f, "post-fader meters display only the solo stem");
+    require(std::abs(left - stems[10]) < 1e-6f && std::abs(right - 2 * stems[11]) < 1e-6f, "solo gain and balance independently affect the stereo channels");
+    for (unsigned i = 0; i < Mixer::tracks - 1; ++i) require(peaks[i] == 0, "muted stems have no output peak");
+    require(std::abs(peaks[5] - .12f) < 1e-6f, "post-fader meters display only the solo stem");
     mixer.readLevels(peaks.data());
     for (const float peak : peaks) require(peak == 0, "meter reads drain accumulated peaks");
 
     targets.fill(1.f);
     apply(rate / 16);
     apply(128);
-    require(left == stems[0] + stems[2] + stems[4] + stems[6] &&
-            right == stems[1] + stems[3] + stems[5] + stems[7], "reset reaches exact unity after a ramp");
+    require(left == originalLeft && right == originalRight, "reset reaches exact unity after a ramp");
     const auto flatLeft = left;
     targets[2] = 3.98f;
     apply(1);
@@ -448,6 +466,26 @@ int run(int argc, char** argv) {
     }
     auto a = root / "a.wav", b = root / "b.wav"; wave(a, .1f); wave(b, .2f);
     {
+      auto shortTrack = root / "short.wav"; wave(shortTrack, -.125f, 256);
+      bb::Timeline timeline({{"tracks", {{{"id", "a"}, {"path", shortTrack.string()}, {"gain", 2}},
+        {{"id", "muted"}, {"path", shortTrack.string()}, {"gain", 0}}}}, {"playbackRate", .2}}, 48000);
+      std::array<float, 256> out{};
+      timeline.play();
+      for (unsigned i = 0; i < 50 && timeline.playing(); ++i) {
+        out.fill(0); timeline.mix(out.data(), 128); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const auto state = timeline.state(true);
+      require(state.at("ended") && state.at("positionMs") > 1, "natural end at minimum practice speed");
+      require(state.at("trackPeaks").at("a") == .25 && state.at("trackPeaks").at("muted") == 0, "measured post-fader track peaks");
+      require(timeline.state().at("trackPeaks").at("a") == 0, "meter read drains peaks");
+      timeline.play();
+      require(timeline.positionMs() == 0, "natural end rewinds on next play");
+      for (unsigned i = 0; i < 50 && timeline.positionFrames() == 0; ++i) {
+        out.fill(0); timeline.mix(out.data(), 128); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      require(timeline.positionFrames() == 128 && out.back() < -.24f, "replay consumes the new generation");
+    }
+    {
       // Time just the callback. Throttle outside it so disk prefetch can keep up.
       nlohmann::json tracks = nlohmann::json::array();
       for (int i = 0; i < 11; ++i) tracks.push_back({{"id", std::to_string(i)}, {"path", a.string()}, {"gain", .5}});
@@ -488,6 +526,13 @@ int run(int argc, char** argv) {
       bb::RecordingSource stretched(config, 48000);
       stretched.read(96000000 + 16000, out.data(), 512);
       for (float sample : out) require(std::isfinite(sample), "recording stretch remains finite at arbitrary seek");
+      for (double rate : {.2 / 4, 4 / .2}) {
+        config["rate"] = rate; config["offsetMs"] = 0;
+        bb::RecordingSource extreme(config, 48000);
+        extreme.read(0, out.data(), 512);
+        for (float sample : out) require(std::isfinite(sample), "extreme relative recording speed");
+        require(std::any_of(out.begin(), out.end(), [](float value) { return std::abs(value) > .01f; }), "relative speed retains audible samples");
+      }
     }
     {
       const auto track = [&](const auto& file) { return nlohmann::json{{"id", "recording"}, {"gain", 1}, {"recording", {{"path", file.string()}, {"durationMs", 1000}}}}; };
@@ -517,13 +562,18 @@ int run(int argc, char** argv) {
       require(std::abs(meters.at("a").get<float>() - .1f) < 1e-5 && std::abs(meters.at("b").get<float>() - .4f) < 1e-5, "post-fader waveform levels");
       require(timeline.state().at("wraps") == 1, "count consumed loops, not prefetch");
       require(timeline.positionMs() >= 200 && timeline.positionMs() < 400, "sample loop boundary");
+      timeline.update({{"loopStartMs", 210}});
+      timeline.update({{"loopEndMs", 320}});
+      for (unsigned i = 0; i < 130; ++i) { out.fill(0); timeline.mix(out.data(), 128); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+      require(timeline.positionMs() >= 210 && timeline.positionMs() < 320, "partial loop edits preserve both endpoints");
+      const auto wraps = timeline.state().at("wraps");
       timeline.pause(); const auto before = timeline.positionMs(); timeline.mix(out.data(), 128); require(timeline.positionMs() == before, "pause freezes clock");
       for (unsigned i = 0; i < 40; ++i) {
         timeline.seek(201 + i);
         timeline.mix(out.data(), 128);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
-      require(timeline.state().at("wraps") == 1, "paused seeks are not loops");
+      require(timeline.state().at("wraps") == wraps, "paused seeks are not loops");
       timeline.seek(250); require(std::abs(timeline.positionMs() - 250) < .001, "paused seek publishes position"); timeline.play();
       for (unsigned i = 0; i < 10; ++i) { out.fill(0); timeline.mix(out.data(), 128); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
       require(timeline.positionMs() >= 250 && timeline.positionMs() < 280, "seek discards old generation");

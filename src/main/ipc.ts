@@ -2,8 +2,6 @@ import { resumeLabel } from '@shared/practice-training.js'
 import { readStorageUsage } from './storage-usage.js'
 import { REALTIME_CHANNEL } from '@shared/realtime-separation.js'
 import type { RealtimeSeparationService } from './realtime-separation.js'
-import { SCORES_CHANNEL, scoreCreateSchema, scoreSettingsSchema, scorePracticeSchema } from '@shared/scores.js'
-import type { ScoreService } from './scores.js'
 import { normalizeAppearance } from '@shared/appearance.js'
 import { isDeepStrictEqual } from 'node:util'
 import { appearanceSchema } from '@shared/appearance-schema.js'
@@ -29,6 +27,7 @@ import {
   desktopLyricsPayloadSchema,
   exportRequestSchema,
   importSourceSchema,
+  separationModeSchema,
   importStemsSchema,
   listSongsSchema,
   listSongsPageSchema,
@@ -63,7 +62,6 @@ import type { Logger } from './logger.js'
 
 interface IpcServices {
   realtimeSeparation?: RealtimeSeparationService
-  scores?: ScoreService
   ai?: AiService
   devicesChanged?: () => Promise<void>
   windowControlsRegistered?: boolean
@@ -187,43 +185,6 @@ export function registerIpc(services: IpcServices): void {
     })
   }
 
-  // Model credentials never enter generic IPC diagnostics. Mutations still participate in storage migration locking.
-  ipcMain.handle(SCORES_CHANNEL, async (event, input: unknown) => {
-    assertTrustedSender(event, services.getWindow(), services.isTrustedUrl)
-    const value = z.object({ op: z.enum(['list', 'get', 'create', 'transcribe', 'render', 'practice', 'notation', 'export', 'delete', 'runtime', 'prepare', 'cancelPreparation', 'soundfont']), id: uuidSchema.optional(), input: z.unknown().optional() }).parse(input)
-    const service = services.scores
-    if (!service) throw new Error('藏经阁服务尚未就绪')
-    if (migrating) throw new Error('数据目录正在迁移，请稍后重试')
-    activeMutations++
-    try {
-      const id = (): string => uuidSchema.parse(value.id)
-      switch (value.op) {
-        case 'list': return await service.list()
-        case 'get': return await service.get(id(), true)
-        case 'create': return await service.create(scoreCreateSchema.parse(value.input))
-        case 'transcribe': {
-          const options = z.object({ model: z.enum(['small', 'medium', 'large']), device: z.enum(['auto', 'cpu', 'cuda', 'mps']).default('auto') }).parse(value.input)
-          return await service.transcribe(id(), options.model, options.device)
-        }
-        case 'render': return await service.render(id(), scoreSettingsSchema.parse(value.input))
-        case 'practice': return await service.savePractice(id(), scorePracticeSchema.parse(value.input))
-        case 'notation': {
-          const options = z.object({ trackIds: z.array(z.string().regex(/^[\w-]+$/)).max(128), tab: z.boolean(), startBar: z.number().int().min(0).max(12000) }).parse(value.input)
-          return await service.notation(id(), options.trackIds, options.tab, options.startBar)
-        }
-        case 'export': {
-          const options = z.object({ trackIds: z.array(z.string().regex(/^[\w-]+$/)).max(128), format: z.enum(['midi', 'musicxml']), quantized: z.boolean(), tab: z.boolean() }).parse(value.input)
-          return await service.export(id(), options.trackIds, options.format, options.quantized, options.tab)
-        }
-        case 'delete': return await service.delete(id())
-        case 'runtime': return await service.runtime.get()
-        case 'prepare': return await service.runtime.prepare(z.object({ acceptLicense: z.boolean(), token: z.string().max(500).optional(), model: z.enum(['small', 'medium', 'large']), importLocal: z.boolean().optional() }).parse(value.input))
-        case 'cancelPreparation': return await service.runtime.cancel()
-        case 'soundfont': return await service.soundfont()
-      }
-    } finally { activeMutations-- }
-  })
-
   // High-rate PCM uses a dedicated trusted channel; never put audio packets in diagnostics.
   ipcMain.handle(`${ARSENAL_CHANNEL}:output`, (event, bus) => {
     assertTrustedSender(event, services.getWindow(), services.isTrustedUrl)
@@ -275,7 +236,7 @@ export function registerIpc(services: IpcServices): void {
       case 'prepare': return arsenal.prepare(effectChainSchema.parse(i.chain))
       case 'track': return arsenal.setTrack(uuidSchema.parse(i.trackId),trackEffectsSchema.parse(i.effects))
       case 'monitor': {
-        if (i.mode !== 'off') requireAudioAvailable()
+        if (i.mode !== 'off' && i.trackId !== undefined) requireAudioAvailable()
         return arsenal.monitor(z.enum(['off','dry','wet']).parse(i.mode),effectChainSchema.parse(i.chain),z.string().uuid().optional().parse(i.trackId))
       }
       default: throw new Error('UNKNOWN_ARSENAL_OPERATION')
@@ -287,6 +248,7 @@ export function registerIpc(services: IpcServices): void {
     return services.database.listSongs(parsed.query, parsed.filter)
   })
   handle(IPC.libraryListPage, (_event, input) => services.database.listSongsPage(listSongsPageSchema.parse(input ?? {})))
+  handle(IPC.libraryPlaybackSongs, () => services.database.listPlaybackSongs())
   handle(IPC.appearanceGet, () => services.database.getSettings().appearance)
   handle(IPC.appearanceSet, (_event, input) => {
     const appearance = appearanceSchema.parse(input)
@@ -308,9 +270,7 @@ export function registerIpc(services: IpcServices): void {
   })
   handle(IPC.libraryGet, async (_event, input) => {
     const id = uuidSchema.parse(input)
-    await services.recording.recoverSong(id)
-    services.recording.scheduleRecovery?.(() => !migrating && !activeMutations && !services.realtimeSeparation?.active
-      && !services.rehearsalRecording.isActive() && !services.database.hasActiveJobs())
+    await services.recording.ensureSongRecovered(id)
     requireAudioAvailable()
     return services.database.getSong(id)
   })
@@ -330,7 +290,7 @@ export function registerIpc(services: IpcServices): void {
   handle(IPC.libraryDelete, async (_event, input) => {
     const songId = uuidSchema.parse(input)
     if (services.recording.isActive() && services.recording.getState().songId === songId) throw new Error('RECORDING_SESSION_BUSY')
-    await services.imports.deleteSong(songId, (id) => services.jobs.cancelSongJobs(id))
+    await services.recording.withRecoveryPaused(() => services.imports.deleteSong(songId, (id) => services.jobs.cancelSongJobs(id)), songId)
   })
   handle(IPC.libraryOpenLocation, (_event, input) => services.imports.openLocation(uuidSchema.parse(input)))
   handle(IPC.libraryVersions, (_event, input) => services.database.separationVersions(uuidSchema.parse(input)))
@@ -347,7 +307,11 @@ export function registerIpc(services: IpcServices): void {
     }).parse(input)
     return services.imports.refine(songId, group, quality)
   })
-  handle(IPC.libraryReseparate, (_event, input) => services.imports.reSeparate(uuidSchema.parse(input)))
+  handle(IPC.libraryReseparate, (_event, input) => {
+    if (typeof input === 'string') return services.imports.reSeparate(uuidSchema.parse(input))
+    const { songId, mode } = z.object({ songId: uuidSchema, mode: separationModeSchema }).parse(input)
+    return services.imports.reSeparate(songId, mode)
+  })
   handle(IPC.libraryRequestGuitarSplit, (_event, input) => services.imports.requestGuitarSplit(uuidSchema.parse(input)))
   handle(IPC.libraryRequestVocalSplit, (_event, input) => services.imports.requestVocalSplit(uuidSchema.parse(input)))
   handle(IPC.practiceSave, async (_event, input) => {
@@ -359,7 +323,10 @@ export function registerIpc(services: IpcServices): void {
     if (song) services.emitLibraryUpdate({ songId: practice.songId, song, kind: 'updated' })
   })
 
-  handle(IPC.tasksList, () => services.database.listJobs())
+  handle(IPC.tasksList, (_event, input) => {
+    const { activeOnly, limit } = z.object({ activeOnly: z.boolean().default(false), limit: z.number().int().positive().optional() }).parse(input ?? {})
+    return services.database.listTaskSummaries(undefined, activeOnly, limit)
+  })
   handle(IPC.tasksCancel, async (_event, input) => services.jobs.cancel(uuidSchema.parse(input)))
   handle(IPC.tasksRetry, (_event, input) => {
     const parsed = z.object({ jobId: uuidSchema, useCpu: z.boolean().default(false) }).parse(input)
@@ -461,13 +428,13 @@ export function registerIpc(services: IpcServices): void {
     const previous = services.database.getSettings()
     const rootsChanged = ['libraryRoot', 'runtimeRoot', 'modelRoot'].some(key => previous[key as keyof typeof previous] !== settings[key as keyof typeof settings])
     if (rootsChanged && (activeMutations > 1 || services.database.hasActiveJobs() || services.recording.isActive()
-      || services.rehearsalRecording.isActive() || services.runtime.isInstalling() || services.environment?.isBusy() || services.scores?.runtime.get().busy)) {
+      || services.rehearsalRecording.isActive() || services.runtime.isInstalling() || services.environment?.isBusy())) {
       throw new Error('请先完成或取消正在进行的导入、分轨、导出和录音，再更换数据目录。')
     }
     if (rootsChanged) migrating = true
     let saved = previous
     try {
-      await migrateDataRoots(previous, settings, () => {
+      const migrate = () => migrateDataRoots(previous, settings, () => {
         // Narrow appearance/audio updates may complete while a large copy is running.
         const latest = services.database.getSettings()
         saved = services.database.saveSettings({ ...settings,
@@ -476,6 +443,8 @@ export function registerIpc(services: IpcServices): void {
           recordingAudio: isDeepStrictEqual(previous.recordingAudio, settings.recordingAudio) ? latest.recordingAudio : settings.recordingAudio
         })
       })
+      if (rootsChanged) await services.recording.withRecoveryPaused(migrate, true)
+      else await migrate()
     } finally { if (rootsChanged) migrating = false }
     if (!isDeepStrictEqual(previous.appearance, saved.appearance)) services.emitAppearance(saved.appearance)
     services.desktopLyrics.setStyle(saved.desktopLyricsTextColor, saved.desktopLyricsBackgroundColor, saved.desktopLyricsBold)
@@ -518,15 +487,15 @@ export function registerIpc(services: IpcServices): void {
   handle(IPC.recordingStart, async (_event, input) => {
     requireAudioAvailable()
     const request = recordingStartSchema.parse(input)
-    await services.recording.recoverSong(request.songId)
+    await services.recording.ensureSongRecovered(request.songId)
     if (services.rehearsalRecording.isActive()) throw new Error('RECORDING_SESSION_BUSY')
     return services.recording.start(request)
   })
   handle(IPC.recordingStop, () => services.recording.stop())
   handle(IPC.recordingCancel, () => services.recording.cancel())
   handle(IPC.recordingUpdateTake, (_event, input) => services.recording.updateTake(recordingTakeUpdateSchema.parse(input)))
-  handle(IPC.recordingDeleteTrack, (_event, input) => services.recording.deleteTrack(uuidSchema.parse(input)))
-  handle(IPC.recordingDeleteTake, (_event, input) => services.recording.deleteTake(uuidSchema.parse(input)))
+  handle(IPC.recordingDeleteTrack, (_event, input) => services.recording.withRecoveryPaused(() => services.recording.deleteTrack(uuidSchema.parse(input))))
+  handle(IPC.recordingDeleteTake, (_event, input) => services.recording.withRecoveryPaused(() => services.recording.deleteTake(uuidSchema.parse(input))))
   handle(IPC.recordingSelectTake, (_event, input) => {
     const parsed = z.object({ recordingTrackId: uuidSchema, takeId: uuidSchema.nullable() }).parse(input)
     services.recording.selectTake(parsed.recordingTrackId, parsed.takeId)
@@ -534,7 +503,10 @@ export function registerIpc(services: IpcServices): void {
   handle(IPC.recordingCreateTrack, (_event, input) => services.recording.createTrack(uuidSchema.parse(input)))
   handle(IPC.recordingUpdateTrack, (_event, input) => {
     const parsed = recordingTrackUpdateSchema.parse(input)
-    return services.recording.updateTrack(parsed.recordingTrackId, parsed.patch)
+    const track = services.recording.updateTrack(parsed.recordingTrackId, parsed.patch)
+    // Persistence succeeded. A playback failure must not report a failed save.
+    void services.nativeAudio?.updateRecordingMix(track).catch(error => services.logger.warn('native recording mix update failed', error))
+    return track
   })
 
   handle(IPC.rehearsalList, () => services.rehearsals.list())
@@ -581,7 +553,7 @@ export function registerIpc(services: IpcServices): void {
   handle(IPC.rehearsalRecordingStart, async (_event, input) => {
     requireAudioAvailable()
     await recoverRehearsal()
-    return services.rehearsalRecording.start(rehearsalRecordingStartSchema.parse(input))
+    return services.recording.withRecoveryPaused(() => services.rehearsalRecording.start(rehearsalRecordingStartSchema.parse(input)))
   })
   handle(IPC.rehearsalRecordingPause, () => services.rehearsalRecording.pause())
   handle(IPC.rehearsalRecordingResume, () => services.rehearsalRecording.resume())

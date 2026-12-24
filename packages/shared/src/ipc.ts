@@ -1,6 +1,7 @@
 import { appearanceSchema } from './appearance-schema.js'
 import { z } from 'zod'
 import { createDefaultSongEq } from './equalizer.js'
+import { MIN_LOOP_DURATION_MS } from './playback.js'
 import {
   METRONOME_OFFSET_MAX_MS,
   METRONOME_OFFSET_MIN_MS,
@@ -38,7 +39,9 @@ export const recordingAudioSettingsSchema = z.object({
   deviceAlignmentOffsets: z.record(z.string().max(1200), z.number().min(-1000).max(1000)).default({})
 }).refine((value) => value.inputChannels.length === (value.inputChannelMode === 'mono' ? 1 : 2), '输入声道数量与模式不匹配')
 
+export const separationModeSchema = z.enum(['auto', 'subroformer', 'onnx'])
 export const importSourceSchema = z.object({
+  separationMode: separationModeSchema.optional(),
   filePath: z.string().min(1).optional(),
   title: z.string().trim().max(200).optional(),
   artist: z.string().trim().max(200).optional(),
@@ -95,6 +98,7 @@ export const songEqSchema = z.object({
   })).max(8)
 }).refine(value => new Set(value.nodes.map(node => node.id)).size === value.nodes.length, 'EQ 节点不能重复')
 
+const mixLevelsSchema = trackStateSchema.pick({ gainDb: true, solo: true, muted: true })
 const listenSchema = z.enum(['mix', 'solo', 'guide', 'backing'])
 const rateSchema = z.number().min(PLAYBACK_RATE_MIN).max(PLAYBACK_RATE_MAX)
 const segmentSchema = z.object({
@@ -104,6 +108,16 @@ const segmentSchema = z.object({
   stem: stemTypeSchema, guitarSplitEnabled: z.boolean(), vocalSplitEnabled: z.boolean(), listen: listenSchema
 }).refine(segment => segment.endMs > segment.startMs)
 export const practiceStateSchema = z.object({
+  savedLoops: z.array(z.object({
+    id: z.string().uuid(), name: z.string().trim().min(1).max(60),
+    startMs: z.number().nonnegative(), endMs: z.number().positive(),
+    playbackRate: z.number().min(PLAYBACK_RATE_MIN).max(PLAYBACK_RATE_MAX)
+  }).refine(loop => loop.endMs - loop.startMs >= MIN_LOOP_DURATION_MS))
+    .refine(loops => new Set(loops.map(loop => loop.id)).size === loops.length).optional(),
+  mixBeforeShortcut: z.object({
+    stems: z.array(mixLevelsSchema.extend({ stemType: stemTypeSchema })).max(STEM_ORDER.length),
+    recordings: z.array(mixLevelsSchema.extend({ id: z.string().min(1) }))
+  }).optional(),
   segments: z.array(segmentSchema).max(128).optional(),
   selectedSegmentId: z.string().uuid().nullable().optional(),
   listen: listenSchema.optional(),

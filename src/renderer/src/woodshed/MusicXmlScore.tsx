@@ -1,6 +1,7 @@
 import { useNotation, useNotationCapability } from './NotationBody.js'
 import { addTextbookTab, tabFirst } from './notation-layout.js'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { WoodshedActive } from './activity.js'
 import type { OpenSheetMusicDisplay, VexFlowGraphicalNote } from 'opensheetmusicdisplay'
 import { themeColor, useResolvedTheme } from '../appearance.js'
 import type { ScoreAnchor } from './musicxml.js'
@@ -44,12 +45,21 @@ const RenderedMusicXmlScore = memo(function RenderedMusicXmlScore({ xml, label, 
   const callback = useRef(onSelect)
   callback.current = onSelect
   const theme = useResolvedTheme()
+  const active = useContext(WoodshedActive)
+  const visible = useRef(active)
+  const updateLayout = useRef<(() => void) | null>(null)
+  useLayoutEffect(() => {
+    visible.current = active
+    updateLayout.current?.()
+  }, [active])
   const [state, setState] = useState<{ ready: boolean; error: string }>({ ready: false, error: '' })
   useEffect(() => {
     const container = host.current, wrapper = viewport.current
     if (!container || !wrapper) return
     let disposed = false, score: OpenSheetMusicDisplay | undefined, frame = 0, lastWidth = 0
+    let started = false, loaded = false, adaptedBends = false
     let displayedRow = -1
+    const canLayout = (): boolean => !disposed && visible.current && wrapper.isConnected && wrapper.clientWidth > 0
     const renderWidth = (): number => Math.max(rolling ? 800 : 340, Math.floor(wrapper!.clientWidth))
     setState({ ready: false, error: '' })
     wrapper.removeAttribute('data-rendered-score')
@@ -99,10 +109,13 @@ const RenderedMusicXmlScore = memo(function RenderedMusicXmlScore({ xml, label, 
       setState({ ready: false, error: `谱面暂时无法显示：${error instanceof Error ? error.message : String(error)}` })
     }
     function render(): void {
-      if (disposed || !score?.IsReadyToRender()) return
+      // A pending load or animation frame can finish after the room was hidden.
+      if (!canLayout() || !loaded || !score?.IsReadyToRender()) return
       const width = renderWidth()
+      if (Math.abs(width - lastWidth) < 2) return
       container!.style.width = `${width}px`
       try {
+        if (adaptedBends) { score.updateGraphic(); adaptedBends = false }
         const playing = new Set(Array.from(container!.querySelectorAll(`[${eventAttribute}].active, [${eventAttribute}].ensemble-active`), n => n.getAttribute(eventAttribute)))
         score.render()
         attachEvents()
@@ -133,19 +146,14 @@ const RenderedMusicXmlScore = memo(function RenderedMusicXmlScore({ xml, label, 
         setState({ ready: true, error: '' })
       } catch (error) { fail(error) }
     }
-    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => {
-      if (Math.abs(renderWidth() - lastWidth) < 2) return
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(render)
-    })
-    resize?.observe(wrapper)
-    void (async () => {
+    const initialize = async (): Promise<void> => {
       const doc = new DOMParser().parseFromString(xml, 'application/xml')
       if (doc.querySelector('parsererror') || doc.documentElement.tagName !== 'score-partwise') throw new Error('请提供有效的 MusicXML 分部总谱文档')
       const { OpenSheetMusicDisplay } = await import('opensheetmusicdisplay')
       await document.fonts?.ready
-      if (disposed) return
+      if (!canLayout()) { started = false; return }
       container.replaceChildren()
+      container.style.width = `${renderWidth()}px`
       score = new OpenSheetMusicDisplay(container, {
         backend: 'svg', autoResize: false, drawingParameters: rolling ? 'default' : 'compacttight',
         pageFormat: 'Endless',
@@ -175,16 +183,32 @@ const RenderedMusicXmlScore = memo(function RenderedMusicXmlScore({ xml, label, 
       // OSMD 2.2 subtracts FretNumber from bend-alter when choosing its TAB label.
       // MusicXML defines bend-alter as semitones, not a target fret. Adapt only
       // the renderer model; the original, standards-compliant XML stays intact.
-      let adaptedBends = false
       for (const instrument of score.Sheet.Instruments) for (const voice of instrument.Voices) for (const entry of voice.VoiceEntries) for (const note of entry.Notes) {
         const tab = note as typeof note & { BendArray?: { bendalter: number }[]; FretNumber: number }
         if (tab.BendArray?.length) { for (const bend of tab.BendArray) bend.bendalter += tab.FretNumber; adaptedBends = true }
       }
-      if (adaptedBends) score.updateGraphic()
+      loaded = true
       render()
-    })().catch(fail)
+    }
+    // Keep the existing SVG when switching rooms. Only load a score with a real
+    // width, and only re-engrave it if its visible width has actually changed.
+    const update = (): void => {
+      cancelAnimationFrame(frame)
+      if (!canLayout()) return
+      if (!started) {
+        started = true
+        void initialize().catch(fail)
+      } else if (loaded && Math.abs(renderWidth() - lastWidth) >= 2) {
+        frame = requestAnimationFrame(render)
+      }
+    }
+    updateLayout.current = update
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update)
+    resize?.observe(wrapper)
+    update()
     return () => {
       disposed = true
+      updateLayout.current = null
       cancelAnimationFrame(frame)
       resize?.disconnect()
       follow.current = () => {}

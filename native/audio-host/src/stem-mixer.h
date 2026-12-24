@@ -8,7 +8,7 @@
 
 namespace bb::realtime {
 struct StemMixer {
-  static constexpr unsigned tracks = 4;
+  static constexpr unsigned tracks = 6;
   static constexpr unsigned channels = 2;
   static constexpr unsigned controls = 5;
   static constexpr unsigned samplesPerFrame = tracks * channels;

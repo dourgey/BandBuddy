@@ -1,4 +1,9 @@
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { applyRuntimeSourcePreset } from '@shared/runtime-sources.js'
 import { proxyEnvironment, proxyFromPac, RuntimeNetwork } from '../src/main/runtime-network.js'
 
 const mocks = vi.hoisted(() => ({ setProxy: vi.fn(), resolveProxy: vi.fn(), fetch: vi.fn() }))
@@ -7,6 +12,21 @@ const network = { proxyMode: 'manual' as const, proxyUrl: 'http://127.0.0.1:7890
 beforeEach(() => { vi.clearAllMocks(); mocks.setProxy.mockResolvedValue(undefined) })
 
 describe('consistent runtime network policy', () => {
+  it.each(['china', 'official'] as const)('respects the %s source preference and falls back without changing proxy settings', async preset => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'bb-model-origin-'))
+    const content = 'verified model'
+    const options = applyRuntimeSourcePreset(network, preset)
+    try {
+      for (const host of ['dl.fbaipublicfiles.com', 'cloud.cp.jku.at', 'huggingface.co', 'github.com']) {
+        const urls = ['https://modelscope.cn/weights/model.ckpt', `https://${host}/model.ckpt`]
+        const artifact = { id: 'model', filename: 'model.ckpt', sha256: createHash('sha256').update(content).digest('hex'), size: content.length, urls }
+        mocks.fetch.mockClear().mockRejectedValueOnce(new Error('ERR_CONNECTION_RESET')).mockResolvedValueOnce(new Response(content))
+        await new RuntimeNetwork().download(artifact, path.join(dir, host + '.ckpt'), options, new AbortController().signal)
+        expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual(preset === 'official' ? [urls[1], urls[0]] : urls)
+        expect(mocks.setProxy).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'fixed_servers', proxyRules: network.proxyUrl }))
+      }
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  })
   it('requires the actual source to respond and rejects captive portals, 404 and proxy authentication', async () => {
     const client = new RuntimeNetwork()
     for (const response of [new Response('missing', { status: 404 }), new Response('proxy', { status: 407 }), new Response('<html>login</html>', { headers: { 'content-type': 'text/html' } })]) {

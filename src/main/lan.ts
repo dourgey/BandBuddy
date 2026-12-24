@@ -15,7 +15,7 @@ import type { Logger } from './logger.js'
 import { parseByteRange } from './media-range.js'
 import { runProcess } from './process.js'
 import { runSignalsmithPitchShift } from './pitch-shift.js'
-import { WebSocketServer } from 'ws'
+import type { WebSocketServer } from 'ws'
 import { LanStreamSession } from './lan-stream.js'
 
 export const LAN_PORT = 60232
@@ -84,6 +84,7 @@ export class LanService {
       this.cacheRoot = await mkdtemp(path.join(tmpdir(), 'bandbuddy-lan-'))
       try {
         if (!existsSync(path.join(this.rendererRoot, 'lan.html'))) throw new Error('请先构建局域网页面（pnpm build）')
+        const { WebSocketServer } = await import('ws')
         const server = createServer((request, response) => {
           void this.handle(request, response).catch((error) => {
             this.logger.warn('LAN request failed', String(error))

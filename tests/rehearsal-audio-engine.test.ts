@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fixtureDetail, fixtureRehearsal, fixtureSongs } from '../src/renderer/src/fixtures.js'
-import { buildRehearsalTimeline } from '../packages/shared/src/rehearsal.js'
+import { buildRehearsalTimeline, type RehearsalRecordingTake, type RehearsalRecordingTrackState } from '../packages/shared/src/rehearsal.js'
 
 const audioHarness = vi.hoisted(() => ({
   instances: [] as Array<{ play: ReturnType<typeof vi.fn>; load: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn>; destroy: ReturnType<typeof vi.fn> }>,
@@ -39,6 +39,7 @@ class FakeAudioContext {
   currentTime = 0
   destination = {}
   createGain(): FakeGainNode { return new FakeGainNode() }
+  createMediaElementSource(): FakeGainNode { return new FakeGainNode() }
   createOscillator() {
     return {
       frequency: { value: 0 },
@@ -80,6 +81,28 @@ describe('RehearsalAudioEngine playback startup', () => {
     vi.unstubAllGlobals()
   })
 
+  it('preloads only audible stems and does not start a second effects stream for the next song', async () => {
+    const engine = new RehearsalAudioEngine()
+    const plan = playbackConfiguration()
+    const song = plan.songs[0]!
+    song.practice.countInBeats = 0
+    song.practice.tracks.forEach(track => { track.muted = track.stemType !== 'bass'; track.solo = false })
+    song.recordingTracks = [{ id: 'g', activeTakeId: 'take', gainDb: 0, muted: false, solo: false }] as typeof song.recordingTracks
+    song.recordingTakes = [{ id: 'take', recordingTrackId: 'g', playbackRate: song.practice.playbackRate,
+      pitchSemitones: song.practice.pitchSemitones, previewMediaUrl: 'bandbuddy-media://song/recording-preview/take' }] as typeof song.recordingTakes
+    plan.timeline = buildRehearsalTimeline([{ id: 'gap', kind: 'transition', durationMs: 3000 }, fixtureRehearsal.items[0]!], [song])
+    const loaded: string[] = []
+    vi.stubGlobal('Audio', class {
+      src = ''
+      load() { loaded.push(this.src) }
+      removeAttribute = vi.fn()
+    })
+    await engine.configure(plan)
+    await engine.play()
+    expect(loaded).toEqual([song.stems.find(stem => stem.type === 'bass')!.mediaUrl])
+    engine.destroy()
+  })
+
   it('restarts the active song when rehearsal playback resumes', async () => {
     const engine = new RehearsalAudioEngine()
     await engine.configure(playbackConfiguration())
@@ -90,6 +113,51 @@ describe('RehearsalAudioEngine playback startup', () => {
 
     expect(audioHarness.instances[0]?.play).toHaveBeenCalledTimes(2)
     expect(engine.isPlaying).toBe(true)
+    engine.destroy()
+  })
+
+  it('stops rather than silently advancing the timeline when a song cannot be loaded', async () => {
+    const engine = new RehearsalAudioEngine()
+    engine.setVisualActive(false)
+    const plan = playbackConfiguration()
+    const song = plan.songs[0]!
+    song.practice.countInBeats = 0
+    plan.timeline = buildRehearsalTimeline([{ id: 'gap', kind: 'transition', durationMs: 1000 }, fixtureRehearsal.items[0]!], [song])
+    const report = vi.fn()
+    engine.onError(report)
+    audioHarness.instances[0]!.load.mockRejectedValueOnce(new Error('unavailable'))
+    await engine.configure(plan)
+    await engine.play()
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(report).toHaveBeenCalledOnce()
+    expect(engine.isPlaying).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+    engine.destroy()
+  })
+
+  it('tears down replaced audio elements and skips muted or inaudible overlays', async () => {
+    const engine = new RehearsalAudioEngine()
+    const plan = playbackConfiguration()
+    const load = vi.fn(), removeAttribute = vi.fn(), created = vi.fn()
+    vi.stubGlobal('Audio', class {
+      constructor() { created() }
+      load = load
+      removeAttribute = removeAttribute
+      pause = vi.fn()
+      play = vi.fn().mockResolvedValue(undefined)
+    })
+    const track = { id: 'g', activeTakeId: 'take', gainDb: 0, muted: false, solo: true } as RehearsalRecordingTrackState
+    const take = { id: 'take', recordingTrackId: 'g', timelineFingerprint: plan.timeline.fingerprint, previewMediaUrl: 'blob:recording' } as RehearsalRecordingTake
+    const withRecording = { ...plan, recordingTracks: [track], recordingTakes: [take] }
+    await engine.configure(withRecording)
+    expect(created).toHaveBeenCalledOnce()
+    track.gainDb = -60
+    await engine.configure(withRecording)
+    expect(created).toHaveBeenCalledOnce()
+    expect(removeAttribute).toHaveBeenCalledWith('src')
+    expect(load).toHaveBeenCalledOnce()
+    await engine.play()
+    expect(audioHarness.instances[0]!.load.mock.calls[0]![0].practice.masterGainDb).toBe(0)
     engine.destroy()
   })
 

@@ -28,10 +28,10 @@ export class EnsembleAudio {
   if (!this.score || !this.options || this.position < 0) return false
   return this.options.silentBars > 0 && Math.floor(this.position / measureBeats(this.score.meter)) % (this.options.silentBars + 1) !== 0
  }
- async start(score: EnsembleScore, options: EnsemblePlayback, output: string): Promise<boolean> {
+ async start(score: EnsembleScore, options: EnsemblePlayback, output: string, onInterrupt = () => this.stop()): Promise<boolean> {
   this.stop()
   if (this.disposed || !allowAudioAction()) return false
-  this.audioSession = claimAudioSession('woodshed', '合奏练习', () => this.stop())
+  this.audioSession = claimAudioSession('woodshed', '合奏练习', onInterrupt)
   const ticket = this.generation
   if (!this.context) { this.context = new AudioContext({ latencyHint: 'interactive' }); this.master = this.context.createGain(); this.master.gain.value = .35; this.master.connect(this.context.destination) }
   const context = this.context

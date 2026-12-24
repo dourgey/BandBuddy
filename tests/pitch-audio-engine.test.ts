@@ -120,6 +120,171 @@ class FakeAudioElement extends EventTarget { readyState = 4;
 }
 
 describe('Signalsmith realtime pitch graph', () => {
+  it('pauses on disconnection, retains the chosen device and reconnects without autoplay', async () => {
+    vi.useFakeTimers()
+    const enumerateDevices = vi.fn()
+    const devices = Object.assign(new EventTarget(), { enumerateDevices })
+    vi.stubGlobal('navigator', { mediaDevices: devices, platform: 'Windows' })
+    vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
+    const sink = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('AudioContext', class extends FakeAudioContext { setSinkId = sink })
+    const engine = new MultiTrackAudioEngine()
+    const errors = vi.fn(), changed = vi.fn()
+    engine.onError(errors)
+    engine.onOutputChanged(changed)
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.stems = [{ ...song.stems[0]!, mediaUrl: 'https://audio.test/solo.wav' }]
+    const change = async () => {
+      devices.dispatchEvent(new Event('devicechange'))
+      devices.dispatchEvent(new Event('devicechange'))
+      await vi.advanceTimersByTimeAsync(130)
+    }
+    try {
+      await engine.load(song, 'headphones')
+      await engine.play()
+      const context = FakeAudioContext.latest!, source = context.sources[0]!.element
+      enumerateDevices.mockRejectedValueOnce(new Error('Device enumeration failed'))
+      await change()
+      expect(source.paused).toBe(false)
+      enumerateDevices.mockResolvedValueOnce([{ kind: 'audioinput', deviceId: 'headphones' }])
+      await change()
+      expect(enumerateDevices).toHaveBeenCalledTimes(2)
+      expect(source.paused).toBe(true)
+      expect(errors).toHaveBeenCalledOnce()
+      await expect(engine.play()).rejects.toThrow('输出设备已断开')
+      Object.defineProperty(context.destination, 'maxChannelCount', { value: 4 })
+      enumerateDevices.mockResolvedValue([{ kind: 'audiooutput', deviceId: 'headphones' }])
+      await change()
+      expect(sink.mock.calls).toEqual([['headphones'], ['headphones']])
+      expect(source.paused).toBe(true)
+      expect(changed).toHaveBeenCalledWith(2, '已恢复原输出设备')
+      expect(await engine.play()).toBe(true)
+      devices.dispatchEvent(new Event('devicechange'))
+      engine.unload()
+      await change()
+      expect(enumerateDevices).toHaveBeenCalledTimes(3)
+    } finally { engine.destroy(); vi.useRealTimers() }
+  })
+
+  it('ignores device lists from a previous selection and restores a missing remembered sink', async () => {
+    vi.useFakeTimers()
+    const enumerateDevices = vi.fn()
+    const devices = Object.assign(new EventTarget(), { enumerateDevices })
+    vi.stubGlobal('navigator', { mediaDevices: devices, platform: 'Windows' })
+    const sink = vi.fn().mockRejectedValueOnce(new DOMException('Gone', 'NotFoundError')).mockResolvedValue(undefined)
+    vi.stubGlobal('AudioContext', class extends FakeAudioContext { setSinkId = sink })
+    const engine = new MultiTrackAudioEngine(), errors = vi.fn()
+    engine.onError(errors)
+    try {
+      await engine.load(fixtureDetail(fixtureSongs[0]!), 'usb')
+      enumerateDevices.mockResolvedValueOnce([{ kind: 'audiooutput', deviceId: 'usb' }])
+      devices.dispatchEvent(new Event('devicechange'))
+      await vi.advanceTimersByTimeAsync(130)
+      expect(sink.mock.calls).toEqual([['usb'], [''], ['usb']])
+      let finish!: (list: unknown[]) => void
+      enumerateDevices.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      devices.dispatchEvent(new Event('devicechange'))
+      await vi.advanceTimersByTimeAsync(130)
+      await engine.setOutputDevice('monitor')
+      finish([])
+      await vi.advanceTimersByTimeAsync(130)
+      expect(errors).not.toHaveBeenCalled()
+      expect(sink).toHaveBeenLastCalledWith('monitor')
+    } finally { engine.destroy(); vi.useRealTimers() }
+  })
+
+  it('isolates a rejected recording speed and automatically rejoins at a supported speed', async () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.stems = [{ ...song.stems[0]!, mediaUrl: 'https://audio.test/vocals.wav' }]
+    song.recordingTracks = [{ ...createDefaultRecordingTrackState(song.id, 'slow-take'), activeTakeId: 'take' }]
+    song.recordingTakes = [{ id: 'take', recordingTrackId: 'slow-take', playbackRate: .2, pitchSemitones: 0, previewMediaUrl: 'https://audio.test/slow.flac' } as RecordingTake]
+    const engine = new MultiTrackAudioEngine()
+    try {
+      await engine.load(song)
+      await engine.play()
+      const sources = FakeAudioContext.latest!.sources
+      const backing = sources[0]!.element, take = sources.at(-1)!.element
+      let speed = take.playbackRate
+      Object.defineProperty(take, 'playbackRate', {
+        get: () => speed,
+        set(value: number) { if (value > 16) throw new Error('unsupported'); speed = value }
+      })
+      engine.applyPractice({ ...song.practice, playbackRate: 4 })
+      expect(backing.paused).toBe(false)
+      expect(take.paused).toBe(true)
+      expect(useRecordingPlayback.getState().tracks['slow-take']?.phase).toBe('failed')
+      backing.currentTime = 2
+      engine.applyPractice(song.practice)
+      expect(take).toMatchObject({ paused: false, currentTime: 10, playbackRate: 5 })
+      expect(useRecordingPlayback.getState().tracks['slow-take']?.phase).toBe('ready')
+    } finally { engine.destroy() }
+  })
+
+  it('retries a failed backing in place and never leaves a recording running without its clock', async () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.stems = [{ ...song.stems[0]!, mediaUrl: 'https://audio.test/vocals.wav' }]
+    song.recordingTracks = [{ ...createDefaultRecordingTrackState(song.id, 'retry-record'), activeTakeId: 'take' }]
+    song.recordingTakes = [{ id: 'take', recordingTrackId: 'retry-record', playbackRate: 1, pitchSemitones: 0, previewMediaUrl: 'https://audio.test/retry.flac' } as RecordingTake]
+    const engine = new MultiTrackAudioEngine()
+    try {
+      await engine.load(song)
+      engine.seek(4000)
+      const sources = FakeAudioContext.latest!.sources
+      const backing = sources[0]!.element, recording = sources.at(-1)!.element
+      vi.spyOn(backing, 'play').mockRejectedValueOnce(new Error('decoder unavailable'))
+      await expect(engine.play()).rejects.toThrow('AUDIO_PLAYBACK_FAILED')
+      expect(recording.paused).toBe(true)
+      await expect(engine.play()).resolves.toBe(true)
+      expect(backing).toMatchObject({ currentTime: 4, paused: false })
+      expect(recording).toMatchObject({ currentTime: 4, paused: false })
+    } finally { engine.destroy() }
+  })
+
+  it('cancels obsolete stem refreshes and joins replacements after pause, seek and resume', async () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.stems = song.stems.slice(0, 2).map(stem => ({ ...stem, mediaUrl: `https://audio.test/${stem.type}.wav` }))
+    const engine = new MultiTrackAudioEngine()
+    const pending: FakeAudioElement[] = []
+    const replacement = (revision: string) => ({
+      ...song, stems: song.stems.map(stem => ({ ...stem, mediaUrl: stem.mediaUrl + '?' + revision }))
+    })
+    try {
+      await engine.load(song)
+      await engine.play()
+      vi.stubGlobal('Audio', class extends FakeAudioElement { constructor() { super(); this.readyState = 0; pending.push(this) } })
+      const older = engine.updateStemSources(replacement('first'))
+      const newer = engine.updateStemSources(replacement('second'))
+      await expect(older).resolves.toBe(false)
+      expect(pending.slice(0, 2).every(element => !element.src)).toBe(true)
+      engine.pause()
+      engine.seek(7400)
+      await engine.play()
+      for (const element of pending.slice(2)) { element.readyState = 4; element.dispatchEvent(new Event('canplay')) }
+      await expect(newer).resolves.toBe(true)
+      for (const element of pending.slice(2)) expect(element).toMatchObject({ currentTime: 7.4, paused: false })
+      const abandoned = engine.updateStemSources(replacement('third'))
+      engine.unload()
+      await expect(abandoned).resolves.toBe(false)
+      expect(pending.every(element => !element.src && element.paused)).toBe(true)
+    } finally { engine.destroy() }
+  })
+
+  it('keeps the original audio running if a replacement cannot start', async () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    song.stems = [{ ...song.stems[0]!, mediaUrl: 'https://audio.test/vocals.wav' }]
+    const engine = new MultiTrackAudioEngine()
+    try {
+      await engine.load(song)
+      await engine.play()
+      const original = FakeAudioContext.latest!.sources[0]!.element
+      vi.stubGlobal('Audio', class extends FakeAudioElement { async play() { throw new Error('broken source') } })
+      const replacement = { ...song, stems: [{ ...song.stems[0]!, mediaUrl: 'https://audio.test/replacement.wav' }] }
+      await expect(engine.updateStemSources(replacement)).rejects.toThrow('broken source')
+      engine.seek(5000)
+      expect(original).toMatchObject({ paused: false, currentTime: 5, src: 'https://audio.test/vocals.wav' })
+    } finally { engine.destroy() }
+  })
+
   it('reports a failed recording play and retries that source while backing keeps running', async () => {
     const song = fixtureDetail(fixtureSongs[0]!)
     song.stems = song.stems.map(stem => ({ ...stem, mediaUrl: `https://audio.test/${stem.type}.wav` }))

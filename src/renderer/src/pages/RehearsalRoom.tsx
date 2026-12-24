@@ -1,3 +1,4 @@
+import { RehearsalStage } from './RehearsalStage.js'
 import { claimAudioSession, getAudioSession, isAudioSessionCurrent, pauseAudioSession, releaseAudioSession } from '../audio-session.js'
 import { allowAudioAction, getRecordingSession, isRecordingLocked, publishRecordingState, registerRecordingControls, useRecordingSession, type RecordingControls } from '../recording-session.js'
 import { confirmAction, promptAction } from '../components/ui/confirm.js'
@@ -13,6 +14,7 @@ import {
   FastForward,
   GripVertical,
   ListMusic,
+  MonitorPlay,
   Mic2,
   MoreHorizontal,
   Pause,
@@ -30,13 +32,13 @@ import {
   Trash2,
   X
 } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   type AppSettings,
   type DesktopLyricsPayload,
+  type PlaybackSong,
   type RecordingMeter,
-  type SongDetail,
-  type SongSummary
+  type SongDetail
 } from '@shared/domain.js'
 import { lyricFrameAt, lyricWordFrame } from '@shared/lyrics.js'
 import {
@@ -96,6 +98,7 @@ type DropTarget = { itemId: string | null; placement: 'before' | 'after' }
 
 interface RehearsalRoomProps {
   active?: boolean
+  saveRef?: { current: (() => Promise<boolean>) | null }
   settings?: AppSettings
   initialRehearsalId?: string | null
   initialItemId?: string | null
@@ -113,6 +116,7 @@ interface RehearsalRoomProps {
 
 export function RehearsalRoom({
   active = true,
+  saveRef,
   settings,
   initialRehearsalId,
   initialItemId,
@@ -132,9 +136,12 @@ export function RehearsalRoom({
   const page = useRef<HTMLElement>(null)
   const rehearsalRef = useRef<RehearsalSetDetail | null>(null)
   const songsRef = useRef(new Map<string, SongDetail>())
+  const paletteStale = useRef(true)
+  const setsStale = useRef(false)
+  const songRequest = useRef<{ passive: boolean } | null>(null)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const saveVersion = useRef(0)
-  const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
+  const pendingSave = useRef<{ version: number; done: Promise<boolean> } | null>(null)
   const dirty = useRef(false)
   const booted = useRef(false)
   const recordingWasActive = useRef(false)
@@ -155,7 +162,16 @@ export function RehearsalRoom({
 
   const [narrowViewport, setNarrowViewport] = useState(() => window.innerWidth <= 950)
   const [palettePreference, setPalettePreference] = useState<boolean | null>(null)
-  const paletteExpanded = palettePreference ?? !narrowViewport
+  const [stage, setStage] = useState(false)
+  const paletteExpanded = !stage && (palettePreference ?? !narrowViewport)
+  useEffect(() => {
+    if (!stage || !active) return
+    const exit = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !document.querySelector('[role="dialog"], [role="alertdialog"]')) setStage(false)
+    }
+    window.addEventListener('keydown', exit)
+    return () => window.removeEventListener('keydown', exit)
+  }, [active, stage])
   useEffect(() => {
     const resize = (): void => setNarrowViewport(window.innerWidth <= 950)
     window.addEventListener('resize', resize)
@@ -163,7 +179,9 @@ export function RehearsalRoom({
   }, [])
   const [sets, setSets] = useState<RehearsalSetSummary[]>([])
   const [rehearsal, setRehearsal] = useState<RehearsalSetDetail | null>(null)
-  const [librarySongs, setLibrarySongs] = useState<SongSummary[]>([])
+  const [librarySongs, setLibrarySongs] = useState<PlaybackSong[]>([])
+  const [paletteStatus, setPaletteStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [paletteAttempt, setPaletteAttempt] = useState(0)
   const [songDetails, setSongDetails] = useState<Map<string, SongDetail>>(new Map())
   const [libraryQuery, setLibraryQuery] = useState('')
   const [librarySearch, setLibrarySearch] = useState('')
@@ -176,15 +194,10 @@ export function RehearsalRoom({
     return () => clearTimeout(timer)
   }, [librarySearch, libraryQuery, libraryComposing])
   const [loading, setLoading] = useState(true)
+  const [roomAttempt, setRoomAttempt] = useState(0)
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved')
   const [playing, setPlaying] = useState(false)
   const [currentMs, setCurrentMs] = useState(0)
-  const [position, setPosition] = useState<RehearsalTimelinePosition>({
-    segment: null,
-    globalMs: 0,
-    segmentMs: 0,
-    songSourceMs: 0
-  })
   const [recordingState, setRecordingState] = useState<RehearsalRecordingState>(idleRecordingState)
   const [recordingMeter, setRecordingMeter] = useState<RecordingMeter>(idleMeter)
   const [dragSource, setDragSource] = useState<DragSource | null>(null)
@@ -233,26 +246,34 @@ export function RehearsalRoom({
     setRehearsal(next)
     setCurrentMs(0)
     latestPosition.current = rehearsalTimelinePosition(buildRehearsalTimeline(next.items, [...songsRef.current.values()]), 0)
-    setPosition(latestPosition.current)
     setSaveStatus('saved')
     dirty.current = false
     saveVersion.current += 1
     onActiveChange(next.id)
   }, [onActiveChange])
 
-  const resolveSongDetails = useCallback(async (items: readonly RehearsalItem[]): Promise<Map<string, SongDetail>> => {
-    const ids = [...new Set(items.flatMap((item) => item.kind === 'song' && item.songId ? [item.songId] : []))]
-    const details = await Promise.all(ids.map(async (songId) => {
-      if (fixtureMode) {
-        const summary = fixtureSongs.find((candidate) => candidate.id === songId)
-        return summary ? fixtureDetail(summary) : null
-      }
-      return window.bandbuddy.library.get(songId)
-    }))
-    const next = new Map(details.flatMap((detail) => detail ? [[detail.id, detail] as const] : []))
-    songsRef.current = next
-    setSongDetails(next)
-    return next
+  const resolveSongDetails = useCallback(async (items: readonly RehearsalItem[], passive = false): Promise<Map<string, SongDetail>> => {
+    // A library notification must not supersede a set switch or playback preparation.
+    if (passive && songRequest.current?.passive === false) return songsRef.current
+    const request = { passive }
+    songRequest.current = request
+    try {
+      const ids = [...new Set(items.flatMap((item) => item.kind === 'song' && item.songId ? [item.songId] : []))]
+      const details = await Promise.all(ids.map(async (songId) => {
+        if (fixtureMode) {
+          const summary = fixtureSongs.find((candidate) => candidate.id === songId)
+          return summary ? fixtureDetail(summary) : null
+        }
+        return window.bandbuddy.library.get(songId)
+      }))
+      const next = new Map(details.flatMap((detail) => detail ? [[detail.id, detail] as const] : []))
+      if (request !== songRequest.current || (passive && (!activeRef.current || engine.current.isPlaying || isRecordingLocked()))) return next
+      songsRef.current = next
+      setSongDetails(next)
+      return next
+    } finally {
+      if (songRequest.current === request) songRequest.current = null
+    }
   }, [])
 
   const refreshSetList = useCallback(async (): Promise<RehearsalSetSummary[]> => {
@@ -293,46 +314,52 @@ export function RehearsalRoom({
     })
   }, [])
 
-  const persist = useCallback(async (version: number): Promise<void> => {
+  const persist = useCallback((version: number): Promise<boolean> => {
+    if (version !== saveVersion.current) return Promise.resolve(false)
     if (saveTimer.current) {
       clearTimeout(saveTimer.current)
       saveTimer.current = null
     }
     const draft = rehearsalRef.current
-    if (!draft || !dirty.current && version === saveVersion.current) return
+    if (!draft || !dirty.current) return Promise.resolve(true)
+    // Auto-save and actions leaving the draft must share the same write and result.
+    const pending = pendingSave.current
+    if (pending?.version === version) return pending.done
+    const isCurrent = (): boolean => version === saveVersion.current && rehearsalRef.current?.id === draft.id
     setSaveStatus('saving')
-    const operation = saveQueue.current.then(() => window.bandbuddy.rehearsals.save({
-      id: draft.id,
-      name: draft.name.trim() || '未命名编排单',
-      items: draft.items
-    }))
-    saveQueue.current = operation.catch(() => undefined)
-    try {
-      const saved = await operation
-      if (version === saveVersion.current && rehearsalRef.current?.id === saved.id) {
+    const done = (async () => {
+      await pending?.done
+      if (!isCurrent()) return false
+      try {
+        const saved = await window.bandbuddy.rehearsals.save({
+          id: draft.id,
+          name: draft.name.trim() || '未命名编排单',
+          items: draft.items
+        })
+        if (!isCurrent()) return false
+        if (saved.id !== draft.id) throw new Error('REHEARSAL_SAVE_ID_MISMATCH')
         rehearsalRef.current = saved
         setRehearsal(saved)
         setSaveStatus('saved')
         dirty.current = false
         updateSetListEntry(saved)
+        return true
+      } catch (error) {
+        if (isCurrent()) {
+          setSaveStatus('failed')
+          onToast(toUserErrorMessage(error, '编排单保存失败，请重试'))
+        }
+        return false
       }
-    } catch (error) {
-      setSaveStatus('failed')
-      onToast(toUserErrorMessage(error, '自动保存失败，请重试'))
-    }
+    })().finally(() => {
+      if (pendingSave.current?.version === version) pendingSave.current = null
+    })
+    pendingSave.current = { version, done }
+    return done
   }, [onToast, updateSetListEntry])
 
-  const flushSave = useCallback(async (): Promise<void> => {
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current)
-      saveTimer.current = null
-    }
-    if (!dirty.current || !rehearsalRef.current) {
-      await saveQueue.current
-      return
-    }
-    await persist(saveVersion.current)
-  }, [persist])
+  const flushSave = useCallback(() => persist(saveVersion.current), [persist])
+  useImperativeHandle(saveRef, () => flushSave, [flushSave])
 
   const commitDraft = useCallback((next: RehearsalSetDetail): void => {
     if (isRecordingLocked()) return
@@ -349,7 +376,15 @@ export function RehearsalRoom({
     const current = rehearsalRef.current
     if (!current) return null
     const next = await window.bandbuddy.rehearsals.get(current.id)
-    if (!next) return null
+    const latest = rehearsalRef.current
+    if (!next || latest?.id !== current.id) return null
+    // Recording updates can arrive while the arrangement is still being edited.
+    if (dirty.current || latest !== current) {
+      const merged = { ...latest, recordingTracks: next.recordingTracks, recordingTakes: next.recordingTakes, revisions: next.revisions }
+      rehearsalRef.current = merged
+      setRehearsal(merged)
+      return merged
+    }
     rehearsalRef.current = next
     setRehearsal(next)
     updateSetListEntry(next)
@@ -372,15 +407,12 @@ export function RehearsalRoom({
   }, [onToast])
 
   useEffect(() => {
-    if (booted.current) return
+    if (!active || booted.current) return
     booted.current = true
+    setLoading(true)
     void (async () => {
       try {
-        const [availableSets, availableSongs] = await Promise.all([
-          window.bandbuddy.rehearsals.list(),
-          fixtureMode ? Promise.resolve(fixtureSongs) : window.bandbuddy.library.list({ filter: 'all' })
-        ])
-        setLibrarySongs(availableSongs)
+        const availableSets = await window.bandbuddy.rehearsals.list()
         let nextSets = availableSets
         let targetId = initialRehearsalId && availableSets.some((item) => item.id === initialRehearsalId)
           ? initialRehearsalId
@@ -409,7 +441,7 @@ export function RehearsalRoom({
         onToast(toUserErrorMessage(error, '无法打开排练房'))
       }
     })()
-  }, [initialItemId, initialRehearsalId, initialScrollTop, loadRehearsal, onToast])
+  }, [active, initialItemId, initialRehearsalId, initialScrollTop, loadRehearsal, onToast, roomAttempt])
 
   useEffect(() => {
     if (!active || loading || !rehearsal || !initialItemId) return
@@ -424,32 +456,70 @@ export function RehearsalRoom({
 
   useEffect(() => {
     const stopHidden = window.bandbuddy.window.onHidden(() => void flushSave())
-    const stopSets = window.bandbuddy.rehearsals.onChanged(() => void refreshSetList())
-    const stopLibrary = window.bandbuddy.library.onChanged(() => {
-      void (async () => {
-        const next = fixtureMode ? fixtureSongs : await window.bandbuddy.library.list({ filter: 'all' })
-        setLibrarySongs(next)
-        if (!playing && !isRecordingLocked() && rehearsalRef.current) await resolveSongDetails(rehearsalRef.current.items)
-      })()
-    })
     return () => {
       stopHidden()
-      stopSets()
-      stopLibrary()
       void flushSave()
     }
-  }, [flushSave, playing, recordingActive, refreshSetList, resolveSongDetails])
+  }, [flushSave])
+
+  useEffect(() => {
+    if (!active) void flushSave()
+    const refresh = (): void => {
+      setsStale.current = !active
+      if (active) void refreshSetList().catch(() => onToast('无法刷新编排单列表，请重试'))
+    }
+    if (active && setsStale.current) refresh()
+    return window.bandbuddy.rehearsals.onChanged(refresh)
+  }, [active, flushSave, onToast, refreshSetList])
+
+  // The palette can stay mounted for hours while another room is in use.
+  // Coalesce changes while hidden and fetch one lightweight list on return.
+  useEffect(() => {
+    let live = true
+    let request = 0
+    const refreshPalette = async (): Promise<void> => {
+      if (!active || !paletteExpanded || !paletteStale.current) return
+      const current = ++request
+      setPaletteStatus('loading')
+      try {
+        const next = fixtureMode ? fixtureSongs : await window.bandbuddy.library.listPlaybackSongs()
+        if (!live || current !== request) return
+        paletteStale.current = false
+        setLibrarySongs(next)
+        setPaletteStatus('ready')
+      } catch {
+        if (live && current === request) setPaletteStatus('failed')
+      }
+    }
+    void refreshPalette()
+    const stopLibrary = window.bandbuddy.library.onChanged(() => {
+      paletteStale.current = true
+      if (!active) return
+      void refreshPalette()
+      if (!engine.current.isPlaying && !playbackStarting.current && !isRecordingLocked() && rehearsalRef.current) {
+        void resolveSongDetails(rehearsalRef.current.items, true).catch(() => onToast('无法刷新歌曲设置，请重试'))
+      }
+    })
+    return () => { live = false; stopLibrary() }
+  }, [active, paletteExpanded, paletteAttempt, onToast, resolveSongDetails])
 
   useEffect(() => {
     engine.current.onTime((next, isPlaying) => {
       if (getRecordingSession()?.owner === 'rehearsal') return
       latestPosition.current = next
-      if (activeRef.current) { setCurrentMs(next.globalMs); setPosition(next) }
+      if (activeRef.current) { setCurrentMs(next.globalMs) }
       setPlaying(isPlaying)
       publishLyrics.current(next, isPlaying)
     })
     engine.current.onEnded(() => { setPlaying(false); releaseAudioSession('rehearsal') })
-    engine.current.onError(() => onToast('实时升降调初始化失败，当前歌曲保持原调'))
+    engine.current.onError(error => {
+      if (/SIGNALSMITH|PITCH/i.test(String(error))) {
+        onToast('实时升降调初始化失败，当前歌曲保持原调')
+      } else {
+        if (!engine.current.isPlaying) { setPlaying(false); releaseAudioSession('rehearsal') }
+        onToast(toUserErrorMessage(error, '排练播放失败，请检查音频设备后重试'))
+      }
+    })
     return () => { engine.current.destroy(); releaseAudioSession('rehearsal') }
   }, [onToast])
 
@@ -457,11 +527,10 @@ export function RehearsalRoom({
     engine.current.setVisualActive?.(active)
     if (active) {
       setCurrentMs(latestPosition.current.globalMs)
-      setPosition(latestPosition.current)
       setRecordingState(authoritativeRecordingState.current)
       setRecordingMeter(latestRecordingMeter.current)
       // Song settings may have changed while this room was kept in the background.
-      if (!engine.current.isPlaying && rehearsalRef.current && !isRecordingLocked()) void resolveSongDetails(rehearsalRef.current.items).catch(() => onToast('无法刷新歌曲设置，请重试'))
+      if (!engine.current.isPlaying && !playbackStarting.current && rehearsalRef.current && !isRecordingLocked()) void resolveSongDetails(rehearsalRef.current.items, true).catch(() => onToast('无法刷新歌曲设置，请重试'))
     }
   }, [active])
 
@@ -490,7 +559,7 @@ export function RehearsalRoom({
   }, [settings?.audioOutputDeviceId, settings?.latencyMode])
 
   useEffect(() => {
-    if (!rehearsal || playing || recordingLocked || playbackStarting.current) return
+    if (!activeRef.current || !rehearsal || playing || recordingLocked || playbackStarting.current) return
     void configurePlayback(timeline, songDetails).catch(() => {
       onToast('无法准备排练音频，请检查歌曲文件和输出设备')
     })
@@ -510,7 +579,7 @@ export function RehearsalRoom({
         recordingWasActive.current = true
         const nextPosition = rehearsalTimelinePosition(timelineRef.current, next.timelinePositionMs)
         latestPosition.current = nextPosition
-        if (activeRef.current) { setCurrentMs(next.timelinePositionMs); setPosition(nextPosition) }
+        if (activeRef.current) { setCurrentMs(next.timelinePositionMs) }
         publishLyrics.current(nextPosition, false)
       } else if (next.phase === 'idle' && recordingWasActive.current) {
         recordingWasActive.current = false
@@ -544,10 +613,7 @@ export function RehearsalRoom({
     return () => onRecordingLockChange(false)
   }, [onRecordingLockChange, recordingActive])
 
-  useEffect(() => {
-    if (!rehearsal) return
-    setPosition(rehearsalTimelinePosition(timeline, currentMs))
-  }, [currentMs, rehearsal, timeline])
+  const position = useMemo(() => rehearsalTimelinePosition(timeline, currentMs), [timeline, currentMs])
 
   publishLyrics.current = (next, playbackRunning): void => {
     const owner = getAudioSession()?.owner
@@ -591,7 +657,7 @@ export function RehearsalRoom({
     if (!allowAudioAction() || rehearsalId === rehearsalRef.current?.id) return
     engine.current.pause(); releaseAudioSession('rehearsal')
     setPlaying(false)
-    await flushSave()
+    if (!await flushSave()) return
     if (!allowAudioAction()) return
     await loadRehearsal(rehearsalId)
   }
@@ -600,7 +666,7 @@ export function RehearsalRoom({
     if (!allowAudioAction()) return
     engine.current.pause(); releaseAudioSession('rehearsal')
     setPlaying(false)
-    await flushSave()
+    if (!await flushSave()) return
     if (!allowAudioAction()) return
     const created = await window.bandbuddy.rehearsals.create('新排练编排')
     updateSetListEntry(created)
@@ -613,7 +679,7 @@ export function RehearsalRoom({
     if (!current || !allowAudioAction()) return
     engine.current.pause(); releaseAudioSession('rehearsal')
     setPlaying(false)
-    await flushSave()
+    if (!await flushSave()) return
     if (!allowAudioAction()) return
     try {
       const duplicate = await window.bandbuddy.rehearsals.duplicate({
@@ -634,7 +700,7 @@ export function RehearsalRoom({
     if (!current || !allowAudioAction() || !await confirmAction({ title: '删除排练', message: `确定删除“${current.name}”？相关排练录音会移入系统废纸篓。`, destructive: true }) || !allowAudioAction()) return
     engine.current.pause(); releaseAudioSession('rehearsal')
     setPlaying(false)
-    await flushSave()
+    if (!await flushSave()) return
     if (!allowAudioAction()) return
     try {
       await window.bandbuddy.rehearsals.delete(current.id)
@@ -862,7 +928,7 @@ export function RehearsalRoom({
 
   const openSongSettings = async (itemId: string, songId: string): Promise<void> => {
     if (!allowAudioAction()) return
-    await flushSave()
+    if (!await flushSave()) return
     if (!allowAudioAction()) return
     const current = rehearsalRef.current
     if (!current) return
@@ -890,7 +956,7 @@ export function RehearsalRoom({
     setRecordingMeter(latestRecordingMeter.current)
     let failed = false
     try {
-      await flushSave()
+      if (!await flushSave()) return
       if (!currentStart()) return
       const plan = await refreshBeforePlayback(true)
       if (!plan || !currentStart()) return
@@ -986,7 +1052,7 @@ export function RehearsalRoom({
     const current = rehearsalRef.current
     if (!current || !allowAudioAction()) return
     try {
-      await flushSave()
+      if (!await flushSave()) return
       if (!allowAudioAction()) return
       await window.bandbuddy.rehearsals.createTrack(current.id)
       await refreshCurrentRehearsal()
@@ -1032,7 +1098,11 @@ export function RehearsalRoom({
   if (loading || !rehearsal) {
     return <main className="page rehearsal-page rehearsal-loading">
       <div className="rehearsal-loading-record"><ListMusic size={32} /></div>
-      <h2>正在准备排练房…</h2>
+      <h2>{loading ? '正在准备排练房…' : '暂时无法打开排练房'}</h2>
+      {!loading && <button className="outline-button" onClick={() => {
+        booted.current = false
+        setRoomAttempt(attempt => attempt + 1)
+      }}>重新打开排练房</button>}
     </main>
   }
 
@@ -1048,11 +1118,13 @@ export function RehearsalRoom({
   // Only recording rows here, so only the recording half of hasSolo applies.
   const recordingSoloActive = rehearsal.recordingTracks.some((track) => {
     const take = rehearsal.recordingTakes.find((candidate) => candidate.id === track.activeTakeId)
-    return track.solo && !track.muted && take?.timelineFingerprint === timeline.fingerprint
+    return track.solo && !isSilenced(track) && take?.timelineFingerprint === timeline.fingerprint
   })
 
   return <>
-    <main ref={page} className={`page rehearsal-page ${recordingActive ? 'is-recording' : ''}`}>
+    <main ref={page} className={`page rehearsal-page ${recordingActive ? 'is-recording' : ''} ${stage ? 'stage-mode' : ''}`}>
+      {stage ? <RehearsalStage name={rehearsal.name} position={position} timeline={timeline}
+        playing={playing} recording={recordingActive} paused={activeRecordingPhase === 'paused'} onExit={() => setStage(false)} /> : <>
       <header className="rehearsal-header">
         <div className="rehearsal-set-picker">
           <ListMusic size={19} />
@@ -1077,7 +1149,7 @@ export function RehearsalRoom({
             if (!rehearsal.name.trim()) commitDraft({ ...rehearsal, name: '未命名编排单' })
           }}
         />
-        <div className={`autosave-state ${saveStatus}`}>
+        <div className={`autosave-state ${saveStatus}`} role="status" aria-label="编排单保存状态">
           {saveStatus === 'saved' ? <Check size={14} /> : saveStatus === 'failed' ? <AlertTriangle size={14} /> : <Save size={14} />}
           {saveStatus === 'saved' ? '已自动保存' : saveStatus === 'saving' ? '正在保存' : saveStatus === 'dirty' ? '等待保存' : '保存失败'}
         </div>
@@ -1092,17 +1164,25 @@ export function RehearsalRoom({
         </div>
       </header>
 
+      {saveStatus === 'failed' && <div className="rehearsal-warning" role="alert">
+        <AlertTriangle size={17} />
+        <span>改动只保留在当前页面，请保存成功后再切换编排单或关闭软件。</span>
+        <button type="button" className="outline-button compact" onClick={() => void flushSave()}>重试保存</button>
+      </div>}
+
       {timeline.unavailableItemIds.length > 0 && <div className="rehearsal-warning">
         <AlertTriangle size={17} />
         <span><b>编排中有 {timeline.unavailableItemIds.length} 首不可用歌曲</b>歌曲已从曲库删除或尚未就绪。占位项会保留，但播放和录音前必须移除或替换。</span>
       </div>}
 
+      <button className="outline-button compact stage-toggle" disabled={!timeline.segments.length || !!timeline.unavailableItemIds.length}
+        onClick={() => { setStage(true); if (page.current) page.current.scrollTop = 0 }}><MonitorPlay size={16} />演出视图</button>
       <button className="outline-button compact rehearsal-palette-toggle" aria-expanded={paletteExpanded} aria-controls="rehearsal-palette" onClick={() => setPalettePreference(!paletteExpanded)}><ListMusic size={16} />{paletteExpanded ? '收起曲库素材' : '展开曲库素材'}</button>
       <section className={`rehearsal-layout ${paletteExpanded ? '' : 'is-palette-collapsed'}`}>
         <aside id="rehearsal-palette" className="rehearsal-palette" aria-hidden={!paletteExpanded} inert={!paletteExpanded}>
           <div className="rehearsal-section-title">
             <span><ListMusic size={17} /><b>曲库素材</b></span>
-            <small>{filteredSongs.length} 首可用</small>
+            <small>{paletteStatus === 'ready' ? `${filteredSongs.length} 首可用` : paletteStatus === 'loading' ? '正在加载…' : '加载失败'}</small>
           </div>
           <label className="rehearsal-search">
             <Search size={16} />
@@ -1126,7 +1206,10 @@ export function RehearsalRoom({
             <Plus size={15} />
           </button>
           <div ref={assets} className="rehearsal-song-assets" role="list" aria-label="排练曲库素材" onScroll={(event) => { const element = event.currentTarget; setAssetViewport(previous => ({ ...previous, top: element.scrollTop })) }}>
-            {paletteExpanded && <>
+            {paletteExpanded && paletteStatus === 'failed' && <div className="rehearsal-no-assets">
+              <button className="outline-button compact" onClick={() => setPaletteAttempt(attempt => attempt + 1)}>重新加载曲库素材</button>
+            </div>}
+            {paletteExpanded && paletteStatus !== 'failed' && <>
             {assetStart > 0 && <div aria-hidden="true" style={{ height: assetStart * 56 }} />}
             {filteredSongs.slice(assetStart, assetEnd).map((song, index) => <article
               role="listitem" aria-posinset={assetStart + index + 1} aria-setsize={filteredSongs.length}
@@ -1149,7 +1232,7 @@ export function RehearsalRoom({
               ><Plus size={15} /></button>
             </article>)}
             {assetEnd < filteredSongs.length && <div aria-hidden="true" style={{ height: (filteredSongs.length - assetEnd) * 56 }} />}
-            {filteredSongs.length === 0 && <div className="rehearsal-no-assets">没有匹配的已就绪歌曲</div>}
+            {paletteStatus === 'ready' && filteredSongs.length === 0 && <div className="rehearsal-no-assets">没有匹配的已就绪歌曲</div>}
             </>}
           </div>
           <p className="drag-help"><GripVertical size={13} />拖动素材到右侧；双击空白衔接可直接追加</p>
@@ -1307,6 +1390,7 @@ export function RehearsalRoom({
           </section>
         </div>
       </section>
+      </>}
     </main>
 
     <footer className={`rehearsal-player ${recordingActive ? 'is-recording' : ''}`}>
@@ -1363,7 +1447,7 @@ export function RehearsalRoom({
           </>
           : <>
             <Clock3 size={18} />
-            <div><b>{rehearsal.items.length} 个项目</b><small>{timeline.fingerprint.slice(0, 8)} · 自动保存</small></div>
+            <div><b>{rehearsal.items.length} 个项目</b><small>{saveStatus === 'saved' ? '已自动保存' : saveStatus === 'failed' ? '保存失败' : '等待保存'}</small></div>
           </>}
       </div>
     </footer>

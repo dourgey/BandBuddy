@@ -82,3 +82,8 @@ summary::-webkit-details-marker{display:none}
 /* Original app identity. */
 .brand .brand-logo{width:40px;height:40px;border-radius:10px;flex-shrink:0}
 @media(max-width:760px){.brand .brand-logo{width:32px;height:32px;border-radius:8px}.brand{gap:9px}}
+@media(min-width:761px) and (max-width:920px){
+  .site-header .site-nav,.home-page .site-header .site-nav{gap:14px;margin-right:0;font-size:13px;white-space:nowrap}
+  .site-header .header-inner{gap:14px}
+  .site-header .brand{font-size:24px}
+}

@@ -2,7 +2,8 @@ import Database from 'better-sqlite3'
 import type { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { Worker } from 'node:worker_threads'
-import { DATABASE_MIGRATIONS, type DatabasePaths } from './database.js'
+import { workerEntry } from './worker-entry.js'
+import { DATABASE_MIGRATIONS, INTERRUPTED_SONG_IDS, RUNNING_JOB_STATUSES, RUNNING_JOB_STATUS_PARAMS, type DatabasePaths } from './database.js'
 
 type PreparationWorker = Pick<EventEmitter, 'on' | 'off'> & Pick<Worker, 'terminate'>
 export interface DatabasePreparationOptions {
@@ -24,16 +25,8 @@ export function databaseNeedsPreparation(paths: DatabasePaths): boolean {
     if (version.latest > DATABASE_MIGRATIONS.length) throw new Error('DATABASE_SCHEMA_NEWER_THAN_APPLICATION')
     if (version.count !== version.latest || (version.latest > 0 && version.first !== 1)) throw new Error('DATABASE_SCHEMA_INVALID')
     if (version.latest < DATABASE_MIGRATIONS.length) return true
-    if (database.prepare("SELECT 1 FROM jobs WHERE status IN ('preparing', 'separating', 'postprocessing', 'cancelling') LIMIT 1").get()) return true
-    return Boolean(database.prepare(`
-      SELECT 1 FROM jobs AS job JOIN songs AS song ON song.id = job.song_id
-      WHERE job.status = 'interrupted' AND (
-        (song.active_separation_id IS NOT NULL AND job.type IN ('guitarSplit', 'vocalSplit')
-          AND (song.status != 'ready' OR song.progress != 1 OR song.phase IS NOT '细分未完成，基础分轨可继续'))
-        OR (song.active_separation_id IS NULL
-          AND (song.status != 'failed' OR song.phase IS NOT '任务已中断'))
-      ) LIMIT 1
-    `).get())
+    if (database.prepare(`SELECT 1 FROM jobs WHERE status IN (${RUNNING_JOB_STATUS_PARAMS}) LIMIT 1`).get(...RUNNING_JOB_STATUSES)) return true
+    return Boolean(database.prepare(`${INTERRUPTED_SONG_IDS} LIMIT 1`).get())
   } finally {
     database.close()
   }
@@ -55,7 +48,7 @@ export function startDatabasePreparation(paths: DatabasePaths, options: Database
   let worker: PreparationWorker
   try {
     worker = (options.workerFactory ?? ((url, workerOptions) => new Worker(url, workerOptions)))(
-      new URL('./database-boot-worker.js', import.meta.url), { workerData }
+      workerEntry('database-boot-worker.js', import.meta.url), { workerData }
     )
   } catch (error) {
     rejectReady(asError(error))

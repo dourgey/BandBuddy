@@ -109,8 +109,10 @@ export class ScoreService {
   unblock(): void {
     const state = this.runtime.get()
     if (!state.ready || state.busy) return
-    for (const j of this.db.listJobs().filter(j => j.type === 'transcribe' && j.status === 'blockedRuntime')) {
-      const job = this.db.getJob(j.id)!, payload = job.payload as ScoreJob
+    const blocked = this.db.sqlite.prepare("SELECT id, payload_json FROM jobs WHERE status = 'blockedRuntime' AND type = 'transcribe'")
+      .all() as Array<{ id: string; payload_json: string }>
+    for (const j of blocked) {
+      const payload = JSON.parse(j.payload_json) as ScoreJob
       if (payload.mode === 'render' || state.models[payload.model]) this.db.setJobState(j.id, 'queued', '等待转谱', 0)
     }
     this.kick()

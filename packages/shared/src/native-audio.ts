@@ -6,6 +6,8 @@ export interface NativeAudioState {
   levels?: Record<string, number>
   wraps?: number; underruns: number; error: string; sampleRate?: number
   sourceRevision?: number; requestedSourceRevision?: number
+  /** Post-fader stereo peaks. Older audio hosts omit this measurement. */
+  trackPeaks?: Record<string, number>
 }
 export interface NativeAudioApi {
   enabled(): Promise<boolean>

@@ -25,7 +25,7 @@ export function gainLabel(db: number): string {
 export function statusLabel(status: string): string {
   return ({
     ready: '已完成', queued: '等待中', blockedRuntime: '等待环境', processing: '处理中',
-    preparing: '准备中', separating: '分离中', transcribing: '转谱中', postprocessing: '处理中', cancelling: '取消中',
+    preparing: '准备中', separating: '分离中', postprocessing: '处理中', cancelling: '取消中',
     cancelled: '已取消', interrupted: '已中断', completed: '已完成', failed: '失败',
     missing: '未安装', detecting: '检测中', installing: '安装中', downloadingModel: '准备资源', verifying: '校验中'
   } as Record<string, string>)[status] ?? status
@@ -158,6 +158,14 @@ const USER_ERROR_MESSAGES: ReadonlyArray<{ pattern: RegExp; message: string }> =
   {
     pattern: /NO_AVAILABLE_EXPORT_NAME/,
     message: '无法生成可用的导出文件名，请更换位置后重试'
+  },
+  {
+    pattern: /EXPORT_DESTINATION_EXISTS/,
+    message: '导出路径已有新文件，请重新选择位置或确认是否覆盖'
+  },
+  {
+    pattern: /EXPORT_INPUTS_CHANGED/,
+    message: '可导出的音轨已变更，请重新创建导出任务'
   },
   {
     pattern: /EXPORT_SERVICE_NOT_READY|EXPORT_FAILED/,
@@ -360,4 +368,13 @@ export function isSilenced(track: Pick<TrackState, 'muted' | 'gainDb'>): boolean
 export function silenceToggle(track: Pick<TrackState, 'muted' | 'gainDb'>): { muted: boolean; gainDb?: number } {
   if (!isSilenced(track)) return { muted: true }
   return track.gainDb <= SILENT_GAIN_DB ? { muted: false, gainDb: 0 } : { muted: false }
+}
+
+/** M unmutes one implied-muted track without breaking the current solo group. */
+export function mixerMutePatch(track: Pick<TrackState, 'muted' | 'solo' | 'gainDb'>, soloActive: boolean): Partial<TrackState> {
+  const restore = isSilenced(track) || isImpliedMuted(track, soloActive)
+  return {
+    ...silenceToggle(restore ? { ...track, muted: true } : track),
+    ...(restore && soloActive ? { solo: true } : {})
+  }
 }

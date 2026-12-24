@@ -1,6 +1,5 @@
-import { FretboardLab } from '../woodshed/FretboardLab.js'
-import { DrumMachine as SampleDrumMachine } from '../sample-drums/DrumMachine.js'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { WoodshedActive } from '../woodshed/activity.js'
 import {
   BookOpen,
   Guitar,
@@ -22,7 +21,7 @@ import {
   PanelLeftOpen
 } from 'lucide-react'
 import { LESSONS } from '../woodshed/curriculum.js'
-import { TUNINGS, SCALES, CHORDS, ROOTS, parseNote, noteName, type Tuning } from '../woodshed/theory.js'
+import { TUNINGS, ROOTS, parseNote, noteName, type Tuning } from '../woodshed/theory.js'
 import {
   DEFAULT_EXERCISE,
   type Preferences,
@@ -30,17 +29,20 @@ import {
   type Section
 } from '../woodshed/types.js'
 import { readPreferences, savePreferences } from '../woodshed/preferences.js'
-import { Workbench, SelectField, NumberField } from '../woodshed/Workbench.js'
-import { HarmonyExplorer } from '../woodshed/HarmonyExplorer.js'
-import { ChordLookup } from '../woodshed/ChordLookup.js'
-import { Tuner } from '../woodshed/Tuner.js'
+import { SelectField, NumberField } from '../woodshed/Workbench.js'
 import { SelectMenu } from '../components/SelectMenu.js'
-import { Metronome } from '../woodshed/Metronome.js'
 import { WoodshedAudio } from '../woodshed/audio.js'
 import '../woodshed/woodshed.css'
 import { Learning, LearningBreadcrumb, type LearningLocation } from '../woodshed/Learning.js'
 import { Practice, PracticeBreadcrumb } from '../woodshed/Practice.js'
 import type { PracticeLocation } from '../woodshed/practice-curriculum.js'
+import type { LessonTempo } from '../woodshed/lesson-tempo.js'
+const FretboardLab = lazy(() => import('../woodshed/FretboardLab.js').then(m => ({ default: m.FretboardLab })))
+const SampleDrumMachine = lazy(() => import('../sample-drums/DrumMachine.js').then(m => ({ default: m.DrumMachine })))
+const HarmonyExplorer = lazy(() => import('../woodshed/HarmonyExplorer.js').then(m => ({ default: m.HarmonyExplorer })))
+const ChordLookup = lazy(() => import('../woodshed/ChordLookup.js').then(m => ({ default: m.ChordLookup })))
+const Tuner = lazy(() => import('../woodshed/Tuner.js').then(m => ({ default: m.Tuner })))
+const Metronome = lazy(() => import('../woodshed/Metronome.js').then(m => ({ default: m.Metronome })))
 const NAV = [
   { id: 'learn', name: '系统学习', icon: BookOpen },
   { id: 'lab', name: '指板实验室', icon: Grid2X2 },
@@ -55,7 +57,7 @@ const TOOLS = [
   { id: 'circle', name: '五度圈', icon: Compass },
   { id: 'drone', name: '持续参考音', icon: Volume2 }
 ] as const
-export default function WoodshedPage({
+export default memo(function WoodshedPage({
   active = true,
   outputDeviceId = '',
   onToast
@@ -67,7 +69,22 @@ export default function WoodshedPage({
   const [p, setP] = useState<Preferences>(readPreferences),
     [audio, setAudio] = useState<WoodshedAudio | null>(null)
   const [practice, setPractice] = useState<PracticeLocation>({ instrument: null, exercise: null })
+  const [reading, setReading] = useState<{ top: number; focus: HTMLElement | null; tempo?: LessonTempo } | null>(null)
+  const rememberReading = (tempo?: LessonTempo): void => {
+    setReading({ top: scroll.current?.scrollTop ?? 0, focus: document.activeElement as HTMLElement | null, tempo })
+  }
+  const returnToLesson = (): void => {
+    if (!reading) return
+    scrollPositions.current.learn = reading.top
+    setReading(null)
+    setTool(null)
+    setP(old => ({ ...old, section: 'learn' }))
+    readingFocus.current = reading.focus
+  }
+  const readingFocus = useRef<HTMLElement | null>(null)
   const navigatePractice = (next: PracticeLocation): void => {
+    if (p.section === 'learn') rememberReading()
+    else setReading(null)
     setPractice(next)
     setP(old => ({ ...old, section: 'practice' }))
     scrollPositions.current.practice = 0
@@ -83,6 +100,8 @@ export default function WoodshedPage({
     try { localStorage.setItem('bandbuddy-woodshed-sidebar', next ? 'collapsed' : 'expanded') } catch { /* Session state remains usable. */ }
   }
   const navigateLearning = (next: LearningLocation): void => {
+    if (reading && next.node && next.node === learning.node) { returnToLesson(); return }
+    setReading(null)
     setLearning(next)
     scrollPositions.current.learn = 0
     setP(old => ({ ...old, section: 'learn' }))
@@ -104,6 +123,10 @@ export default function WoodshedPage({
   }, [])
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scrollPositions.current[p.section]
+    if (p.section === 'learn' && readingFocus.current) {
+      readingFocus.current.focus({ preventScroll: true })
+      readingFocus.current = null
+    }
   }, [p.section])
   useEffect(
     () => () => {
@@ -119,7 +142,6 @@ export default function WoodshedPage({
     (value: Partial<ExerciseConfig>) => setP((old) => ({ ...old, exercise: { ...old.exercise, ...value } })),
     []
   )
-  const labels = useCallback((value: Preferences['labels']) => setP((old) => ({ ...old, labels: value })), [])
   useEffect(() => {
     const engine = new WoodshedAudio()
     setAudio(engine)
@@ -183,6 +205,8 @@ export default function WoodshedPage({
     setCustomOpen(false)
   }
   const navigate = (section: Section): void => {
+    if (section === 'learn' && reading) { returnToLesson(); return }
+    setReading(null)
     if (section === 'tools') setTool(null)
     if (section === 'practice') { setPractice({ instrument: null, exercise: null }); scrollPositions.current.practice = 0; scroll.current?.scrollTo(0, 0) }
     if (section === 'learn') { setLearning({ system: null, node: null }); scroll.current?.scrollTo(0, 0) }
@@ -201,17 +225,6 @@ export default function WoodshedPage({
     setCustomError('')
     setCustomOpen(false)
   }
-  const renderWorkbench = (metronomeOnly = false): React.JSX.Element => (
-    <Workbench
-      tuning={tuning}
-      preferences={p}
-      patch={patch}
-      onLabels={labels}
-      audio={audio}
-      onError={error}
-      metronomeOnly={metronomeOnly}
-    />
-  )
   const instrumentSettings = (): React.JSX.Element => (
     <div className="ws-instrument-panel">
       <div className="ws-instrument-row">
@@ -283,6 +296,10 @@ export default function WoodshedPage({
             {p.section === 'tools' && tool && <><ChevronRight size={13} /><span aria-current="page">{TOOLS.find(item => item.id === tool)?.name}</span></>}
           </nav>
         </header>
+        {reading && <div className="ws-lesson-return">
+          <button onClick={returnToLesson}><ChevronRight size={16} />返回本课</button>
+          {reading.tempo && <span>{reading.tempo.silentBars ? '响一小节，停一小节。' : ''}本次调整不会修改个人节拍器设置。</span>}
+        </div>}
         <div
           className={`ws-scroll ${p.section === 'tools' && tool ? 'ws-scroll-tool' : ''} ${tool === 'tuner' && p.section === 'tools' ? 'ws-scroll-tuner' : ''} ${tool === 'metronome' && p.section === 'tools' ? 'ws-scroll-metronome' : ''}`}
           ref={scroll}
@@ -292,7 +309,18 @@ export default function WoodshedPage({
             scrollTimer.current = setTimeout(persistScroll, 200)
           }}
         >
-          {p.section === 'learn' && <Learning location={learning} onNavigate={navigateLearning} onPractice={navigatePractice} />}
+          <WoodshedActive.Provider value={active}>
+          <Suspense fallback={<p role="status">正在打开练习工具…</p>}>
+          {(p.section === 'learn' || reading) && <div hidden={p.section !== 'learn'}>
+            <WoodshedActive.Provider value={active && p.section === 'learn'}>
+              <Learning location={learning} onNavigate={navigateLearning} onPractice={navigatePractice} onTempo={tempo => {
+                rememberReading(tempo)
+                scrollPositions.current.tools = 0
+                setTool('metronome')
+                setP(old => ({ ...old, section: 'tools' }))
+              }} />
+            </WoodshedActive.Provider>
+          </div>}
           {p.section === 'lab' && <FretboardLab initialTuning={tuning} audio={audio} a4={p.a4} onBack={() => navigate('learn')} onError={error} />}
           {p.section === 'practice' && <Practice location={practice} onNavigate={navigatePractice} outputDeviceId={outputDeviceId} onError={error} onKnowledge={navigateLearning} />}
           {p.section === 'tools' && (
@@ -311,9 +339,9 @@ export default function WoodshedPage({
                     <ArrowRight size={18} />
                   </button>
                 ))}
-              </div> : <button className="ws-tool-back" onClick={() => setTool(null)}><ChevronRight size={15} /> 返回工具箱</button>}
+              </div> : !reading && <button className="ws-tool-back" onClick={() => setTool(null)}><ChevronRight size={15} /> 返回工具箱</button>}
               {tool === 'sample-drums' && <SampleDrumMachine outputDeviceId={outputDeviceId} onError={error} onBack={() => setTool(null)} />}
-              {tool === 'metronome' && <Metronome outputDeviceId={outputDeviceId} onError={error} />}
+              {tool === 'metronome' && <Metronome lesson={reading?.tempo} outputDeviceId={outputDeviceId} onError={error} />}
               {tool === 'tuner' && (
                 <Tuner visible={active}
                   presetControl={<SelectMenu ariaLabel="调弦方案" value={p.tuningId} options={TUNINGS.map((item) => ({ value: item.id, label: item.name }))} menuAnchor="parent" menuClassName="ws-tuner-preset-menu" optionHeight={37} onChange={selectInstrument} />}
@@ -408,8 +436,10 @@ export default function WoodshedPage({
               重置练习参数
             </button>
           </footer>}
+          </Suspense>
+          </WoodshedActive.Provider>
         </div>
       </section>
     </main>
   )
-}
+})

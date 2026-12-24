@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { WoodshedActive } from '../woodshed/activity.js'
 import { ArrowLeft, ChevronDown, Drum, Eraser, Heart, Keyboard, Music2, Pause, Play, RotateCcw, Settings2, SlidersHorizontal, Square, Trash2, Volume2, X } from 'lucide-react'
 import { SelectMenu } from '../components/SelectMenu.js'
 import { DrumAudio } from './drum-audio.js'
@@ -12,6 +13,7 @@ interface SoundTarget { kind: 'pad' | 'track'; id: string | number }
 
 export function DrumMachine({ outputDeviceId = '', onError, onBack }: { outputDeviceId?: string; onError: (message: string) => void; onBack: () => void }): React.JSX.Element {
   const [machine, setMachine] = useState(readDrumState)
+  const active = useContext(WoodshedActive)
   const [mode, setMode] = useState<'steps' | 'pads'>('steps')
   const [samples, setSamples] = useState<DrumSample[]>([])
   const [sampleError, setSampleError] = useState('')
@@ -53,6 +55,7 @@ export function DrumMachine({ outputDeviceId = '', onError, onBack }: { outputDe
     return () => controller.abort()
   }, [base, retry])
   useEffect(() => { void engine.setOutput(outputDeviceId).catch(error => errorRef.current(String(error))) }, [engine, outputDeviceId])
+  useEffect(() => { engine.setVisualActive(active) }, [engine, active])
   useEffect(() => {
     if (!saveDrumState(machine) && !storageFailed.current) { storageFailed.current = true; errorRef.current('本地存储不可用，节奏和打击垫设置无法在重启后恢复。') }
     engine.setVolume(machine.draft.volume)
@@ -84,9 +87,9 @@ export function DrumMachine({ outputDeviceId = '', onError, onBack }: { outputDe
         current.pads.forEach((note, index) => {
           if (current.draft.tracks.some(track => track.sample === note && track.hits[next]! > 0)) flash(index)
         })
-      }, resumeStep.current)
+      }, resumeStep.current, stop)
       if (ticket === request.current && started) setPlaying(true)
-    } catch (error) { if (ticket === request.current) errorRef.current(error instanceof Error ? error.message : String(error)) }
+    } catch (error) { if (ticket === request.current) { stop(); errorRef.current(error instanceof Error ? error.message : String(error)) } }
     finally { if (ticket === request.current) setLoading(false) }
   }
   const pause = (): void => {
@@ -118,10 +121,11 @@ export function DrumMachine({ outputDeviceId = '', onError, onBack }: { outputDe
     clearRepeats()
   }, [machine.repeat, machine.quantize, machine.draft.bpm, mode, soundTarget, saveOpen, clearRepeats])
   useEffect(() => {
+    if (!active) { clearRepeats(); return }
     const down = (event: KeyboardEvent): void => {
       const current = live.current
-      if (current.mode !== 'pads' || current.soundTarget || current.saveOpen || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing ||
-        (event.target as HTMLElement)?.closest('input,select,textarea,[contenteditable="true"],[role="combobox"],[role="listbox"]')) return
+      if (current.mode !== 'pads' || current.soundTarget || current.saveOpen || event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing ||
+        (event.target instanceof Element && event.target.closest('input,select,textarea,[contenteditable="true"],[role="combobox"],[role="listbox"],[role="dialog"]'))) return
       const key = event.code.startsWith('Key') ? event.code.slice(3).toLowerCase() : event.code.startsWith('Digit') ? event.code.slice(5) : ''
       const index = PAD_KEYS.findIndex(item => item === key)
       if (index >= 0) { event.preventDefault(); press(index) }
@@ -135,7 +139,7 @@ export function DrumMachine({ outputDeviceId = '', onError, onBack }: { outputDe
     window.addEventListener('keydown', down); window.addEventListener('keyup', up); window.addEventListener('blur', clearRepeats)
     document.addEventListener('visibilitychange', visibility)
     return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', clearRepeats); document.removeEventListener('visibilitychange', visibility) }
-  }, [press, release, clearRepeats])
+  }, [active, press, release, clearRepeats])
   const selectPreset = (id: string): void => {
     stop(); setCustom(false); setSaveOpen(false)
     setMachine(old => ({ ...old, selected: id, draft: cloneDraft(old.presets.find(item => item.id === id)?.draft ?? presetDraft(id)) }))

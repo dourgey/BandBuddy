@@ -14,7 +14,7 @@ import {
 } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { BandBuddyDatabase } from '../src/main/database.js'
+import { BandBuddyDatabase, DATABASE_MIGRATIONS } from '../src/main/database.js'
 import { ExportService, type RenderRequest } from '../src/main/exporter.js'
 import { ImportService } from '../src/main/imports.js'
 import { AppPaths } from '../src/main/paths.js'
@@ -94,6 +94,44 @@ function stems(types: readonly StemType[]) {
     channels: 2,
   }))
 }
+test.each(['beats-v16', 'index-v16', 'search-v17'])('upgrades %s without losing data or reactivating archived tasks', async history => {
+  const { paths, db } = setup()
+  db.close()
+  const { DatabaseSync } = await import('node:sqlite')
+  const legacy = { ...paths, databasePath: path.join(paths.defaultLibraryRoot, 'legacy.sqlite') }
+  const old = new DatabaseSync(legacy.databasePath)
+  const grid = { bpm: 120, beatOffsetMs: 5, confidence: 1, beatsMs: [5, 505], downbeatsMs: [5] }
+  try {
+    old.exec('CREATE TABLE schema_version(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)')
+    for (let i = 0; i < (history === 'search-v17' ? 17 : 16); i++) {
+      old.exec(i === 15 && history === 'beats-v16'
+        ? 'CREATE TABLE song_beats(song_id TEXT PRIMARY KEY REFERENCES songs(id) ON DELETE CASCADE, grid_json TEXT NOT NULL)'
+        : DATABASE_MIGRATIONS[i]!)
+      old.prepare('INSERT INTO schema_version VALUES (?, ?)').run(i + 1, '2026-12-19')
+    }
+    old.exec(`
+      INSERT INTO songs(id,title,created_at,updated_at) VALUES ('one','旧曲库','a','b');
+      INSERT INTO score_projects(id,json,updated_at) VALUES ('score','{"name":"existing"}','a');
+      INSERT INTO jobs(id,type,status,created_at,score_project_id) VALUES ('archive','transcribe','queued','a','score');
+    `)
+    if (history === 'beats-v16') old.prepare('INSERT INTO song_beats VALUES (?,?)').run('one', JSON.stringify(grid))
+  } finally { old.close() }
+  const upgraded = new BandBuddyDatabase(legacy)
+  try {
+    expect(upgraded.listSongsPage({ query: '旧曲' }).total).toBe(1)
+    expect(upgraded.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='jobs_created_idx'").get()).toBeTruthy()
+    if (history !== 'beats-v16') upgraded.saveBeatGrid('one', grid)
+    expect(upgraded.getSong('one')?.beatGrid).toEqual(grid)
+    expect(upgraded.sqlite.prepare("SELECT json FROM score_projects WHERE id='score'").get()).toEqual({ json: '{"name":"existing"}' })
+    expect(upgraded.getJob('archive')?.status).toBe('queued')
+    expect(upgraded.listTaskSummaries()).toEqual([])
+    expect(upgraded.nextQueuedJob()).toBeNull()
+    const split = upgraded.createJob('separate', 'one', 'queued', '', {})
+    const task = upgraded.createJob('export', 'one', 'queued', '', {})
+    expect(upgraded.nextQueuedJob()?.id).toBe(split)
+    expect(upgraded.nextQueuedJob(true)?.id).toBe(task)
+  } finally { upgraded.close() }
+})
 test('two queued exports using the same name and mutable mix', async () => {
   const { root, paths, db } = setup()
   try {
@@ -173,6 +211,12 @@ test('two queued exports using the same name and mutable mix', async () => {
     writeFileSync(late.outputPaths[0]!, 'external')
     await expect(publish(late)).rejects.toThrow()
     expect(readFileSync(late.outputPaths[0]!, 'utf8')).toBe('external')
+    const replacePath = path.join(root, 'replace.wav')
+    writeFileSync(replacePath, 'original')
+    const replace = await service.start({ ...request, outputPath: replacePath, overwriteMode: 'overwrite' })
+    writeFileSync(replacePath, 'changed while queued')
+    await expect(publish(replace)).rejects.toThrow('目标文件已变化')
+    expect(readFileSync(replacePath, 'utf8')).toBe('changed while queued')
     const pack = await service.start({ ...request, alignedPack: true, kind: 'stems', stemTypes: ['vocals', 'drums'], outputPath: root })
     await publish(pack)
     const manifest = JSON.parse(readFileSync(pack.outputPaths.at(-1)!, 'utf8'))

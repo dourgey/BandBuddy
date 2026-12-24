@@ -1,6 +1,7 @@
 import { open } from 'node:fs/promises'
 import path from 'node:path'
 import type { AppSettings, JobRecord, RecordingDeviceInfo } from '@shared/domain.js'
+import { finishedStatuses } from './job-state.js'
 import type { DiagnosticReport } from '@shared/environment.js'
 import { redactDiagnostics } from './diagnostic-errors.js'
 import { redactAiSecrets } from './ai-security.js'
@@ -70,9 +71,10 @@ export class AiInformationReader implements AiContextReader {
               devices: await this.sources.devices(), note: '只枚举设备，不打开麦克风或音频流；枚举成功不代表设备流验证通过。' }
             case 'separation': {
               const state = this.sources.separation()
-              const active = state.jobs.filter(job => !['completed', 'cancelled', 'failed'].includes(job.status))
-              const recent = state.jobs.filter(job => ['completed', 'cancelled', 'failed'].includes(job.status)).slice(0, 20)
-              return { runtime: state.runtime, environment: state.environment, activeCount: active.length, jobs: [...active.slice(0, 30), ...recent],
+              const active = state.jobs.filter(job => !finishedStatuses.includes(job.status))
+              const recent = state.jobs.filter(job => finishedStatuses.includes(job.status)).slice(0, 20)
+              const jobs = [...active.slice(0, 30), ...recent].map(({ songTitle: _localTitle, ...job }) => job)
+              return { runtime: state.runtime, environment: state.environment, activeCount: active.length, jobs,
                 note: '运行环境来自最近检测，任务为本轮数据库快照；未触发重新检测、安装、分轨或任务重试。' }
             }
             case 'logs': {

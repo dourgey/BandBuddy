@@ -2,7 +2,9 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    # Windows 4.0.0 ships separately with the verified Stream and ONNX engines.
+    # The multi-platform build does not provision those resources.
+    tags: ['v*', '!v4.0.0']
 
 permissions:
   contents: write
@@ -70,8 +72,14 @@ jobs:
       - name: Install HQ6 test dependencies
         run: python -m pip install --disable-pip-version-check -r python/guitar_separator_hq/requirements-test.txt
 
+      - name: Install score worker test dependencies
+        run: python -m pip install --disable-pip-version-check -r python/worker/requirements-test.txt
+
       - name: Fetch verified desktop tools
         run: pnpm tools:fetch
+
+      - name: Build native audio host for tests
+        run: pnpm native:audio
 
       - name: Validate and test
         run: |
@@ -83,6 +91,7 @@ jobs:
       - name: Package Windows release
         shell: pwsh
         env:
+          BANDBUDDY_SKIP_AUDIO_HOST: '1'
           WIN_CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
         run: |
@@ -187,8 +196,14 @@ jobs:
             python -m pip install --disable-pip-version-check -r python/guitar_separator_hq/requirements-test.txt
           fi
 
+      - name: Install score worker test dependencies
+        run: python -m pip install --disable-pip-version-check -r python/worker/requirements-test.txt
+
       - name: Fetch verified native desktop tools
         run: pnpm tools:fetch
+
+      - name: Build native audio host for tests
+        run: pnpm native:audio
 
       - name: Validate and test
         run: |
@@ -199,6 +214,7 @@ jobs:
 
       - name: Package and verify signed macOS release
         env:
+          BANDBUDDY_SKIP_AUDIO_HOST: '1'
           CSC_LINK: ${{ secrets.MACOS_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CSC_KEY_PASSWORD }}
         run: |

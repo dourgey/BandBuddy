@@ -176,6 +176,9 @@ export function requiresBrowserOutputHandoff(backend: AudioBackend): boolean {
   return backend === 'asio' || backend === 'wasapi-exclusive'
 }
 export interface ArsenalMonitorState {
+  backend?: Exclude<AudioBackend, 'auto'>
+  outputName?: string
+  outputEndpointId?: string
   redirectBrowserOutput?: boolean
   trackId?: string | null
   diagnostics?: import('./audio-plugins.js').AudioDiagnostics

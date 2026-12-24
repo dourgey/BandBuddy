@@ -1,18 +1,19 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import RealtimeSeparation from '../src/renderer/src/pages/RealtimeSeparation.js'
 import { DEFAULT_REALTIME_CONFIG, type RealtimeLevels, type RealtimeState, type RealtimeSeparationApi } from '../packages/shared/src/realtime-separation.js'
 import type { BandBuddyApi } from '../packages/shared/src/bridge.js'
 
 let state: RealtimeState, api: RealtimeSeparationApi, notify: (state: RealtimeState) => void
-let levels: (values: RealtimeLevels) => void
+let levels: ((values: RealtimeLevels) => void) | undefined
 const unsubscribeLevels = vi.fn()
 const onToast = vi.fn()
 beforeEach(() => {
-  state = { phase: 'idle', config: { ...DEFAULT_REALTIME_CONFIG, source: 'virtual', output: 'speaker' }, testStatus: 'untested', message: '可直接开始', progress: 0, metrics: null, lastTest: null }
+  levels = undefined
+  state = { phase: 'idle', config: { ...DEFAULT_REALTIME_CONFIG, model: 'sprime-v2', source: 'virtual', output: 'speaker' }, testStatus: 'untested', message: '可直接开始', progress: 0, metrics: null, lastTest: null }
   api = {
-    state: vi.fn(async () => state), capabilities: vi.fn(async () => ({ supported: true, platform: 'win32', ready: true, device: 'cuda', devices: [
+    state: vi.fn(async () => state), capabilities: vi.fn(async () => ({ supported: true, platform: 'win32', ready: true, baseReady: false, sprime: { engine: true, weights: true }, device: 'cuda', devices: [
       { id: 'virtual', name: 'Virtual', input: true, output: true, kind: 'loopback' }, { id: 'speaker', name: 'Speaker', input: false, output: true, kind: 'device' }
     ] })),
     configure: vi.fn(async config => (state = { ...state, config, testStatus: 'untested' })),
@@ -23,59 +24,108 @@ beforeEach(() => {
     start: vi.fn(async () => (state = { ...state, phase: 'running' })),
     stop: vi.fn(async () => (state = { ...state, phase: 'idle' })),
     openSetup: vi.fn(async () => {}), onChanged: callback => { notify = callback; return () => {} },
-    onLevels: callback => { levels = callback; return unsubscribeLevels }
+    onLevels: callback => {
+      levels = callback
+      return () => { levels = undefined; unsubscribeLevels() }
+    }
   }
   window.bandbuddy = { realtimeSeparation: api } as BandBuddyApi
 })
 afterEach(() => { cleanup(); vi.clearAllMocks() })
+async function emitLevels(packet: RealtimeLevels): Promise<void> {
+  // The status button may render before the meter's subscription effect runs.
+  await waitFor(() => expect(levels).toBeDefined())
+  act(() => levels!(packet))
+}
 describe('realtime page', () => {
-  it('switches model budgets and backends and offers testing before an optional import', async () => {
-    const base = await api.capabilities()
-    vi.mocked(api.capabilities).mockResolvedValue({ ...base, sprime: { engine: true, weights: false } })
-    state.config.backend = 'cuda'
+  it('exposes only device selectors and the four Stream tracks, ignoring hidden six-stem solos', async () => {
+    state.config.channels = {
+      ...state.config.channels, guitar: { ...state.config.channels.guitar, solo: true }
+    }
     render(<RealtimeSeparation recording={false} onToast={onToast} />)
     await screen.findByDisplayValue('Virtual')
-    const select = screen.getByLabelText('分轨模型') as HTMLSelectElement
-    fireEvent.change(select, { target: { value: 'sprime-v2' } })
-    const load = await screen.findByRole('button', { name: '导入权重' })
-    expect(state.config.backend).toBe('auto')
-    expect(screen.getByText('≤ 500 ms')).toBeTruthy()
-    expect(screen.getByText('Vulkan 独显')).toBeTruthy()
-    expect(screen.queryByText('NVIDIA CUDA')).toBeNull()
-    const test = screen.getByRole('button', { name: '运行性能测试' }) as HTMLButtonElement
-    expect(test.disabled).toBe(false)
-    expect(screen.getByText(/自动下载并校验 S′ v2/)).toBeTruthy()
-    expect((screen.getByRole('button', { name: '试听来源' }) as HTMLButtonElement).disabled).toBe(false)
-    vi.mocked(api.capabilities).mockResolvedValue({ ...base, sprime: { engine: true, weights: true } })
-    vi.mocked(api.importSprime).mockResolvedValue(true)
-    fireEvent.click(load)
-    await waitFor(() => expect(test.disabled).toBe(false))
-    fireEvent.click(test)
-    await screen.findByRole('button', { name: '取消' })
-    expect(select.disabled).toBe(true)
-  })
-  it('starts automatic setup and retires the missing weights prompt after verification', async () => {
-    state.config.model = 'sprime-v2'
-    vi.mocked(api.capabilities).mockResolvedValue({ ...await api.capabilities(), sprime: { engine: true, weights: false } })
-    vi.mocked(api.test).mockImplementation(async () => (state = { ...state, phase: 'waiting', message: '正在从 ModelScope 下载 S′ v2 权重 · 15%' }))
-    render(<RealtimeSeparation recording={false} onToast={onToast} />)
-    await screen.findByRole('button', { name: '导入权重' })
-    fireEvent.click(screen.getByRole('button', { name: '运行性能测试' }))
-    expect(await screen.findByText(/ModelScope.*15%/)).toBeTruthy()
+    expect(screen.getAllByRole('combobox')).toHaveLength(2)
+    expect(screen.getByRole('combobox', { name: '音频来源' })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: '输出设备' })).toBeTruthy()
+    expect(screen.queryByLabelText(/分轨模型|采样率|计算后端/)).toBeNull()
+    expect(screen.queryByText(/HTDemucs|SubRoFormer Base|高级音频设置|音频路由帮助|导入权重|进入军火库/)).toBeNull()
+    expect(screen.getByRole('heading', { name: '四轨调音台' })).toBeTruthy()
+    expect(screen.queryByRole('slider', { name: /吉他音量|钢琴音量/ })).toBeNull()
+    expect(screen.queryByText('未独奏')).toBeNull()
+    expect((screen.getByRole('button', { name: '清除独奏' }) as HTMLButtonElement).disabled).toBe(true)
     expect(api.importSprime).not.toHaveBeenCalled()
-    act(() => notify({ ...state, phase: 'warming' }))
-    act(() => notify({ ...state, phase: 'idle', message: '已停止' }))
-    expect(screen.queryByRole('button', { name: '导入权重' })).toBeNull()
-    expect((screen.getByRole('button', { name: '开始实时分轨' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('keeps all four performance profiles on Stream, automatic compute and 48 kHz', async () => {
+    // A stale snapshot from an older desktop session must not leak its model
+    // or manual device settings back into any new configuration.
+    state.config = { ...state.config, model: 'demucs', backend: 'cpu', rate: 44100 }
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    const profiles = screen.getByRole('group', { name: '性能档位' })
+    expect(within(profiles).getAllByRole('button')).toHaveLength(4)
+    for (const [label, profile] of [[/低延迟/, 'lowLatency'], [/均衡/, 'balanced'], [/缓冲播放/, 'buffered'], [/流畅/, 'smooth']] as const) {
+      const button = within(profiles).getByRole('button', { name: label })
+      fireEvent.click(button)
+      await waitFor(() => expect(button.getAttribute('aria-pressed')).toBe('true'))
+      expect(api.configure).toHaveBeenLastCalledWith(expect.objectContaining({
+        profile, model: 'sprime-v2', backend: 'auto', rate: 48000
+      }))
+    }
+  })
+
+  it('refreshes the device list and prevents feeding the source endpoint into itself', async () => {
+    const caps = await api.capabilities()
+    vi.mocked(api.capabilities).mockClear()
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    const output = screen.getByRole('combobox', { name: '输出设备' })
+    expect(within(output).queryByRole('option', { name: 'Virtual' })).toBeNull()
+    vi.mocked(api.capabilities).mockResolvedValue({ ...caps, devices: [
+      ...caps.devices, { id: 'second', name: 'Second', input: true, output: true, kind: 'loopback' }
+    ] })
+    fireEvent.click(screen.getByRole('button', { name: '刷新设备' }))
+    await within(output).findByRole('option', { name: 'Second' })
+    expect(api.capabilities).toHaveBeenCalledTimes(2)
+    fireEvent.change(output, { target: { value: 'second' } })
+    await waitFor(() => expect(state.config.output).toBe('second'))
+    fireEvent.change(screen.getByRole('combobox', { name: '音频来源' }), { target: { value: 'second' } })
+    await waitFor(() => expect(state.config).toMatchObject({ source: 'second', output: '' }))
+    expect(within(output).queryByRole('option', { name: 'Second' })).toBeNull()
+    expect((screen.getByRole('button', { name: '开始实时分轨' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(api.start).not.toHaveBeenCalled()
+  })
+
+  it.each([['win32', 'driver'], ['darwin', 'macDriver']])('opens virtual-device setup for %s without starting a test', async (platform, target) => {
+    vi.mocked(api.capabilities).mockResolvedValue({ ...await api.capabilities(), platform })
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    fireEvent.click(screen.getByRole('button', { name: '获取虚拟音频设备' }))
+    expect(api.openSetup).toHaveBeenCalledWith(target)
+    expect(api.test).not.toHaveBeenCalled()
+  })
+
+  it('keeps test instructions in a dismissible dialog', async () => {
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '性能测试说明' }))
+    const dialog = await screen.findByRole('dialog', { name: '性能测试说明' })
+    expect(dialog.textContent).toMatch(/10\s*秒/)
+    expect(dialog.textContent).toContain('测试可跳过')
+    expect(dialog.textContent).toContain('调低音量')
+    expect(api.test).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '知道了' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
   it('can check source routing before qualification with only the master audible', async () => {
     render(<RealtimeSeparation recording={false} onToast={onToast} />)
     await screen.findByDisplayValue('Virtual')
     fireEvent.click(screen.getByRole('button', { name: '试听来源' }))
     const stop = await screen.findByRole('button', { name: '停止试听' })
-    expect(screen.getByText('试听来源时，仅总输出生效')).toBeTruthy()
+    expect(screen.getByText('来源试听中')).toBeTruthy()
     expect((screen.getByRole('button', { name: '试听中' }) as HTMLButtonElement).disabled).toBe(true)
-    act(() => levels({ vocals: 0, bass: 0, drums: 0, other: 0, left: .25, right: .25, reductionDb: 0 }))
+    await emitLevels({ vocals: 0, bass: 0, drums: 0, other: 0, left: .25, right: .25, reductionDb: 0 })
     expect(screen.getByRole('meter', { name: '总输出左声道电平' }).getAttribute('aria-valuetext')).toBe('-12.0 dBFS')
     fireEvent.click(stop)
     expect((await screen.findByRole('button', { name: '开始实时分轨' }) as HTMLButtonElement).disabled).toBe(false)
@@ -99,7 +149,7 @@ describe('realtime page', () => {
   it('starts directly without a test or separate confirmation', async () => {
     render(<RealtimeSeparation recording={false} onToast={onToast} />)
     await screen.findByDisplayValue('Virtual')
-    expect(screen.getByText(/性能测试可选.*10 秒/)).toBeTruthy()
+    expect(screen.queryByText(/性能测试可选.*10 秒/)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '开始实时分轨' }))
     await screen.findByRole('button', { name: '停止' })
     expect(api.start).toHaveBeenCalledOnce()
@@ -115,7 +165,7 @@ describe('realtime page', () => {
     act(() => notify({ ...state, phase: 'testing', metrics, progress: .5 }))
     expect(screen.getByText('剩余 5 秒')).toBeTruthy()
     act(() => notify({ ...state, phase: 'idle', metrics, progress: 1, testStatus: 'notRecommended', message: '不推荐使用当前配置，仍可直接开始。' }))
-    expect(screen.getByRole('status').textContent).toContain('不推荐')
+    expect(screen.getByRole('status').textContent).toBe('负载偏高')
     fireEvent.click(screen.getByRole('button', { name: '开始实时分轨' }))
     await screen.findByRole('button', { name: '停止' })
     expect(api.start).toHaveBeenCalledOnce()
@@ -157,7 +207,7 @@ describe('realtime page', () => {
     expect(state.config.channels.drums.solo).toBe(true)
   })
   it('refreshes devices after environment preparation without stopping or resetting the mixer', async () => {
-    vi.mocked(api.capabilities).mockResolvedValueOnce({ supported: true, platform: 'win32', ready: false, device: 'cpu', devices: [], error: '正在准备' })
+    vi.mocked(api.capabilities).mockResolvedValueOnce({ supported: true, platform: 'win32', ready: false, baseReady: false, demucsReady: false, device: 'cpu', devices: [], error: '正在准备' })
     const view = render(<RealtimeSeparation recording={false} runtimeReady={false} onToast={onToast} />)
     await screen.findByText('正在准备')
     fireEvent.click(screen.getByRole('button', { name: '鼓静音' }))
@@ -166,6 +216,48 @@ describe('realtime page', () => {
     expect(api.capabilities).toHaveBeenCalledTimes(2)
     expect(api.stop).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: '鼓静音' }).getAttribute('aria-pressed')).toBe('true')
+  })
+  it('allows source preview but blocks separation when the Stream engine is missing, even if Base is ready', async () => {
+    vi.mocked(api.capabilities).mockResolvedValue({ ...await api.capabilities(), baseReady: true, sprime: { engine: false, weights: false } })
+    render(<RealtimeSeparation recording={false} runtimeReady={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    expect(screen.getByDisplayValue('Speaker')).toBeTruthy()
+    const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement
+    expect(button('试听来源').disabled).toBe(false)
+    expect(button('开始实时分轨').disabled).toBe(true)
+    expect(button('运行性能测试').disabled).toBe(true)
+    expect(screen.queryByLabelText('分轨模型')).toBeNull()
+    fireEvent.click(button('试听来源'))
+    await screen.findByRole('button', { name: '停止试听' })
+    expect(api.monitor).toHaveBeenCalledOnce()
+    expect(api.start).not.toHaveBeenCalled()
+  })
+  it.each(['start', 'test'] as const)('lets %s prepare missing Stream weights automatically without offering manual import', async method => {
+    vi.mocked(api.capabilities).mockResolvedValue({ ...await api.capabilities(), baseReady: false, sprime: { engine: true, weights: false } })
+    vi.mocked(api[method]).mockImplementation(async () => (state = { ...state, phase: 'waiting', message: '正在准备模型' }))
+    render(<RealtimeSeparation recording={false} runtimeReady={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    expect(screen.queryByRole('button', { name: /导入权重/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: method === 'test' ? '运行性能测试' : '开始实时分轨' }))
+    const cancel = await screen.findByRole('button', { name: '取消' })
+    expect(api[method]).toHaveBeenCalledOnce()
+    expect(api.importSprime).not.toHaveBeenCalled()
+    fireEvent.click(cancel)
+    await screen.findByRole('button', { name: '开始实时分轨' })
+    expect(api.stop).toHaveBeenCalledOnce()
+  })
+  it('keeps playing and reports repeated output underruns without a stop countdown', async () => {
+    render(<RealtimeSeparation recording={false} onToast={onToast} />)
+    await screen.findByDisplayValue('Virtual')
+    act(() => notify({ ...state, phase: 'running', metrics: {
+      passed: false, p99Ms: 80, maxMs: 90, latencyMs: 500, signalVerified: true,
+      inputDrops: 4, underruns: 12, deviceUnderruns: 6, overflows: 3, lateFrames: 120, currentLatencyMs: 2500, clockErrors: 0
+    } }))
+    expect(screen.getByText('12 / 7')).toBeTruthy()
+    expect(screen.queryByText(/次输出欠载|播放设备欠载|丢包或缓冲溢出|跳过 120 帧|当前延迟超过本档建议值|会停止本次播放/)).toBeNull()
+    expect(api.stop).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '停止' }))
+    await waitFor(() => expect(api.stop).toHaveBeenCalledOnce())
   })
   it('shows live peak levels by stem and clears the meters when playback stops', async () => {
     render(<RealtimeSeparation recording={false} onToast={onToast} />)
@@ -178,8 +270,8 @@ describe('realtime page', () => {
     })
     expect(screen.getByRole('meter', { name: '人声电平' }).getAttribute('aria-valuetext')).toBe('-6 dBFS')
     expect(screen.getByRole('meter', { name: '贝斯电平' }).getAttribute('aria-valuetext')).toBe('-20 dBFS')
-    expect(screen.getByText('当前约 440 ms')).toBeTruthy()
-    act(() => levels({ vocals: 1.25, bass: 0, drums: 0.5, other: 0.01, left: .5, right: .25, reductionDb: 2.7 }))
+    expect(screen.getByText('440 ms')).toBeTruthy()
+    await emitLevels({ vocals: 1.25, bass: 0, drums: 0.5, other: 0.01, left: .5, right: .25, reductionDb: 2.7 })
     expect(screen.getByRole('meter', { name: '人声电平' }).getAttribute('aria-valuetext')).toBe('+1.9 dBFS')
     expect(screen.getByRole('meter', { name: '鼓电平' }).getAttribute('aria-valuetext')).toBe('-6 dBFS')
     expect(screen.getByRole('meter', { name: '总输出左声道电平' }).getAttribute('aria-valuetext')).toBe('-6.0 dBFS')
@@ -202,7 +294,7 @@ describe('realtime page', () => {
     await waitFor(() => expect(state.config.channels.vocals.solo).toBe(true))
     act(() => notify({ ...state, phase: 'running' }))
     fireEvent.click(button('对比原声'))
-    expect(screen.getByText(/正在听原声/)).toBeTruthy()
+    expect(screen.getByText('原声对比中')).toBeTruthy()
     fireEvent.click(button('鼓静音'))
     fireEvent.click(button('总输出静音'))
     expect(screen.getByText('总输出已静音')).toBeTruthy()

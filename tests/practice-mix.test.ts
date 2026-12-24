@@ -4,6 +4,18 @@ import { practiceMix, recordingMonitorGain, recordingPlaybackRate, recordingPitc
 import { fixtureDetail, fixtureSongs } from '../src/renderer/src/fixtures.js'
 
 describe('shared practice mixer', () => {
+  it('never lets a silent solo fader or a mismatched take silence audible instruments', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    const vocal = song.practice.tracks.find(t => t.stemType === 'vocals')!
+    Object.assign(vocal, { solo: true, gainDb: -60 })
+    song.recordingTracks = [{ ...createDefaultRecordingTrackState(song.id, 'A'), activeTakeId: 'rec', solo: true }]
+    song.recordingTakes = [{ id: 'rec', recordingTrackId: 'B' } as RecordingTake]
+    const { solo, gains } = practiceMix(song, song.practice)
+    expect(solo).toBe(false)
+    expect(gains.has('A')).toBe(false)
+    expect(gains.get('vocals')).toBe(0)
+    expect(gains.get('drums')).toBe(1)
+  })
   it('uses track/master attenuation and M/S for live input, including a track without a take', () => {
     const song = fixtureDetail(fixtureSongs[0]!)
     const track = { ...createDefaultRecordingTrackState(song.id, 'live'), gainDb: -6 }

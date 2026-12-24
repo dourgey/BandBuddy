@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WoodshedPage from '../src/renderer/src/pages/WoodshedPage.js'
 import { GUITAR_READING, LEARNING_SYSTEMS } from '../src/renderer/src/woodshed/knowledge.js'
 import { loadLesson } from '../src/renderer/src/woodshed/lesson-library.js'
+import * as lessonLibrary from '../src/renderer/src/woodshed/lesson-library.js'
+import { searchLessons } from '../src/renderer/src/woodshed/lesson-search.js'
+import { indexLesson, searchLessonBodies } from '../src/renderer/src/woodshed/lesson-body.js'
 
 vi.mock('../src/renderer/src/woodshed/MusicXmlScore.js', () => ({ MusicXmlScore: ({ label }: { label: string }) => <div aria-label={label}>MusicXML 谱例</div> }))
 
@@ -11,8 +14,91 @@ vi.mock('../src/renderer/src/woodshed/audio.js', () => ({ WoodshedAudio: class {
   stop() {} destroy() {} setReference() {} setVisualActive() {} async setOutput() {}
 } }))
 beforeEach(() => { localStorage.clear(); Element.prototype.scrollTo = vi.fn() })
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
 describe('learning navigation', () => {
+  it('matches a phrase inside a lesson and keeps file paths out of the results', async () => {
+    const doc = await loadLesson('documents/guitar/guitar-outline-0-1.json', 'guitar-outline-0-1')
+    const index = [indexLesson(doc)]
+    const body = searchLessonBodies(index, ['第一弦第五品'])
+    expect(searchLessons('第一弦第五品', undefined, body)[0]?.snippet).toContain('第一弦第五品')
+    expect(searchLessonBodies(index, ['.musicxml'])).toEqual([])
+  })
+  it('uses temporary lesson tempo and restores the reader position and query', async () => {
+    const saved = JSON.stringify({ bpm: 154, beats: 5, silentBars: 0, speedStep: 5 })
+    localStorage.setItem('bandbuddy.metronome.v1', saved)
+    render(<WoodshedPage onToast={vi.fn()} />)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '节拍不稳' } })
+    fireEvent.click(screen.getByRole('button', { name: /内部拍点与静音/ }))
+    const link = await screen.findByRole('button', { name: /打开节拍器/ })
+    const scroller = link.closest('.ws-scroll')!
+    scroller.scrollTop = 432
+    fireEvent.click(link)
+    expect((await screen.findByRole('button', { name: '拍号' })).textContent).toContain('4/4 · 60 BPM')
+    fireEvent.click(screen.getByRole('button', { name: '提高速度' }))
+    fireEvent.click(screen.getByRole('button', { name: '节拍器设置' }))
+    expect((screen.getByLabelText('静音训练') as HTMLSelectElement).value).toBe('1')
+    fireEvent.click(screen.getByRole('button', { name: '返回本课' }))
+    expect(scroller.scrollTop).toBe(432)
+    expect(localStorage.getItem('bandbuddy.metronome.v1')).toBe(saved)
+    fireEvent.click(screen.getByRole('button', { name: '返回搜索结果' }))
+    expect((screen.getByRole('searchbox') as HTMLInputElement).value).toBe('节拍不稳')
+  })
+  it('matches every published lesson title and common questions, including full-width terms', () => {
+    for (const system of LEARNING_SYSTEMS) for (const stage of system.stages) for (const node of stage.nodes) {
+      expect(searchLessons(node.title).some(result => result.node.id === node.id), node.title).toBe(true)
+    }
+    expect(searchLessons(' ＡｄｓＲ ')[0]?.node.id).toBe('synth-09')
+    expect(searchLessons('节拍不稳')[0]?.node.id).toBe('ensemble-C01-2')
+    expect(searchLessons('架子鼓 过门')[0]?.node.id).toBe('ensemble-D07-1')
+    expect(searchLessons('贝司 调音')[0]?.node.id).toBe('bass-2')
+    expect(searchLessons('吉他 半音', 'piano')[0]?.view).toBe('guitar-electric')
+    expect(searchLessons('吉他 半音', 'guitar-acoustic')[0]?.view).toBe('guitar-acoustic')
+  })
+  it('opens the requested instrument from search and restores the query without losing the catalogue', async () => {
+    render(<WoodshedPage onToast={vi.fn()} />)
+    const box = () => screen.getByRole('searchbox', { name: '搜索课程' })
+    fireEvent.change(box(), { target: { value: '木吉他调音' } })
+    fireEvent.click(screen.getByRole('button', { name: /调音与最基本读谱/ }))
+    expect((await screen.findByRole('tab', { name: '原声吉他' })).getAttribute('aria-selected')).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: '返回搜索结果' }))
+    expect((box() as HTMLInputElement).value).toBe('木吉他调音')
+    fireEvent.change(box(), { target: { value: '不存在的乐器名称' } })
+    expect(screen.getByRole('status').textContent).toContain('没有找到课程')
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }))
+    expect(document.activeElement).toBe(box())
+    expect(screen.getByRole('button', { name: '共享基础' })).toBeTruthy()
+  })
+  it('shows a shared example once and hides controls for an instrument without a score', async () => {
+    render(<WoodshedPage onToast={vi.fn()} />)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '钢琴 半音' } })
+    fireEvent.click(screen.getByRole('button', { name: /音名、半音与全音/ }))
+    const article = within(screen.getByRole('article'))
+    expect((await article.findByRole('tab', { name: '钢琴' })).getAttribute('aria-selected')).toBe('true')
+    expect(article.getAllByText(/白键 E4/)).toHaveLength(1)
+    expect(article.getByRole('switch', { name: '显示五线谱' })).toBeTruthy()
+    fireEvent.click(article.getByRole('tab', { name: '鼓' }))
+    expect(article.queryByRole('switch', { name: '显示五线谱' })).toBeNull()
+    expect(article.queryByText(/白键 E4/)).toBeNull()
+    fireEvent.click(article.getByText('查看学习目标和原理讲解'))
+    expect(article.getByRole('heading', { name: '看懂升号和降号' })).toBeTruthy()
+  })
+  it('retries lesson and score failures in place without exposing internal paths', async () => {
+    const failedImport = new Error('Could not import file:///private/chunk.js')
+    vi.spyOn(lessonLibrary, 'loadLesson').mockRejectedValueOnce(failedImport)
+    vi.spyOn(lessonLibrary, 'loadLessonScore').mockRejectedValueOnce(failedImport)
+    render(<WoodshedPage onToast={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '吉他' }))
+    fireEvent.click(screen.getByRole('button', { name: '调音与最基本读谱' }))
+    const article = within(screen.getByRole('article'))
+    expect((await article.findByRole('alert')).textContent).not.toContain('file:')
+    fireEvent.click(article.getByRole('button', { name: '重新加载教材' }))
+    const retry = await article.findByRole('button', { name: '重新加载谱例' })
+    expect(article.getByRole('alert').textContent).not.toContain('file:')
+    expect(article.getByRole('heading', { name: '一步一步做' })).toBeTruthy()
+    fireEvent.click(retry)
+    expect(await article.findByText('MusicXML 谱例')).toBeTruthy()
+    expect(article.queryByRole('alert')).toBeNull()
+  })
   it('opens systems, roadmap and a pure article, then jumps back through breadcrumbs', async () => {
     render(<WoodshedPage onToast={vi.fn()} />)
     for (const system of LEARNING_SYSTEMS) {
@@ -96,7 +182,10 @@ describe('learning navigation', () => {
     await waitFor(() => expect(screen.getByRole('article').getAttribute('aria-busy')).toBe('false'))
     const article = screen.getByRole('article')
     expect(within(article).queryByText('练习工作台')).toBeNull()
-    const links = within(article).getAllByRole('button')
+    const lesson = await loadLesson(node.document, node.id)
+    expect(within(article).getAllByText(lesson.example)).toHaveLength(1)
+    expect(within(article).queryByText(/^实际操作顺序/)).toBeNull()
+    const links = within(article.querySelector('.ws-lesson-practice-links') as HTMLElement).getAllByRole('button')
     expect(links.length).toBeGreaterThan(0)
     fireEvent.click(links[0]!)
     expect(screen.getByText(/建议 S/)).toBeTruthy()

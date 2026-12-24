@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fixtureDetail, fixtureSongs } from '../src/renderer/src/fixtures.js'
@@ -9,7 +9,7 @@ import { createDefaultRecordingTrackState, type RecordingTake } from '../package
 import { patchTrackStates, usePlayerStore } from '../src/renderer/src/player-store.js'
 
 vi.mock('../src/renderer/src/components/Waveform.js', () => ({
-  Waveform: () => <div className="waveform" />
+  Waveform: ({ peaksUrl }: { peaksUrl: string | null }) => <div className="waveform" data-peaks={peaksUrl} />
 }))
 vi.mock('../src/renderer/src/arsenal/RecordingEffects.js', () => ({ RecordingEffects: ({ controls }: { controls: React.ReactNode }) => <span className="ms-buttons">{controls}</span> }))
 
@@ -155,18 +155,19 @@ describe('PracticeRoom output routing', () => {
     expect(onPatch.mock.lastCall![0]).toEqual({ segments: [], selectedSegmentId: null })
   })
 
-  it('offers both vocal shortcuts on the separated vocal tracks', () => {
+  it('keeps vocal actions available for a prepared vocal split', () => {
     const song = fixtureDetail(fixtureSongs[0]!)
     song.vocalSplitStatus = 'ready'; song.practice.vocalSplitEnabled = true
     const onVocalAction = vi.fn()
     render(<PracticeRoom {...practiceRoomProps(song)} onVocalAction={onVocalAction} />)
     const menus = screen.getAllByLabelText('人声选项')
     expect(menus).toHaveLength(2)
-    for (const [index, action] of ['removeLead', 'soloBacking'].entries()) {
-      fireEvent.click(menus[index]!)
-      fireEvent.click(menus[index]!.parentElement!.querySelectorAll('button')[index]!)
+    for (const [index, [name, action]] of [['去主唱，保留和声', 'removeLead'], ['仅听和声', 'soloBacking']].entries()) {
+      const menu = menus[index]!.closest('details')!
+      fireEvent.click(menu.querySelector('summary')!)
+      fireEvent.click(within(menu).getByRole('menuitem', { name }))
       expect(onVocalAction).toHaveBeenLastCalledWith(action)
-      expect(menus[index]!.parentElement!.hasAttribute('open')).toBe(false)
+      expect(menu.open).toBe(false)
     }
   })
 
@@ -251,6 +252,77 @@ function addTakes(song: ReturnType<typeof fixtureDetail>) {
     interrupted: false, createdAt: '2026-10-11T00:00:00Z'
   }))
 }
+
+describe('PracticeRoom recording visibility', () => {
+  it('reveals a new track and a new take once, before waveform generation finishes', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    addTakes(song)
+    const track = song.recordingTracks[0]!, take = song.recordingTakes[0]!
+    const scroll = vi.fn()
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    try {
+      const props = practiceRoomProps({ ...song, recordingTracks: [], recordingTakes: [] })
+      const { rerender } = render(<PracticeRoom {...props} />)
+      const empty = { ...song, recordingTracks: [{ ...track, activeTakeId: null }], recordingTakes: [] }
+      rerender(<PracticeRoom {...props} song={empty} />)
+      const row = document.querySelector<HTMLElement>('[data-track-order-key="recording:target"]')!
+      expect(scroll.mock.contexts[0]).toBe(row)
+      expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', inline: 'nearest' })
+      const done = vi.fn()
+      rerender(<PracticeRoom {...props} song={empty} revealTakeId={take.id} onTakeRevealed={done} />)
+      expect(done).not.toHaveBeenCalled()
+      const saved = { ...song, recordingTracks: [track], recordingTakes: [take] }
+      rerender(<PracticeRoom {...props} song={saved} revealTakeId={take.id} onTakeRevealed={done} />)
+      expect(done).toHaveBeenCalledOnce()
+      expect(scroll.mock.contexts[1]).toBe(row)
+      expect(within(row).getByRole('status').textContent).toContain('已保存')
+      expect((within(row).getByRole('combobox') as HTMLSelectElement).value).toBe(take.id)
+      expect(row.querySelector('.waveform')?.hasAttribute('data-peaks')).toBe(false)
+      const ready = { ...saved, recordingTakes: [{ ...take, peaksUrl: '/recording-peaks' }] }
+      rerender(<PracticeRoom {...props} song={ready} revealTakeId={null} onTakeRevealed={done} />)
+      expect(row.querySelector('.waveform')?.getAttribute('data-peaks')).toBe('/recording-peaks')
+      expect(scroll).toHaveBeenCalledTimes(2)
+      expect(done).toHaveBeenCalledOnce()
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+    }
+  })
+
+  it('reveals a background take on return and scrolls a zoomed timeline back to the take start', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    addTakes(song)
+    const take = song.recordingTakes[0]!
+    take.startPositionMs = song.durationMs * 0.25
+    const onPatch = vi.fn(), done = vi.fn()
+    const props = practiceRoomProps(song)
+    render(<PracticeRoom {...props} practice={{ ...song.practice, zoom: 5, scroll: 1 }}
+      revealTakeId={take.id} onPatch={onPatch} onTakeRevealed={done} />)
+    expect(done).toHaveBeenCalledOnce()
+    expect(onPatch).toHaveBeenCalledOnce()
+    expect(onPatch.mock.calls[0]![0].scroll).toBeCloseTo((0.25 - 0.02) / 0.8)
+  })
+
+  it('hides the old take during a retake and restores it on cancellation without moving the view', () => {
+    const song = fixtureDetail(fixtureSongs[0]!)
+    addTakes(song)
+    song.recordingTakes[0]!.peaksUrl = '/previous-peaks'
+    const props = practiceRoomProps(song)
+    const { rerender } = render(<PracticeRoom {...props} />)
+    const row = document.querySelector<HTMLElement>('[data-track-order-key="recording:target"]')!
+    row.scrollIntoView = vi.fn()
+    const peaks = () => row.querySelector('.waveform')?.getAttribute('data-peaks')
+    expect(peaks()).toBe('/previous-peaks')
+    rerender(<PracticeRoom {...props} locked recordingState={{ ...props.recordingState, phase: 'recording', recordingTrackId: 'target' }} />)
+    expect(peaks()).toBeNull()
+    expect(within(row).queryByRole('status')).toBeNull()
+    expect(within(row).getByRole('button', { name: '停止并保存录音' })).toBeTruthy()
+    rerender(<PracticeRoom {...props} />)
+    expect(peaks()).toBe('/previous-peaks')
+    expect(row.scrollIntoView).not.toHaveBeenCalled()
+  })
+})
 
 describe('PracticeRoom mute restoration', () => {
   it('shows the temporary solo without changing the original mix and restores the recorded offset', () => {

@@ -1,6 +1,5 @@
 import path from 'node:path'
 import type { NetworkSettings } from '@shared/domain.js'
-import type { RealtimeConfig } from '@shared/realtime-separation.js'
 import { artifactValid, type DownloadProgress } from './artifact-download.js'
 import type { RuntimeNetwork } from './runtime-network.js'
 import { sprimeBytes, sprimeFilename, sprimeSha256 } from './sprime-model.js'
@@ -23,12 +22,13 @@ export const realtimeWeights = {
     id: 'subroformer-sprime-v2', filename: sprimeFilename, size: sprimeBytes, sha256: sprimeSha256,
     urls: [
       `${mirror}/${sprimeFilename}`,
-      `https://www.modelscope.cn/models/${repository}/resolve/${revision}/${sprimeFilename}`
+      `https://www.modelscope.cn/models/${repository}/resolve/${revision}/${sprimeFilename}`,
+      `https://github.com/open-string/Separatit/raw/4c7eb67d75196f39414077865f549011c85a135c/models/${sprimeFilename}`
     ]
   }
 }
 
-export async function prepareRealtimeWeights(model: RealtimeConfig['model'], root: string,
+export async function prepareRealtimeWeights(model: keyof typeof realtimeWeights, root: string,
   client: Pick<RuntimeNetwork, 'download'>, settings: NetworkSettings, signal: AbortSignal,
   status: (message: string) => void): Promise<void> {
   const weights = realtimeWeights[model]
@@ -42,7 +42,7 @@ export async function prepareRealtimeWeights(model: RealtimeConfig['model'], roo
     if (previous === key && Date.now() - last < 250) return
     last = Date.now()
     previous = key
-    const site = source === 'huggingface.co' ? 'Hugging Face' : 'ModelScope'
+    const site = source === 'huggingface.co' ? 'Hugging Face' : source === 'github.com' ? 'GitHub' : 'ModelScope'
     status(received === weights.size ? verifying
       : `正在从 ${site} 下载 ${label} 权重 · ${Math.floor(received * 100 / weights.size)}%`)
   }
@@ -51,7 +51,7 @@ export async function prepareRealtimeWeights(model: RealtimeConfig['model'], roo
   status(verifying)
   if (await artifactValid(file, weights)) return
   signal.throwIfAborted()
-  status(`正在连接 ModelScope，准备下载 ${label} 权重`)
+  status(`正在连接下载源，准备下载 ${label} 权重`)
   try {
     await client.download(weights, file, settings, signal, progress)
   } catch (error) {

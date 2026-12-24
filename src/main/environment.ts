@@ -106,8 +106,9 @@ export class EnvironmentManager {
     const passed = (id: string): boolean => this.state.checks?.find(check => check.id === id)?.status === 'passed'
     const failed = (capability: EnvironmentCapability): boolean => this.state.issues.some(issue => issue.severity !== 'warning' && issue.capability === capability)
     const runtime = this.runtime.getInfo(), media = passed('media-tools'), native = passed('native-components')
-    const separation = runtime.status === 'ready' && media && !failed('separation')
-    this.patch({ capabilities: { ...this.state.capabilities, media: media ? 'ready' : 'unavailable', recording: native && !failed('recording') ? 'ready' : 'unavailable', separation: separation ? 'ready' : 'unavailable', acceleration: separation && runtime.selectedDevice !== 'cpu' ? 'ready' : 'unavailable' } })
+    const fullRuntime = runtime.status === 'ready' && media && !failed('separation')
+    const separation = fullRuntime || (runtime.nativeSix && media && passed('native-six'))
+    this.patch({ capabilities: { ...this.state.capabilities, media: media ? 'ready' : 'unavailable', recording: native && !failed('recording') ? 'ready' : 'unavailable', separation: separation ? 'ready' : 'unavailable', acceleration: fullRuntime && runtime.selectedDevice !== 'cpu' ? 'ready' : 'unavailable' } })
     if (!media && runtime.status === 'ready') this.setCheck({ id: 'separation-media', component: 'media', stage: '分轨输入解码与输出', level: 'launch', status: 'blocked', blockedBy: 'media-tools', detail: '计算环境可用，等待媒体工具恢复' })
     else if (media) this.setCheck({ id: 'separation-media', component: 'media', stage: '分轨输入解码与输出', level: 'launch', status: 'passed' })
   }
@@ -198,7 +199,11 @@ export class EnvironmentManager {
           audio.checks.forEach(check => this.setCheck(check)); audio.issues.forEach(issue => this.fail(issue))
         } else this.setCheck({ id: 'audio-device', component: 'audio-device', stage: '音频设备配置', status: 'blocked', blockedBy: 'native-components', level: 'inventory' })
       }
-      if (wanted('separation') || wanted('acceleration')) {
+      // A fresh Windows install can separate offline without fetching the optional Python environment.
+      if (wanted('separation') && !operation.explicit && operation.mode !== 'repair' && this.runtime.nativeSixOnly?.()) {
+        await this.component('separation', 'dependencies', 'native-six', 'launch',
+          () => this.runtime.checkNativeSix(signal), async () => {}, { mode: 'check' }, signal)
+      } else if (wanted('separation') || wanted('acceleration')) {
         const blocker = this.state.issues.find(issue => issue.capability === 'recording' && /SYSTEM_|AUTHORIZATION|RESTART|SIGNATURE/.test(issue.code))
         if (blocker) {
           this.fail({ ...blocker, capability: 'separation', affectedCapabilities: ['recording', 'separation'] })

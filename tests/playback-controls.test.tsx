@@ -36,14 +36,35 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function openPractice(): Promise<void> {
+async function openPractice(): Promise<QueryClient> {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   render(<QueryClientProvider client={client}><App /></QueryClientProvider>)
   fireEvent.click(screen.getByRole('button', { name: '练习室' }))
   await screen.findByRole('button', { name: '设置 A 点' })
+  return client
 }
 
 describe('practice transport interaction', () => {
+  it('updates the cached song summary without asking the main process for the full library', async () => {
+    const list = vi.spyOn(window.bandbuddy.library, 'list')
+    const queue = vi.spyOn(window.bandbuddy.library, 'listPlaybackSongs')
+    let onUpdate!: Parameters<typeof window.bandbuddy.library.onUpdated>[0]
+    vi.spyOn(window.bandbuddy.library, 'onUpdated').mockImplementation(callback => {
+      onUpdate = callback
+      return () => undefined
+    })
+    const client = await openPractice()
+    expect(queue).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '练习歌曲列表' }))
+    await waitFor(() => expect(client.getQueryData(['practice-songs', false])).toBeDefined())
+    const calls = list.mock.calls.length
+    const song = { ...fixtureSongs[0]!, title: '已更新歌曲' }
+    act(() => onUpdate({ kind: 'updated', songId: song.id, song }))
+    expect(client.getQueryData(['practice-songs', false])).toContainEqual(song)
+    expect(list).toHaveBeenCalledTimes(calls)
+    expect(queue).toHaveBeenCalledOnce()
+  })
+
   it('preloads a manually generated vocal pair, then enables it using the latest mix without resetting transport', async () => {
     const ready = fixtureDetail(fixtureSongs[0]!)
     for (const stem of ready.stems) if (['lead_vocals', 'backing_vocals'].includes(stem.type)) stem.refinementId = 'vocal-refinement'

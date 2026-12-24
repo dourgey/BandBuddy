@@ -34,6 +34,7 @@ export class ScoreAudio {
       const [{ Sequencer }, { ScoreSynthesizer }, { default: workletUrl }] = await Promise.all([
         import('spessasynth_lib'), import('./synth.js'), import('spessasynth_lib/dist/spessasynth_processor.min.js?url')
       ])
+      if (!window.bandbuddy.scores) throw new Error('Score service unavailable')
       const font = await window.bandbuddy.scores.soundfont()
       if (this.destroyed) return
       const context = new AudioContext({ latencyHint: 'interactive' })

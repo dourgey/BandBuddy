@@ -1,6 +1,5 @@
 import { normalizeAppearance, resolveTheme } from '@shared/appearance.js'
 import { REALTIME_CHANNEL, REALTIME_EVENT, REALTIME_LEVELS } from '@shared/realtime-separation.js'
-import { SCORES_CHANNEL, SCORES_CHANGED } from '@shared/scores.js'
 import type { StartupState } from '@shared/startup.js'
 import { ARSENAL_CHANNEL, ARSENAL_MONITOR_EVENT } from '@shared/arsenal.js'
 import { PLUGINS_CHANNEL } from '@shared/audio-plugins.js'
@@ -73,22 +72,6 @@ const api: BandBuddyApi = {
     onLevels: callback => subscribe(REALTIME_LEVELS, callback),
     openSetup: target => invoke(REALTIME_CHANNEL, { op: 'openSetup', input: target }),
     onChanged: callback => subscribe(REALTIME_EVENT, callback)
-  },
-  scores: {
-    list: () => invoke(SCORES_CHANNEL, { op: 'list' }),
-    get: id => invoke(SCORES_CHANNEL, { op: 'get', id }),
-    create: input => invoke(SCORES_CHANNEL, { op: 'create', input }),
-    transcribe: (id, model, device) => invoke(SCORES_CHANNEL, { op: 'transcribe', id, input: { model, device } }),
-    render: (id, input) => invoke(SCORES_CHANNEL, { op: 'render', id, input }),
-    savePractice: (id, input) => invoke(SCORES_CHANNEL, { op: 'practice', id, input }),
-    notation: (id, trackIds, tab, startBar) => invoke(SCORES_CHANNEL, { op: 'notation', id, input: { trackIds, tab, startBar } }),
-    export: (id, trackIds, format, quantized, tab) => invoke(SCORES_CHANNEL, { op: 'export', id, input: { trackIds, format, quantized, tab } }),
-    delete: id => invoke(SCORES_CHANNEL, { op: 'delete', id }),
-    runtime: () => invoke(SCORES_CHANNEL, { op: 'runtime' }),
-    prepare: input => invoke(SCORES_CHANNEL, { op: 'prepare', input }),
-    cancelPreparation: () => invoke(SCORES_CHANNEL, { op: 'cancelPreparation' }),
-    soundfont: () => invoke(SCORES_CHANNEL, { op: 'soundfont' }),
-    onChanged: callback => subscribe(SCORES_CHANGED, callback)
   },
   ai: {
     getSettings: () => invoke(AI_CHANNEL, { op: 'settings' }),
@@ -177,6 +160,7 @@ const api: BandBuddyApi = {
   },
   library: {
     listPage: (input = {}) => invoke(IPC.libraryListPage, input),
+    listPlaybackSongs: () => invoke(IPC.libraryPlaybackSongs),
     onUpdated: (callback) => subscribe(IPC.eventLibraryUpdated, callback),
     list: (input = {}) => invoke(IPC.libraryList, input),
     get: (songId) => invoke(IPC.libraryGet, songId),
@@ -192,7 +176,7 @@ const api: BandBuddyApi = {
     versions: songId => invoke(IPC.libraryVersions, songId),
     selectVersion: (songId, version) => invoke(IPC.librarySelectVersion, { songId, version }),
     refine: (songId, group, quality) => invoke(IPC.libraryRefine, { songId, group, quality }),
-    reSeparate: (songId) => invoke(IPC.libraryReseparate, songId),
+    reSeparate: (songId, mode) => invoke(IPC.libraryReseparate, mode ? { songId, mode } : songId),
     requestGuitarSplit: (songId) => invoke(IPC.libraryRequestGuitarSplit, songId),
     requestVocalSplit: (songId) => invoke(IPC.libraryRequestVocalSplit, songId),
     savePractice: (state) => invoke(IPC.practiceSave, state),
@@ -201,7 +185,7 @@ const api: BandBuddyApi = {
     onVocalSplitCompleted: (callback) => subscribe<import('@shared/domain.js').VocalSplitCompleted>(IPC.eventVocalSplitCompleted, callback)
   },
   tasks: {
-    list: () => invoke(IPC.tasksList),
+    list: (options) => invoke(IPC.tasksList, options),
     cancel: (jobId) => invoke(IPC.tasksCancel, jobId),
     retry: (jobId, useCpu = false) => invoke(IPC.tasksRetry, { jobId, useCpu }),
     clearFinished: () => invoke(IPC.tasksClear),

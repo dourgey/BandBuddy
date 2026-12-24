@@ -1,15 +1,70 @@
-import { useEffect, useRef, useState } from 'react'
-import { AudioLines, X } from 'lucide-react'
-import { isStemVisible, STEM_META, type ListenMode, type PracticeSegment, type PracticeState, type SeparationVersion, type SongDetail, type StemType } from '@shared/domain.js'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { AudioLines, Bookmark, Headphones, Mic2, Undo2, VolumeX, X } from 'lucide-react'
+import { isStemVisible, STEM_META, type ListenMode, type MixLevels, type PracticeSegment, type PracticeState, type SeparationVersion, type SongDetail, type StemType } from '@shared/domain.js'
+import { activeRecordingTracks, mixSelection } from '@shared/practice-mix.js'
+import { SelectMenu } from './SelectMenu.js'
+import { availableVoices, shortcutMix, type MixAction } from '../practice-shortcuts.js'
 import { activeLoopRange, MIN_LOOP_DURATION_MS } from '@shared/playback.js'
 import { nearestBeat, restoreSegment } from '@shared/practice-training.js'
 import { usePedal } from './use-pedal.js'
 import './practice-tools.css'
 
+const LoopLibrary = lazy(() => import('./LoopLibrary.js'))
+
+interface Props {
+  song: SongDetail
+  practice: PracticeState
+  selectedStem: StemType
+  locked: boolean
+  onSelected(stem: StemType): void
+  onPatch(patch: Partial<PracticeState>): void
+  onRecordingTrack(id: string, patch: MixLevels): void
+  onRestart(): void
+}
+
+export function PracticeTools({ song, practice, selectedStem, locked, onSelected, onPatch, onRecordingTrack, onRestart }: Props) {
+  const [open, setOpen] = useState(false)
+  const voices = availableVoices(song, practice)
+  const selected = voices.find(item => item.value === selectedStem)
+  const recordings = activeRecordingTracks(song)
+  const audible = practice.tracks.filter(t => voices.some(item => item.value === t.stemType))
+  const focused = audible.find(t => t.stemType === selectedStem)
+  const all = [...audible, ...recordings]
+  const mix = mixSelection(all)
+  const listening = (!practice.listen || practice.listen === 'mix') && !!practice.mixBeforeShortcut && mix.solo && !!focused && mix.audible(focused) && all.filter(mix.audible).length === 1
+  const backing = (!practice.listen || practice.listen === 'mix') && !!practice.mixBeforeShortcut && !mix.solo && !!focused?.muted && audible.every(t => t === focused || mix.audible(t))
+  const run = (action: MixAction) => {
+    if (locked) return
+    const changes = shortcutMix(song, practice, selectedStem, action)
+    if (!changes) return
+    onPatch(changes.practice)
+    for (const { id, patch } of changes.recordings) onRecordingTrack(id, patch)
+  }
+  return <div className="practice-tools" role="group" aria-label="快捷练习">
+    <div className="quick-mix">
+      <SelectMenu ariaLabel="选择练习声部" value={selectedStem} disabled={locked || !voices.length} options={voices} onChange={onSelected} />
+      <button disabled={locked || !selected} title={listening ? '还原之前的混音' : `只听${selected?.label ?? '当前声部'}`} aria-pressed={listening}
+        onClick={() => run(listening ? 'undo' : 'listen')}><Headphones />只听</button>
+      <button disabled={locked || !selected || voices.length < 2} title={backing ? '还原之前的混音' : `去掉${selected?.label ?? '当前声部'}，跟着其他声部练`}
+        aria-pressed={backing}
+        onClick={() => run(backing ? 'undo' : 'backing')}><VolumeX />去掉跟练</button>
+      <button disabled={locked || !voices.length} title="恢复全部源音轨到 0 dB，暂时静音自己的录音" onClick={() => run('source')}>听原曲</button>
+      {!!recordings.length && <button disabled={locked} title="只听各录音轨选中的录音" onClick={() => run('recording')}><Mic2 />听录音</button>}
+      <button disabled={locked || !practice.mixBeforeShortcut} aria-label="还原快捷操作前的混音" title="恢复第一次快捷操作前的音量、静音与独奏" onClick={() => run('undo')}><Undo2 /></button>
+    </div>
+    <button className="outline-button loop-library-button" disabled={locked} onClick={() => setOpen(true)} aria-haspopup="dialog">
+      <Bookmark />练习片段{practice.savedLoops?.length ? ` · ${practice.savedLoops.length}` : ''}
+    </button>
+    {open && !locked && <Suspense fallback={<span role="status">正在打开…</span>}>
+      <LoopLibrary durationMs={song.durationMs} practice={practice} onPatch={onPatch} onRestart={onRestart} onClose={() => setOpen(false)} />
+    </Suspense>}
+  </div>
+}
+
 const modes: Record<ListenMode, string> = { mix: '原混音', solo: '只听', guide: '跟练 −9 dB', backing: '伴奏' }
 const pages = ['片段', '分轨版本', '录音对比', '脚踏'] as const
 const time = (ms: number) => Math.floor(ms / 60000) + '∶' + (ms % 60000 / 1000).toFixed(2).padStart(5, '0')
-type Props = {
+type TrainerProps = {
   song: SongDetail
   practice: PracticeState
   selectedStem: StemType
@@ -18,10 +73,9 @@ type Props = {
   onSeek(ms: number): void
   onTogglePlayback(): void
   onSelectTake(track: string, id: string | null): void
-  onOpenScore?(): void
 }
 
-export function PracticeTools({ song, practice: p, selectedStem, locked, onPatch, onSeek, onTogglePlayback, onSelectTake, onOpenScore }: Props): React.JSX.Element {
+export function PracticeTrainer({ song, practice: p, selectedStem, locked, onPatch, onSeek, onTogglePlayback, onSelectTake }: TrainerProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const [page, setPage] = useState<typeof pages[number]>('片段')
   const [message, setMessage] = useState('')
@@ -115,8 +169,8 @@ export function PracticeTools({ song, practice: p, selectedStem, locked, onPatch
   const grid = song.beatGrid?.bpm === p.metronomeBpm && song.beatGrid.beatOffsetMs === p.metronomeOffsetMs ? song.beatGrid : null
   const trainer = p.trainer
   const groups = song.recordingTracks.map(track => ({ track, takes: song.recordingTakes.filter(t => t.recordingTrackId === track.id && (!loop || (t.startPositionMs < loop.endMs && t.endPositionMs > loop.startMs))) })).filter(g => g.takes.length > 1)
-  return <div className="practice-tools" ref={root}>
-    <button className={'outline-button' + (open || (p.listen && p.listen !== 'mix') ? ' active' : '')} aria-expanded={open} onClick={() => setOpen(!open)}>
+  return <div className="practice-trainer" ref={root}>
+    <button className={'outline-button' + (open || (p.listen && p.listen !== 'mix') ? ' active' : '')} aria-expanded={open} title="听法、片段训练、分轨版本、录音对比和脚踏" onClick={() => setOpen(!open)}>
       <AudioLines size={16} /><span>{p.listen && p.listen !== 'mix' ? modes[p.listen] + ' · ' + label(target?.type ?? selectedStem) : active && loop ? active.name : '片段练习'}</span>
     </button>
     {open && <section className="practice-tools-panel" aria-label="练习工具">
@@ -153,7 +207,6 @@ export function PracticeTools({ song, practice: p, selectedStem, locked, onPatch
             {trainer && <>每<select aria-label="完整循环次数" value={trainer.repeats} onChange={e => onPatch({ trainer: { ...trainer, repeats: Number(e.target.value) } })}>{[1, 2, 3, 4, 5, 8, 10].map(n => <option key={n}>{n}</option>)}</select>遍
               <select aria-label="每次提速" value={trainer.step} onChange={e => onPatch({ trainer: { ...trainer, step: Number(e.target.value) } })}>{[1, 2, 5, 10].map(n => <option value={n} key={n}>+{n}%</option>)}</select>
               到<select aria-label="目标速度" value={trainer.target} onChange={e => onPatch({ trainer: { ...trainer, target: Number(e.target.value) } })}>{[.6, .7, .8, .9, 1, 1.1, 1.2, 1.5, 2].map(n => <option value={n} key={n}>{Math.round(n * 100)}%</option>)}</select></>}
-            {loop && onOpenScore && <button onClick={onOpenScore}>去看谱</button>}
           </div>
         </>}
         {page === '分轨版本' && <>

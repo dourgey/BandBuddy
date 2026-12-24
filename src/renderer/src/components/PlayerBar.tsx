@@ -1,5 +1,5 @@
-import { ArrowUpDown, ListMusic, LoaderCircle, Pause, Play, RotateCcw, RotateCw, SkipBack, SlidersHorizontal } from 'lucide-react'
-import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
+import { ArrowUpDown, ListMusic, LoaderCircle, Pause, Play, RotateCcw, RotateCw, Search, SkipBack, SlidersHorizontal } from 'lucide-react'
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   METRONOME_GAIN_LIMIT_DB,
   PITCH_SEMITONES_MAX,
@@ -9,7 +9,7 @@ import {
   PLAYBACK_RATE_MIN,
   STEM_META,
   normalizeBeatOffsetMs,
-  type SongSummary
+  type PlaybackSong
 } from '@shared/domain.js'
 import { usePlayerStore } from '../player-store.js'
 import { VolumeControl, InlineGainControl } from './VolumeControl.js'
@@ -17,7 +17,8 @@ import { VideoWindowButton } from './VideoWindowButton.js'
 import { Vinyl } from './Vinyl.js'
 import { LoopButton } from './LoopButton.js'
 import { activeLoopRange } from '@shared/playback.js'
-import { clamp, formatTime } from '../utils.js'
+import { clamp, formatTime, statusLabel } from '../utils.js'
+import './playback-queue.css'
 
 const PLAYBACK_RATES = [0.5, 0.8, 1, 1.2, 1.5] as const
 
@@ -27,6 +28,14 @@ function formatBpm(value: number): string {
 
 function formatPitch(value: number): string {
   return value === 0 ? '原调' : `${value > 0 ? '+' : '−'}${Math.abs(value)}`
+}
+
+interface QueueProps {
+  songs?: readonly PlaybackSong[]
+  queueLoading?: boolean
+  queueError?: string
+  onQueueOpenChange?(open: boolean): void
+  onSelectSong?(songId: string): void
 }
 
 export function PlayerBar({
@@ -40,6 +49,9 @@ export function PlayerBar({
   onCycleLoop,
   onPractice,
   songs,
+  queueLoading,
+  queueError,
+  onQueueOpenChange,
   onSelectSong,
   outputLatencyMs = 0,
   recordingActive = false,
@@ -59,30 +71,17 @@ export function PlayerBar({
   onRestart(): void
   onCycleLoop(): void
   onPractice(): void
-  songs?: SongSummary[]
-  onSelectSong?(songId: string): void
-}): React.JSX.Element {
+} & QueueProps): React.JSX.Element {
   const song = usePlayerStore((state) => state.song)
   const practice = usePlayerStore((state) => state.practice)
   const currentMs = usePlayerStore((state) => Math.floor(state.currentMs / 100) * 100)
   const playing = usePlayerStore((state) => state.playing)
   const patchPractice = usePlayerStore((state) => state.patchPractice)
-  const [queueOpen, setQueueOpen] = useState(false)
-  const queuePanel = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!queueOpen) return
-    const close = (event: PointerEvent): void => {
-      if (!queuePanel.current?.contains(event.target as Node)) setQueueOpen(false)
-    }
-    document.addEventListener('pointerdown', close)
-    return () => document.removeEventListener('pointerdown', close)
-  }, [queueOpen])
 
   if (!song || !practice) {
     return <footer className="player-bar is-empty">
       <div className="player-empty-mark"><ListMusic size={19} /></div>
-      <div><b>选择一首歌曲开始练习</b><span>基础六轨完成即可练习，吉他三轨会在后台继续生成</span></div>
+      <div><b>选择一首歌曲开始练习</b><span>导入歌曲或视频，分轨完成后即可练习</span></div>
     </footer>
   }
 
@@ -105,28 +104,133 @@ export function PlayerBar({
         {practiceMode && <button className={`eq-button ${practice.eq.enabled ? 'active' : ''}`} disabled={locked} aria-label="歌曲均衡器" aria-expanded={eqOpen} title="歌曲 EQ" onClick={onOpenEq}>EQ</button>}
         <VolumeControl key={`volume:${song.id}`} disabled={locked} label="总音量" value={practice.masterGainDb} onChange={masterGainDb => patchPractice({ masterGainDb })} />
         {practiceMode && song.videoUrl && <VideoWindowButton key={`video:${song.id}`} songId={song.id} src={song.videoUrl} title={song.title} currentMs={currentMs} playing={playing || recordingActive} playbackRate={practice.playbackRate} seekPositionMs={practice.positionMs} outputLatencyMs={outputLatencyMs} />}
-        <div className="practice-queue" ref={queuePanel}>
-          <button className={`queue-button ${queueOpen ? 'active' : ''}`} aria-label="练习歌曲列表" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}><ListMusic size={21} /></button>
-          {queueOpen && <div className="practice-queue-popover" role="dialog" aria-label="可练习列表">
-            <header><span>可练习列表</span><small>{songs?.filter((item) => item.status === 'ready').length ?? 0} 首</small></header>
-            <div className="practice-queue-list">
-              {(songs ?? []).map((item) => <button
-                key={item.id}
-                className={item.id === song.id ? 'active' : ''}
-                disabled={item.status !== 'ready'}
-                aria-current={item.id === song.id ? 'true' : undefined}
-                onClick={() => {
-                  if (item.id !== song.id) onSelectSong?.(item.id)
-                  setQueueOpen(false)
-                }}
-              ><span><b>{item.title}</b><small>{item.artist || '未知艺术家'}</small></span><em>{item.status === 'ready' ? formatTime(item.durationMs) : item.phase || '处理中'}</em></button>)}
-              {(songs?.length ?? 0) === 0 && <p>暂无可练习歌曲</p>}
-            </div>
-          </div>}
-        </div>
+        <PlaybackQueue key={song.id} currentId={song.id} locked={locked} songs={songs}
+          queueLoading={queueLoading} queueError={queueError} onQueueOpenChange={onQueueOpenChange} onSelectSong={onSelectSong} />
       </div>
     </div>
   </footer>
+}
+
+// The transport clock changes ten times per second. Keep it outside the queue.
+const PlaybackQueue = memo(function PlaybackQueue({
+  currentId, locked, onQueueOpenChange, onSelectSong, ...listProps
+}: QueueProps & { currentId: string; locked: boolean }) {
+  const [open, setOpen] = useState(false)
+  const panel = useRef<HTMLDivElement>(null)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const dialogId = useId()
+  const notify = useEffectEvent((value: boolean) => onQueueOpenChange?.(value))
+  useEffect(() => {
+    if (!open) return
+    if (locked) { setOpen(false); return }
+    notify(true)
+    const outside = (event: Event): void => {
+      if (!panel.current?.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('focusin', outside)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('focusin', outside)
+      notify(false)
+    }
+  }, [open, locked])
+  const close = (): void => { setOpen(false); toggle.current?.focus() }
+  return <div className="practice-queue" ref={panel} onKeyDown={event => {
+    if (open && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+      event.preventDefault(); event.stopPropagation(); close()
+    }
+  }}>
+    <button ref={toggle} className={`queue-button ${open ? 'active' : ''}`} disabled={locked} aria-label="练习歌曲列表"
+      aria-expanded={open} aria-haspopup="dialog" aria-controls={open ? dialogId : undefined} onClick={() => setOpen(value => !value)}>
+      <ListMusic size={21} />
+    </button>
+    {open && !locked && <QueueList {...listProps} dialogId={dialogId} currentId={currentId} onSelectSong={id => {
+      close()
+      if (id !== currentId) onSelectSong?.(id)
+    }} />}
+  </div>
+})
+
+const QUEUE_ROW_HEIGHT = 52
+const QUEUE_WINDOW = 18
+
+function QueueList({ songs = [], queueLoading, queueError, onSelectSong, dialogId, currentId }:
+  QueueProps & { dialogId: string; currentId: string }) {
+  const [query, setQuery] = useState('')
+  const [firstRow, setFirstRow] = useState(0)
+  const list = useRef<HTMLDivElement>(null)
+  const search = useRef<HTMLInputElement>(null)
+  const pendingFocus = useRef<number | null>(null)
+  const matches = useMemo(() => {
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (!terms.length) return songs
+    return songs.filter(item => {
+      const text = `${item.title} ${item.artist ?? ''}`.toLowerCase()
+      return terms.every(term => text.includes(term))
+    })
+  }, [songs, query])
+  const ready = useMemo(() => matches.reduce((n, item) => n + Number(item.status === 'ready'), 0), [matches])
+  // Keep enough rows on either side of the viewport for smooth wheel and keyboard scrolling.
+  const start = clamp(firstRow - 5, 0, Math.max(0, matches.length - QUEUE_WINDOW))
+  const end = Math.min(matches.length, start + QUEUE_WINDOW)
+  const rowButton = (index: number) => list.current?.querySelector<HTMLButtonElement>(`button[data-index="${index}"]`)
+  useLayoutEffect(() => {
+    if (pendingFocus.current === null) return
+    rowButton(pendingFocus.current)?.focus()
+    pendingFocus.current = null
+  }, [start])
+  const move = (index: number, step: number): void => {
+    while (matches[index] && matches[index]!.status !== 'ready') index += step
+    if (index < 0) { search.current?.focus(); return }
+    if (!matches[index]) return
+    const button = rowButton(index)
+    if (button) { button.focus(); return }
+    pendingFocus.current = index
+    setFirstRow(index)
+    if (list.current) list.current.scrollTop = index * QUEUE_ROW_HEIGHT
+  }
+  const empty = queueError || (queueLoading ? '正在读取歌曲…' : query.trim() ? '没有匹配的歌曲，试试其他歌名或歌手' : '暂无可练习歌曲')
+  return <div className="practice-queue-popover" id={dialogId} role="dialog" aria-label="可练习列表"
+    onKeyDown={event => {
+      if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
+      const target = event.target as HTMLElement
+      const index = target === search.current ? -1 : Number(target.dataset.index)
+      if (event.key === 'ArrowDown') { event.preventDefault(); move(index + 1, 1) }
+      if (event.key === 'ArrowUp') { event.preventDefault(); move(index < 0 ? matches.length - 1 : index - 1, -1) }
+      if (index >= 0 && event.key === 'Home') { event.preventDefault(); move(0, 1) }
+      if (index >= 0 && event.key === 'End') { event.preventDefault(); move(matches.length - 1, -1) }
+      if (index < 0 && event.key === 'Enter' && query.trim()) {
+        const match = matches.find(item => item.status === 'ready')
+        if (match) { event.preventDefault(); onSelectSong?.(match.id) }
+      }
+    }}>
+    <header><span>可练习列表</span><small aria-live="polite">{!queueLoading && !queueError && `${ready} 首可练习 · 共 ${matches.length} 首`}</small></header>
+    <label className="queue-search"><Search size={15} aria-hidden="true" />
+      <input ref={search} type="search" autoFocus aria-label="搜索歌名或歌手" placeholder="搜索歌名或歌手" value={query}
+        onChange={event => {
+          setQuery(event.target.value)
+          setFirstRow(0)
+          if (list.current) list.current.scrollTop = 0
+        }} />
+    </label>
+    <div className="practice-queue-list" ref={list} aria-busy={queueLoading}
+      onScroll={event => setFirstRow(Math.floor(event.currentTarget.scrollTop / QUEUE_ROW_HEIGHT))}>
+      {!matches.length ? <p role={queueError ? 'alert' : 'status'}>{empty}</p> : <>
+        {queueError && <p role="alert">{queueError}</p>}
+        <div aria-hidden="true" style={{ height: start * QUEUE_ROW_HEIGHT }} />
+        {matches.slice(start, end).map((item, offset) => {
+          const state = item.status === 'ready' ? formatTime(item.durationMs) : item.phase || statusLabel(item.status)
+          return <button key={item.id} data-index={start + offset} style={{ height: QUEUE_ROW_HEIGHT }}
+            className={item.id === currentId ? 'active' : ''} disabled={item.status !== 'ready'}
+            aria-current={item.id === currentId ? 'true' : undefined} onClick={() => onSelectSong?.(item.id)}>
+            <span><b>{item.title}</b><small>{item.artist || '未知艺术家'}</small></span><em title={state}>{state}</em>
+          </button>
+        })}
+        <div aria-hidden="true" style={{ height: (matches.length - end) * QUEUE_ROW_HEIGHT }} />
+      </>}
+    </div>
+  </div>
 }
 
 function PracticeFooterControls({

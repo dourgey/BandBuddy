@@ -26,6 +26,35 @@ describe('library dialogs', () => {
     vi.restoreAllMocks()
   })
 
+  it('offers compatible six only on supported installs and submits the selected four-track mode', async () => {
+    const props = { onOpenChange: vi.fn(), onImported: vi.fn(), onOpenDuplicate: vi.fn(), onNeedsRuntime: vi.fn() }
+    const { rerender } = render(<ImportDialog open {...props} />)
+    expect(screen.queryByText('兼容六轨')).toBeNull()
+    rerender(<ImportDialog open nativeSix {...props} />)
+    expect(screen.getByText('标准六轨').getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(screen.getByText('兼容六轨'))
+    expect(screen.getByText(/无需 Python/)).toBeTruthy()
+    fireEvent.click(screen.getByText('高质量四轨'))
+    const submit = vi.spyOn(window.bandbuddy.library, 'importSource')
+    vi.spyOn(window.bandbuddy.library, 'chooseSource').mockResolvedValue({ path: 'test.wav', name: 'test.wav', inferredTitle: 'test' })
+    fireEvent.click(screen.getByText('选择音频或视频文件'))
+    await screen.findByText('test.wav')
+    fireEvent.click(screen.getByText('导入并处理'))
+    await waitFor(() => expect(submit).toHaveBeenCalledWith(expect.objectContaining({ separationMode: 'subroformer' })))
+  })
+
+  it('creates a new version only after choosing a separation mode', () => {
+    const onReseparate = vi.fn()
+    render(<SongActionsDialog open nativeSix song={{ ...fixtureSongs[0]!, status: 'ready' }}
+      onOpenChange={vi.fn()} onOpen={vi.fn()} onReveal={vi.fn()} onDelete={vi.fn()}
+      onImportLyrics={vi.fn()} onEditMetadata={vi.fn()} onReseparate={onReseparate} />)
+    fireEvent.click(screen.getByText('重新分轨'))
+    fireEvent.click(screen.getByText('兼容六轨'))
+    expect(onReseparate).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('生成兼容六轨'))
+    expect(onReseparate).toHaveBeenCalledWith('onnx')
+  })
+
   it('starts each import session with fresh metadata', async () => {
     const choices = [
       { path: 'C:/Music/歌曲 A.mp3', name: '歌曲 A.mp3', inferredTitle: '歌曲 A' },
@@ -95,7 +124,7 @@ describe('library dialogs', () => {
     fireEvent.click(screen.getByRole('button', { name: '补静音并导入' }))
     await waitFor(() => expect(onImported).toHaveBeenCalledWith('new-song'))
     expect(imported).toHaveBeenLastCalledWith(expect.objectContaining({ files: [
-      expect.objectContaining({ name: '钢琴' }), expect.objectContaining({ name: '我的节奏吉他' })
+      expect.objectContaining({ name: '钢琴', type: 'piano' }), expect.objectContaining({ name: '我的节奏吉他', type: 'guitar' })
     ], padMismatched: true }))
     expect(onNeedsRuntime).not.toHaveBeenCalled()
   })

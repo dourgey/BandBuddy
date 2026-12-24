@@ -46,6 +46,17 @@ it('cancels during local verification without opening a network connection', asy
   expect(download).not.toHaveBeenCalled()
 })
 
+it('uses the original S′ v2 LFS artifact as the final fallback and reports its actual source', async () => {
+  const checkpoint = realtimeWeights['sprime-v2']
+  expect(checkpoint.urls.at(-1)).toBe('https://github.com/open-string/Separatit/raw/4c7eb67d75196f39414077865f549011c85a135c/models/sprime_v2_f16.gguf')
+  expect(checkpoint.sha256).toBe('ab8ad67d615a227551bb202962c43492ee6d13bfdc5bd74a96668c53a79e4638')
+  download.mockImplementationOnce(async (_, __, ___, ____, progress) => {
+    progress({ received: checkpoint.size / 2, source: 'github.com', attempt: 1 })
+  })
+  await prepare()
+  expect(status).toHaveBeenLastCalledWith(expect.stringMatching(/GitHub.*50%/))
+})
+
 it.each([
   ['net::ERR_CONNECTION_RESET', /S′ v2 权重下载失败.*ERR_CONNECTION_RESET.*导入本地 GGUF/],
   ['ARTIFACT_HASH_MISMATCH', /权重校验失败/],

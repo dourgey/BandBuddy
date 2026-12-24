@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App.js'
 import './styles.css'
 import './theme.css'
+import './pages/library.css'
+import './pages/records.css'
 
 if (import.meta.env.DEV && new URLSearchParams(location.search).has('fixtures') && new URLSearchParams(location.search).has('perf')) {
   void import('./performance-diagnostics.js').then(module => module.observeFixtureInteractions())

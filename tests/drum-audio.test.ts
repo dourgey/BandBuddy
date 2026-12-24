@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../src/renderer/src/audio-engine.js', () => ({ setAudioContextOutputDevice: vi.fn(async () => {}) }))
 import { DrumAudio } from '../src/renderer/src/sample-drums/drum-audio.js'
+import { claimAudioSession, getAudioSession, releaseAudioSession } from '../src/renderer/src/audio-session.js'
 import { presetDraft, type DrumSample } from '../src/renderer/src/sample-drums/drum-patterns.js'
 import { setAudioContextOutputDevice } from '../src/renderer/src/audio-engine.js'
 
@@ -36,6 +37,26 @@ beforeEach(() => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 describe('sample audio scheduling and lifecycle', () => {
+  it('keeps the song playing when a local sample is missing or a later play command won', async () => {
+    const audio = new DrumAudio()
+    const pause = vi.fn()
+    const id = claimAudioSession('practice', '正在跟练', pause)
+    try {
+      vi.mocked(fetch).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      await expect(audio.play(presetDraft, [sample(38)], 'http://local/', vi.fn())).rejects.toThrow('节拍器')
+      expect(getAudioSession()?.id).toBe(id)
+      expect(pause).not.toHaveBeenCalled()
+      const pending = audio.play(presetDraft, [sample(38)], 'http://local/', vi.fn())
+      claimAudioSession('practice', '下一首', pause)
+      expect(await pending).toBe(false)
+      expect(getAudioSession()?.label).toBe('下一首')
+      expect(sources).toHaveLength(0)
+    } finally {
+      audio.destroy()
+      releaseAudioSession('practice')
+    }
+  })
+
   it('schedules exact beat times over loop boundaries and resumes at the requested step', async () => {
     const audio = new DrumAudio()
     const draft = presetDraft()

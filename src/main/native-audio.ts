@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, rename, rm, stat, utimes } from 'node:fs/promises'
 import path from 'node:path'
-import { dbToGain, type PracticeState, type SongDetail } from '@shared/domain.js'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import { dbToGain, type PracticeState, type RecordingTrackState, type SongDetail } from '@shared/domain.js'
 import { practiceMix } from '@shared/practice-mix.js'
 import type { NativeAudioState } from '@shared/native-audio.js'
 import { activeLoopRange } from '@shared/playback.js'
@@ -26,6 +27,8 @@ export class NativeAudioService {
   private sampleRate = 48000
   private serial: Promise<unknown> = Promise.resolve()
   private pendingUpdate: { practice: PracticeState; promise: Promise<void> } | null = null
+  private pendingRecordingMix: Promise<void> | null = null
+  private switchingSong: Promise<void> | null = null
   private lastState: NativeAudioState | null = null
   private preparation: AbortController | null = null
   private preparingSources = false
@@ -46,12 +49,14 @@ export class NativeAudioService {
   }
   enabled(): boolean { return this.database.getSettings().recordingAudio.desktopEngine === 'native' }
   releaseRecording(takeId: string): Promise<void> {
+    if (this.song?.recordingTracks.some(track => track.activeTakeId === takeId)) this.pendingRecordingMix = null
     this.preparation?.abort()
     return this.enqueue(async () => {
       if (!this.song?.recordingTracks.some(track => track.activeTakeId === takeId)) return
       if (this.practice && this.lastState) this.practice = { ...this.practice, positionMs: this.lastState.positionMs }
       if (this.host.hasActiveTimeline()) await this.host.timeline({ action: 'unload' })
       this.host.clearTimeline()
+      this.pinned.clear()
       await Promise.allSettled([...this.recordingNodes.values()].map(node => node.source.dispose()))
       this.recordingNodes.clear(); this.releaseRetired(); this.loadedSourcesKey = ''
     })
@@ -71,16 +76,52 @@ export class NativeAudioService {
     const next = this.serial.catch(() => undefined).then(action); this.serial = next; return next
   }
   load(songId: string, practice: PracticeState): Promise<void> {
+    this.pendingRecordingMix = null
     this.preparation?.abort()
-    return this.enqueue(async () => {
+    const loading = this.enqueue(async () => {
       const song = this.database.getSong(songId); if (!song) throw new Error('SONG_NOT_FOUND')
-      this.song = song; this.practice = practice; await this.loadNow()
+      const previousSong = this.song, previousPractice = this.practice
+      this.song = song
+      this.practice = practice
+      try { await this.loadNow() }
+      catch (error) {
+        // A failed preparation leaves the previous graph active on the host.
+        this.song = previousSong
+        this.practice = previousPractice
+        throw error
+      }
+    }).finally(() => { if (this.switchingSong === loading) this.switchingSong = null })
+    this.switchingSong = loading
+    return loading
+  }
+  /** The write already returned the committed fader state. Keep the active
+   * sources intact and send one gain vector for a burst of mixer changes. */
+  updateRecordingMix({ songId, id, activeTakeId, gainDb, muted, solo }: RecordingTrackState): Promise<void> {
+    const song = this.song
+    if (!song || song.id !== songId || this.practice?.songId !== songId || this.switchingSong) return Promise.resolve()
+    const track = song.recordingTracks.find(candidate => candidate.id === id)
+    if (!track || track.activeTakeId !== activeTakeId ||
+      (track.gainDb === gainDb && track.muted === muted && track.solo === solo)) return Promise.resolve()
+    this.song = { ...song, recordingTracks: song.recordingTracks.map(current =>
+      current === track ? { ...current, gainDb, muted, solo } : current) }
+    if (!activeTakeId || !this.host.hasActiveTimeline()) return Promise.resolve()
+    if (this.pendingRecordingMix) return this.pendingRecordingMix
+    const pending = nextTurn().then(async () => {
+      if (this.pendingRecordingMix !== pending) return
+      this.pendingRecordingMix = null
+      if (this.song?.id !== songId || this.practice?.songId !== songId || !this.host.hasActiveTimeline()) return
+      await this.host.timeline({ action: 'update', state: { tracks: this.controls().tracks } })
     })
+    this.pendingRecordingMix = pending
+    return pending
   }
   refresh(songId: string): Promise<void> {
+    // While loadNow prepares the next song the host may still own the previous one.
+    if (this.switchingSong) return this.switchingSong.then(() => this.refresh(songId))
     if (this.song?.id !== songId) return Promise.resolve()
     const song = this.database.getSong(songId)
     if (!song) return Promise.resolve()
+    this.pendingRecordingMix = null
     this.song = song
     const key = this.sourceKey(song)
     // Pure mixer changes must not queue behind rendering, hashing or decoding.
@@ -94,7 +135,10 @@ export class NativeAudioService {
       if (this.sourceKey(this.song) !== key) return
       await mix
       if (this.host.activeSampleRate() && this.host.isTestSession()) await this.loadNow(true)
-      else if (!this.host.activeSampleRate()) this.host.clearTimeline()
+      else if (!this.host.activeSampleRate()) {
+        this.host.clearTimeline()
+        this.pinned.clear()
+      }
     }).finally(() => { if (this.sourceRefresh === pending) this.sourceRefresh = null })
     this.sourceRefresh = pending
     return pending.promise
@@ -171,17 +215,20 @@ export class NativeAudioService {
       if (!this.song || this.sourceKey(this.song) !== sourceKey) return
       if (!this.host.activeSampleRate()) await this.host.startTest({ outputOnly: true, backend: settings.backend === 'auto' ? process.platform === 'darwin' ? 'coreaudio' : 'wasapi-shared' : settings.backend, outputDeviceId: settings.outputDeviceId, sampleRate: this.sampleRate, bufferFrames: settings.bufferFrames })
       if (!this.song || this.sourceKey(this.song) !== sourceKey) return
-      const gains = practiceMix(this.song, this.practice).gains
-      const finalTracks = [...tracks, ...recordingTracks].map(track => ({ ...track, gain: gains.get(track.id) ?? 0 }))
       const attached = attach && this.host.hasActiveTimeline()
       abort.signal.throwIfAborted()
       if (replaceRate) {
         // Keep the old timeline audible until the replacement is decoded.
+        // Once the swap begins, queue subsequent rate edits behind it.
+        this.replacingRate = false
         const paused = await this.host.timeline({ action: 'pause' })
+        abort.signal.throwIfAborted()
         this.practice = { ...this.practice, positionMs: paused?.positionMs ?? this.lastState?.positionMs ?? practice.positionMs }
       }
-      const state = attached ? await this.host.timeline({ action: 'attach', replace: true, tracks: finalTracks, state: this.controls() })
-        : await this.host.timeline({ action: 'load', graph: { ...this.controls(), sampleRate: this.sampleRate, playbackRate: this.practice.playbackRate, positionMs: this.practice.positionMs, tracks: finalTracks } })
+      const { gains } = practiceMix(this.song, this.practice)
+      const finalTracks = [...tracks, ...recordingTracks].map(track => ({ ...track, gain: gains.get(track.id) ?? 0 }))
+      const state = attached ? await this.host.timeline({ action: 'attach', replace: true, tracks: finalTracks, state: this.controls(gains) })
+        : await this.host.timeline({ action: 'load', graph: { ...this.controls(gains), sampleRate: this.sampleRate, playbackRate: this.practice.playbackRate, positionMs: this.practice.positionMs, tracks: finalTracks } })
       if (attached) this.retiredFiles.push({ files: this.pinned, revision: state?.requestedSourceRevision ?? Infinity })
       this.pinned = new Set(tracks.map(track => track.path))
       this.loadedSourcesKey = sourceKey
@@ -193,9 +240,10 @@ export class NativeAudioService {
       this.releaseRetired(attached ? state?.sourceRevision ?? -1 : Infinity)
     } finally {
       if (!committed) await Promise.allSettled([...nextNodes].filter(([id, node]) => this.recordingNodes.get(id) !== node).map(([, node]) => node.source.dispose()))
+      this.preparingSources = false
+      if (this.preparation === abort) this.preparation = null
       // Serialize eviction with loads and never evict a graph still in use.
       await this.trimCache()
-      this.preparingSources = false; if (this.preparation === abort) this.preparation = null
     }
   }
   private async trimCache(clear = false): Promise<number> {
@@ -206,9 +254,8 @@ export class NativeAudioService {
   }
   cacheUsage(): Promise<number> { return playbackCacheUsage(path.join(this.paths.cacheRoot, 'native-playback')) }
   clearCache(): Promise<number> { return this.enqueue(() => this.trimCache(true)) }
-  private controls(): Record<string, unknown> {
+  private controls(gains = practiceMix(this.song!, this.practice!).gains): Record<string, unknown> {
     const p = this.practice!, loop = activeLoopRange(p)
-    const gains = practiceMix(this.song!, p).gains
     return {
       tracks: [...p.tracks.map(t => t.stemType), ...(this.song?.recordingTracks.map(t => t.id) ?? [])].map(id => ({ id, gain: gains.get(id) ?? 0 })),
       masterGain: dbToGain(p.masterGainDb),
@@ -222,21 +269,22 @@ export class NativeAudioService {
     }
   }
   update(practice: PracticeState): Promise<void> {
+    if (this.song && this.song.id !== practice.songId && !this.switchingSong) return Promise.resolve()
     void this.arsenal.refreshMonitorMix(practice).catch(() => undefined)
-    if (this.replacingRate && this.practice && (practice.playbackRate !== this.practice.playbackRate || practice.pitchSemitones !== this.practice.pitchSemitones)) {
+    if (!this.switchingSong && this.replacingRate && this.practice && (practice.playbackRate !== this.practice.playbackRate || practice.pitchSemitones !== this.practice.pitchSemitones)) {
       this.preparation?.abort(new Error('RENDER_SUPERSEDED'))
     }
-    if (this.preparingSources && !this.preparation?.signal.aborted && this.practice && practice.playbackRate === this.practice.playbackRate && practice.pitchSemitones === this.practice.pitchSemitones) {
+    if (!this.switchingSong && this.preparingSources && !this.preparation?.signal.aborted && this.practice && practice.playbackRate === this.practice.playbackRate && practice.pitchSemitones === this.practice.pitchSemitones) {
       // M/S, master and EQ remain live while the replacement source is built.
       this.practice = practice
       return this.host.hasActiveTimeline() ? this.host.timeline({ action: 'update', state: this.controls() }).then(() => undefined) : Promise.resolve()
     }
-    if (this.pendingUpdate) { this.pendingUpdate.practice = practice; return this.pendingUpdate.promise }
+    if (this.pendingUpdate?.practice.songId === practice.songId) { this.pendingUpdate.practice = practice; return this.pendingUpdate.promise }
     const pending = { practice, promise: Promise.resolve() }
     pending.promise = this.enqueue(async () => {
       if (this.pendingUpdate === pending) this.pendingUpdate = null
       const practice = pending.practice
-      if (!this.song || !this.practice) return
+      if (this.song?.id !== practice.songId || !this.practice) return
       const previous = this.controls(), old = this.practice
       const rebuild = practice.playbackRate !== this.practice.playbackRate || practice.pitchSemitones !== this.practice.pitchSemitones
       this.practice = practice
@@ -246,7 +294,7 @@ export class NativeAudioService {
         this.replacingRate = true
         try {
           await this.loadNow(false, true)
-          if (playing) await this.host.timeline({ action: 'play' })
+          if (playing && !this.switchingSong) await this.host.timeline({ action: 'play' })
         } catch (error) {
           this.practice = old
           if (this.pendingUpdate) return
@@ -266,7 +314,10 @@ export class NativeAudioService {
     return pending.promise
   }
   command(action: 'play' | 'pause' | 'seek' | 'unload', params: Record<string, unknown> = {}): Promise<void> {
-    if (action === 'unload') this.preparation?.abort()
+    if (action === 'unload') {
+      this.pendingRecordingMix = null
+      this.preparation?.abort()
+    }
     return this.enqueue(async () => {
       if (!this.song) return
       if (action === 'play' && this.host.activeSampleRate() && !this.host.isTestSession()) throw new Error('录音进行中，请使用录音播放控制')

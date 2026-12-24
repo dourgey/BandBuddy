@@ -50,4 +50,30 @@ describe('scheduler shutdown', () => {
     expect(next).toHaveBeenCalledTimes(1)
     expect(states.mock.calls.map(call => call[1])).toEqual(['interrupted'])
   })
+
+  it('keeps published jobs completed during late cancellation, retry and exit', async () => {
+    const job = { id: 'job', songId: 'song', status: 'queued', progress: 0, type: 'separate', payload: {} }
+    const database = {
+      nextQueuedJob: () => job.status === 'queued' ? job : null,
+      getJob: () => job,
+      setJobState: vi.fn(),
+      updateJobPayload: vi.fn(),
+      retryJob: vi.fn()
+    }
+    const runtime = { onChange: vi.fn(), ensureDetected: vi.fn(), getInfo: () => ({ status: 'ready' }) }
+    const scheduler = new JobScheduler({} as never, database as never, runtime as never, {} as never,
+      { error: vi.fn() } as never, vi.fn(), vi.fn())
+    vi.spyOn(scheduler as unknown as { runJob(job: unknown, signal: AbortSignal): Promise<void> }, 'runJob').mockImplementation(async (_job, signal) => {
+      job.status = 'completed'
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    scheduler.kick()
+    await vi.waitFor(() => expect(job.status).toBe('completed'))
+    await scheduler.cancel(job.id)
+    scheduler.retry(job.id, true)
+    await scheduler.shutdown()
+    expect(database.setJobState).not.toHaveBeenCalled()
+    expect(database.updateJobPayload).not.toHaveBeenCalled()
+    expect(database.retryJob).not.toHaveBeenCalled()
+  })
 })

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./build/icon.png" width="112" alt="BandBuddy 图标">
   <h1>BandBuddy</h1>
-  <p><strong>分轨练歌、系统学习、调音色与录音，一起留在本机。</strong></p>
+  <p><strong>分轨练歌、排练、调音色与录音，一起留在本机。</strong></p>
   <p>面向乐手的本地优先桌面练琴工作台 · Local-first practice workstation for musicians.</p>
   <p>
     <a href="https://github.com/dourgey/BandBuddy/releases/latest"><img src="https://img.shields.io/github/v/release/dourgey/BandBuddy?display_name=tag&sort=semver" alt="Latest release"></a>
@@ -14,9 +14,15 @@
 
 BandBuddy 的核心不是“把人声去掉”，而是让一首歌真正变得**可练**：听清目标声部、放慢困难小节、循环到肌肉记住、跟着准确节拍进入，再在下一次打开时从原来的位置继续。
 
-> [项目主页](https://bandbuddy.cn/) · [Wiki 说明书](https://bandbuddy.cn/wiki.html) · [下载已发布版本](https://github.com/dourgey/BandBuddy/releases/latest) · [隐私说明](https://bandbuddy.cn/privacy.html) · 当前源码版本 `3.1.0` · Windows x64 / macOS Apple Silicon
+> [项目主页](https://bandbuddy.cn/) · [Wiki 说明书](https://bandbuddy.cn/wiki.html) · [下载 4.0.0 Windows x64](https://github.com/dourgey/BandBuddy/releases/tag/v4.0.0) · [下载 macOS 3.0.1](https://github.com/dourgey/BandBuddy/releases/tag/macos-v3.0.1) · [隐私说明](https://bandbuddy.cn/privacy.html) · 当前源码版本 `4.0.0`
 
-本文对应当前源码；GitHub Release 的版本与安装文件以发布页为准。主要入口包括曲库与练习室、排练、练功房和军火库。
+本文对应当前源码；GitHub Release 的版本与安装文件以发布页为准。主要入口包括曲库、练习室、排练房、军火库和实时分轨。
+
+### 4.0.0 · Windows x64
+
+导入歌曲可选标准六轨或高质量四轨。想跟着电脑上正在播放的音乐练习，可用 [Stream 实时分轨](docs/REALTIME_SEPARATION.md) 直接调节人声、鼓、贝斯和其他乐器。军火库支持 NAM2 和 VST3，录音轨也能使用效果器。
+
+GitHub 发布包包含原生引擎，不包含模型权重。按需下载的组件在首次使用时需要网络。未配置本地 ONNX 权重时会隐藏「兼容六轨」。[查看安装与使用说明](docs/release-notes/v4.0.0.md)
 
 ## 从听歌到练琴
 
@@ -68,16 +74,6 @@ BandBuddy 把一次有效练习整理成一条很短的路径：**选歌 → 分
 - 监听开启时，练习伴奏可以与输入共用原生立体声输出。设备面板显示真实输入/输出电平、驱动与 DSP 报告延迟、处理负载和中断次数。
 
 操作与验证范围见[军火库工作台验收记录](./docs/qa/arsenal-workstation-2026-10-05.md)。原生练习室预览、本机 VST3 / Audio Unit 插件与录音保护的使用入口和验收边界见[原生音频与本机效果插件](./docs/audio-engine-upgrade.md)；NAM A2 的参考插件对照见[NAM A2 数值对照](./docs/nam2-plugin-parity.md)。
-
-### 练功房：从知识到专项练习
-
-- 按“体系卡片 → 路线图 → 知识正文”学习，教材、图解和谱例随应用打包，可离线阅读。
-- 覆盖十个知识体系，提供电吉他、原声吉他、贝斯、尤克里里、鼓、钢琴与键盘的乐器情境；文章包含学习目标、步骤、例子、常见问题和自检。
-- 合成器体系包含 9 个阶段、36 课，涵盖减法、FM、波表、加法、采样、颗粒与模块化等内容，操作实验供读者在自己的软硬件合成器中完成。
-- 专项练习与合奏练习使用统一 MusicXML 阅读器呈现五线谱、TAB、打击乐谱和钢琴大谱表，并支持播放高亮与谱面内部滚动。
-- 指板实验室用于探索音阶与和弦；工具箱提供节拍器、调音器、鼓机、和弦查询、五度圈与持续参考音。
-
-教材目录与维护方法见[练功房教材说明](./resources/learning/README.md)。
 
 ### 听清每一个声部
 
@@ -214,13 +210,14 @@ BandBuddy 把一次有效练习整理成一条很短的路径：**选歌 → 分
 
 - `BandBuddy-<版本>-x64.exe`：安装版，可选择安装位置并创建桌面/开始菜单快捷方式。
 - `BandBuddy-<版本>-x64-portable.exe`：便携版，无需运行安装向导。
+- `BandBuddy-<版本>-x64.zip`：解压到独立目录，运行其中的 `BandBuddy.exe`。日常使用推荐此版，启动时无需反复解压。
 - `SHA256SUMS.txt`：用于校验下载文件完整性。
 
 开源 CI 在没有 Authenticode 证书时会发布**未签名**构建，Windows SmartScreen 可能显示“未知发布者”。Release 说明会标明该版本是否已签名；如果你不接受未签名程序，可从源码构建，或等待 Microsoft Store / 已签名版本。
 
 ## 安装 macOS 版
 
-[Releases](https://github.com/dourgey/BandBuddy/releases/latest) 提供 Apple Silicon 原生 `DMG` 和 `ZIP`：
+[macOS 3.0.1 发布页](https://github.com/dourgey/BandBuddy/releases/tag/macos-v3.0.1) 提供 Apple Silicon 原生 `DMG` 和 `ZIP`：
 
 - `BandBuddy-<版本>-macos-arm64.dmg` / `.zip`：Apple Silicon Mac。
 
@@ -235,7 +232,6 @@ git clone https://github.com/dourgey/BandBuddy.git
 cd BandBuddy
 pnpm install
 pnpm tools:fetch
-pnpm prepare:drums
 pnpm native:audio
 pnpm test
 pnpm dev
@@ -243,7 +239,7 @@ pnpm dev
 
 `pnpm dev` 会先构建原生音频宿主；Windows 下还会构建系统辅助程序并准备经过签名验证的微软运行库安装器，因此首次构建需要联网。
 
-`pnpm tools:fetch` 会下载并逐文件校验固定版本的 uv 与 FFmpeg。鼓机的 34 个 FLAC 音色不存入 Git：先将原始 `MODO-DRUM-STUDIO-One-Shots` 音源包解压至下载目录，再运行 `pnpm prepare:drums`；其他位置可用 `pnpm prepare:drums /path/to/MODO-DRUM-STUDIO-One-Shots` 指定。准备过程逐项验证源文件 SHA-256 和无损压缩前后的 PCM，并更新本机 FLAC 清单。`pnpm verify:drums` 可独立检查结果，缺少音源包时构建会明确停止。
+`pnpm tools:fetch` 会下载并逐文件校验固定版本的 uv 与 FFmpeg。
 
 `pnpm native:audio` 编译并测试当前平台的原生音频宿主，也让 `pnpm test` 能运行原生效果器测试。修改 `native/effects` 后，还需在已激活 Emscripten 的终端运行 `pnpm build:effects:wasm` 更新仓库中的 WASM 工件；`pnpm test:whitebox` 比较原生与 WASM 输出及离线导出的一致性。
 
@@ -261,7 +257,6 @@ npm install --global pnpm@11.9.0 --registry=https://registry.npmmirror.com
 
 pnpm install:cn
 pnpm tools:fetch:cn
-pnpm prepare:drums
 pnpm native:audio
 pnpm test
 pnpm dev:cn
@@ -322,11 +317,11 @@ Intel 分轨依赖目前尚未完成原生发布验收，不能仅根据构建�
 | --- | --- |
 | `src/main` | Electron 主进程、SQLite、任务队列、导入/导出与安全边界 |
 | `src/preload` | 经过约束的 renderer ↔ main IPC 桥 |
-| `src/renderer` | React 曲库、练习室、练功房、军火库与播放器 |
+| `src/renderer` | React 曲库、练习室、排练房、军火库与实时分轨 |
 | `native/audio-host` | RtAudio / PortAudio 原生录音宿主与设备时钟协议 |
 | `native/effects` | 原生效果处理、NAM / IR 与模块化音色链 |
 | `native/system-helper` | Windows 系统依赖检测、签名验证与授权安装辅助程序 |
-| `resources/learning` | 离线教材、MusicXML 谱例与 SVG 图解 |
+| `resources/learning` | 保留的教材源码，当前桌面版不打包 |
 | `resources/runtime-catalog` | 各平台 Python 与完整 wheel 依赖清单 |
 | `python/worker` | HTDemucs 六轨与吉他三轨两阶段工作进程、固定 ModelScope 权重清单及断点下载协议 |
 | `python/msr_mvp` | 模型/轨数无关的 MSS → MSR 实验管线与适配器 |
@@ -361,8 +356,3 @@ BandBuddy 源码使用 [Apache License 2.0](./LICENSE)。分轨运行时使用 D
   <img src="./docs/images/wechat-pay.jpg" alt="微信收款码" width="280">
   <img src="./docs/images/alipay-pay.jpg" alt="支付宝收款码" width="280">
 </p>
-
-
-### 藏经阁：歌曲转 MIDI 谱
-
-桌面版新增“藏经阁”：整曲或指定分离轨本地转为多轨 MIDI，支持钢琴卷帘、五线谱、吉他/贝斯 TAB、分轨试听与 AB 练习，以及 MIDI / MusicXML 导出。首次使用需准备独立运行组件并获得 Muscriptor 模型授权；权重为 CC BY-NC 4.0，仅限许可允许的非商业用途。完整说明与验证方法见 [藏经阁文档](docs/SCORES.md)。

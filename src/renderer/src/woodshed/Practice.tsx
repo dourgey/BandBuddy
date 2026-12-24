@@ -1,4 +1,5 @@
 import { NotationBody } from './NotationBody.js'
+import { usePracticeFrames } from './activity.js'
 import { EnsemblePractice } from './EnsemblePractice.js'
 import { ENSEMBLE_INSTRUMENTS, ENSEMBLE_EXERCISES } from './ensemble-curriculum.js'
 import { WheelNumberInput } from '../components/WheelNumberInput.js'
@@ -66,7 +67,7 @@ export function PracticeDetail({ exercise, outputDeviceId, onError, view = exerc
   const [failure, setFailure] = useState('')
   const [engine, setEngine] = useState<MetronomeEngine | null>(null)
   const ticket = useRef(0)
-  const frameId = useRef(0)
+  const draw = usePracticeFrames(running)
   const scoreHost = useRef<HTMLDivElement>(null)
   const variant = exercise.variants[variantIndex]!
   const tuning = practiceTuning(exercise.instrument)
@@ -81,7 +82,7 @@ export function PracticeDetail({ exercise, outputDeviceId, onError, view = exerc
     setDisplay(idle)
     // start() routes output and reports any failure; no permission or device access until Start.
     void audio.setOutput(outputDeviceId)
-    return () => { ticket.current++; cancelAnimationFrame(frameId.current); audio.destroy() }
+    return () => { ticket.current++; audio.destroy() }
   }, [outputDeviceId])
 
   const clearHighlight = (): void => {
@@ -89,7 +90,7 @@ export function PracticeDetail({ exercise, outputDeviceId, onError, view = exerc
   }
   const stop = (): void => {
     ticket.current++
-    cancelAnimationFrame(frameId.current)
+    draw.current = null
     engine?.stop()
     setRunning(false)
     setBusy(false)
@@ -102,12 +103,14 @@ export function PracticeDetail({ exercise, outputDeviceId, onError, view = exerc
     setBusy(true)
     setFailure('')
     try {
-      const started = await engine.start({ ...DEFAULT_METRONOME, bpm, beats: beatsPerBar, denominator: 4, subdivision: 1, countIn: 0, speedStep: 0, silentBars: 0, volume: 0.6 })
+      const started = await engine.start({ ...DEFAULT_METRONOME, bpm, beats: beatsPerBar, denominator: 4, subdivision: 1, countIn: 0, speedStep: 0, silentBars: 0, volume: 0.6 }, stop)
       if (!started || token !== ticket.current) return
       setRunning(true)
       setDisplay(idle)
       let origin: number | null = null
-      const draw = (): void => {
+      let previous: PracticeDisplay = idle
+      let highlighted: Element | undefined
+      draw.current = (): void => {
         if (token !== ticket.current) return
         const pulse = engine.pulse()
         if (pulse) {
@@ -116,15 +119,19 @@ export function PracticeDetail({ exercise, outputDeviceId, onError, view = exerc
           const fraction = Math.max(0, Math.min(1 - Number.EPSILON, (now - pulse.time) / pulse.duration))
           const frame = practiceFrame(variant, pulse.index + fraction)
           const next = { ...frame, seconds: Math.max(0, Math.floor(now - origin)) }
-          setDisplay(old => old.event === next.event && old.pulse === next.pulse && old.bar === next.bar && old.seconds === next.seconds ? old : next)
-          clearHighlight()
-          if (frame.event) {
-            scoreHost.current?.querySelectorAll(`[data-event="${frame.event.id}"]`).forEach(element => element.classList.add('active'))
+          // A resize may replace the score SVG while a long note is still sounding.
+          if (previous.event !== next.event || (next.event && !highlighted?.isConnected)) {
+            clearHighlight()
+            const notes = next.event && scoreHost.current?.querySelectorAll(`[data-event="${next.event.id}"]`)
+            notes?.forEach(element => element.classList.add('active'))
+            highlighted = notes?.[0]
+          }
+          if (previous.event !== next.event || previous.pulse !== next.pulse || previous.bar !== next.bar || previous.seconds !== next.seconds) {
+            setDisplay(next)
+            previous = next
           }
         }
-        frameId.current = requestAnimationFrame(draw)
       }
-      draw()
     } catch (e) {
       if (token !== ticket.current) return
       stop()

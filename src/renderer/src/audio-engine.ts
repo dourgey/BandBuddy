@@ -1,5 +1,6 @@
 import { arsenalDestination, retainArsenalSink } from './arsenal/native-output.js'
-import { clearTrackLevels, publishTrackLevel } from './track-levels.js'
+import { clearTrackLevels, publishNativeTrackLevels, publishTrackLevel, trackLevelObserved } from './track-levels.js'
+import { watchAudioOutput } from './watch-audio-output.js'
 import { practiceMix, recordingPlaybackRate, recordingPreviewUrl } from '@shared/practice-mix.js'
 import { setRecordingPlayback } from './recording-playback-state.js'
 import { createMediaClock, followMediaClock, type MediaClock } from './media-clock.js'
@@ -20,6 +21,11 @@ import type { BandBuddyApi } from '@shared/bridge.js'
 import { activeLoopRange } from '@shared/playback.js'
 import { createDefaultSongEq } from '@shared/equalizer.js'
 import { EQ_FFT_SIZE, EqResponse, SongEqBus, type EqVisualData } from './song-equalizer.js'
+
+// Persist these with the song, but keep them off the audio IPC path during fader drags.
+function playbackState({ segments: _segments, savedLoops: _loops, mixBeforeShortcut: _snapshot, ...state }: PracticeState): PracticeState {
+  return state
+}
 
 const SIGNALSMITH_WORKLET_MODULE_URL = new URL(
   '../../../node_modules/signalsmith-stretch/SignalsmithStretch.mjs',
@@ -66,9 +72,33 @@ interface TrackAudio {
   splitter: ChannelSplitterNode | null
 }
 
+function waitForMediaReady(element: HTMLAudioElement, signal: AbortSignal, source: 'recording' | 'stem'): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const recording = source === 'recording'
+    const ready = (): void => finish()
+    const failed = (): void => finish(new Error(recording ? '录音回放加载失败，请重试' : 'STEM_PRELOAD_FAILED'))
+    const cancelled = (): void => finish(signal.reason)
+    const timer = window.setTimeout(() => finish(new Error(recording ? '录音回放准备超时，请重试' : 'STEM_PRELOAD_TIMEOUT')), recording ? 120_000 : 30_000)
+    const finish = (error?: unknown): void => {
+      clearTimeout(timer)
+      element.removeEventListener('canplay', ready)
+      element.removeEventListener('error', failed)
+      signal.removeEventListener('abort', cancelled)
+      error ? reject(error) : resolve()
+    }
+    if (signal.aborted) return cancelled()
+    if (element.readyState >= 3) return ready()
+    element.addEventListener('canplay', ready)
+    element.addEventListener('error', failed)
+    signal.addEventListener('abort', cancelled, { once: true })
+    element.load()
+  })
+}
+
 interface RecordingTrackAudio extends TrackAudio {
   take: RecordingTake
   sourceKey: string
+  unsupportedRate?: boolean
 }
 
 interface AudioContextSinkSelector {
@@ -149,14 +179,15 @@ export async function setAudioContextOutputDeviceOrDefault(
     await setAudioContextOutputDevice(context, deviceId)
     return deviceId
   } catch (error) {
-    if (!deviceId) throw error
+    // Permission, setup or driver failures must not unexpectedly send a
+    // private mix to speakers. Only a missing remembered sink can fall back.
+    if (!deviceId || (error as { name?: string } | null)?.name !== 'NotFoundError') throw error
     await setAudioContextOutputDevice(context, '')
     return ''
   }
 }
 
 export class MultiTrackAudioEngine {
-  private stemRevision = 0
   private loopListener?: () => void
   onLoop(callback: () => void): void { this.loopListener = callback }
   private native = false
@@ -165,6 +196,7 @@ export class MultiTrackAudioEngine {
   private nativeError = ''
   private nativeResponse: EqResponse | null = null
   private nativeEqSignature = ''
+  private nativeSampleRate = 48000
   private eqResponse: EqResponse | null = null
   private musicEq: SongEqBus | null = null
   private recordingEq: SongEqBus | null = null
@@ -172,11 +204,12 @@ export class MultiTrackAudioEngine {
   private eqSignature = ''
   private eqChannels = 0
   private spectrumActive = false
-  private lastNativePlaying = false
   private readonly spectrumPower = new Float32Array(EQ_FFT_SIZE / 2)
   private readonly spectrumDb = new Float32Array(EQ_FFT_SIZE / 2).fill(-100)
 
   constructor(private readonly options: { applySongEq?: boolean; nativeTransport?: boolean } = {}) {}
+
+  get usesNativeTransport(): boolean { return this.native }
 
   setEqVisualizationActive(active: boolean): void {
     this.spectrumActive = active
@@ -185,19 +218,13 @@ export class MultiTrackAudioEngine {
   }
 
   getEqVisualData(): EqVisualData | null {
-    if (this.native && this.nativeResponse) {
+    if (this.native) {
+      if (typeof OfflineAudioContext === 'undefined') return null
+      this.nativeResponse ??= new EqResponse(new OfflineAudioContext(2, 1, this.nativeSampleRate))
       const eq = this.practice?.eq ?? createDefaultSongEq(), signature = JSON.stringify(eq)
       if (signature !== this.nativeEqSignature) { this.nativeResponse.configure(eq); this.nativeEqSignature = signature }
-      if (this.spectrumActive && this.lastNativePlaying) {
-        for (let i = 0; i < this.spectrumDb.length; ++i) {
-          const base = -42 - (i / this.spectrumDb.length) * 18 + (Math.sin(i * 0.15) * 4)
-          const target = Math.max(-100, Math.min(0, base + (this.nativeResponse.responseDb[i] ?? 0) * 0.6))
-          this.spectrumDb[i] = this.spectrumDb[i]! * 0.7 + target * 0.3
-        }
-      } else {
-        this.spectrumDb.fill(-100)
-      }
-      return { frequencies: this.nativeResponse.frequencies, responseDb: this.nativeResponse.responseDb, spectrumDb: this.spectrumDb, sampleRate: 48000, compensationDb: this.nativeResponse.compensationDb }
+      // The host reports per-track peaks, but no measured spectrum.
+      return { frequencies: this.nativeResponse.frequencies, responseDb: this.nativeResponse.responseDb, spectrumDb: this.spectrumDb, sampleRate: this.nativeSampleRate, compensationDb: this.nativeResponse.compensationDb }
     }
     if (!this.context || !this.eqResponse) return null
     this.spectrumPower.fill(0)
@@ -258,6 +285,8 @@ export class MultiTrackAudioEngine {
     this.meters.set(id, { node, data: new Float32Array(1024) })
   }
   private tracks = new Map<StemType, TrackAudio>()
+  private failedStems = new WeakSet<HTMLAudioElement>()
+  private stemRefresh: AbortController | null = null
   private recordings = new Map<string, RecordingTrackAudio>()
   private mediaClocks = new WeakMap<HTMLAudioElement, MediaClock>()
   private resyncs = new Map<HTMLAudioElement, () => void>()
@@ -270,6 +299,10 @@ export class MultiTrackAudioEngine {
   private playbackGeneration = 0
   private loadGeneration = 0
   private outputTransition: Promise<void> = Promise.resolve()
+  private stopOutputWatch?: () => void
+  private disconnected = false
+  private outputListener?: (pairs: number, message?: string) => void
+  private fadingRecordings = new Map<RecordingTrackAudio, number>()
   private countInTimer: number | null = null
   private countInResolve: (() => void) | null = null
   private countInListener: ((remaining: number) => void) | null = null
@@ -281,17 +314,16 @@ export class MultiTrackAudioEngine {
   onTime(callback: (milliseconds: number) => void): void { this.timeListener = callback }
   onEnded(callback: () => void): void { this.endedListener = callback }
   onError(callback: (error: unknown) => void): void { this.errorListener = callback }
+  onOutputChanged(callback: (pairs: number, message?: string) => void): void { this.outputListener = callback }
   get outputLatencySeconds(): number {
     return this.pitchWetActive ? this.pitchLatencySeconds : 0
   }
   get availableOutputChannelPairs(): number {
-    return Math.max(1, Math.floor(this.routableOutputChannels / 2))
+    return this.native ? 1 : Math.max(1, Math.floor(this.routableOutputChannels / 2))
   }
 
   async load(song: SongDetail, outputDeviceId = '', latencyMode: AudioContextLatencyCategory = 'balanced'): Promise<void> {
     const generation = ++this.loadGeneration
-    this.latestRecordingSong = null
-    this.recordingRefresh = Promise.resolve()
     this.pause()
     this.destroyTracks()
     const previousNative = this.native
@@ -305,37 +337,43 @@ export class MultiTrackAudioEngine {
     if (generation !== this.loadGeneration) return
     this.native = useNative
     if (previousNative && !this.native) await native?.unload()
+    if (generation !== this.loadGeneration) return
     if (this.native && native) {
+      // The host still emits the previous timeline until the new one is ready.
+      await native.load(song.id, playbackState(song.practice))
+      if (generation !== this.loadGeneration) return
+      this.nativeEqSignature = ''
+      this.spectrumDb.fill(-100)
       let wraps = 0
       this.nativeUnsubscribe = native.onState(state => {
-        if (!this.native) return
-        this.lastNativePlaying = state.playing
+        if (!this.native || generation !== this.loadGeneration) return
+        if (state.sampleRate && this.nativeSampleRate !== state.sampleRate) {
+          this.nativeSampleRate = state.sampleRate
+          this.nativeResponse?.destroy()
+          this.nativeResponse = null
+          this.nativeEqSignature = ''
+        }
         if (state.wraps !== undefined) {
           if (state.playing && state.wraps > wraps) this.loopListener?.()
           wraps = state.wraps
         }
-        this.timeListener?.(state.positionMs); this.countInListener?.(state.countInRemaining)
+        this.timeListener?.(state.ended ? 0 : state.positionMs); this.countInListener?.(state.countInRemaining)
         if (state.error && state.error !== this.nativeError) this.errorListener?.(new Error(state.error))
         this.nativeError = state.error
         if (state.ended && !this.nativeEnded) this.endedListener?.()
         this.nativeEnded = state.ended
-        if (state.playing && this.practice && this.song) {
-          const levels = state.levels
-          for (const track of this.practice.tracks) publishTrackLevel(track.stemType, Math.min(1, levels?.[track.stemType] ?? 0))
-          for (const track of this.song.recordingTracks) publishTrackLevel(track.id, Math.min(1, levels?.[track.id] ?? 0))
-        } else {
-          clearTrackLevels()
-        }
+        if (state.playing && !state.countInRemaining) publishNativeTrackLevels(state.trackPeaks ?? state.levels)
+        else clearTrackLevels()
       })
-      if (typeof OfflineAudioContext !== 'undefined') { this.nativeResponse = new EqResponse(new OfflineAudioContext(2, 1, 48000)); this.nativeEqSignature = '' }
-      await native.load(song.id, song.practice)
       return
     }
     await this.ensureContext(latencyMode)
     if (generation !== this.loadGeneration) return
     // Serialize device changes; an older slow setSinkId must not win a later selection.
     this.outputTransition = this.outputTransition.catch(() => undefined).then(async () => {
-      if (generation === this.loadGeneration) await setAudioContextOutputDeviceOrDefault(this.context, outputDeviceId)
+      if (generation !== this.loadGeneration) return
+      const selected = await setAudioContextOutputDeviceOrDefault(this.context, outputDeviceId)
+      if (generation === this.loadGeneration) this.observeOutput(outputDeviceId, selected !== outputDeviceId)
     })
     await this.outputTransition
     if (generation !== this.loadGeneration) return
@@ -397,7 +435,7 @@ export class MultiTrackAudioEngine {
   /** Mixer metadata is synchronous and never waits for file/effect preparation. */
   updateRecordingMix(song: SongDetail): void {
     if (this.song?.id !== song.id) return
-    this.song = song
+    this.song = { ...this.song, recordingTracks: song.recordingTracks, recordingTakes: song.recordingTakes }
     for (const [id, recording] of this.recordings) {
       if (song.recordingTracks.some(t => t.id === id && t.activeTakeId)) continue
       this.disposeRecording(recording)
@@ -423,7 +461,11 @@ export class MultiTrackAudioEngine {
     for (const track of song.recordingTracks) {
       const key = this.recordingKey(song, track.id)
       if (!key) continue
-      if (this.recordings.get(track.id)?.sourceKey === key) { setRecordingPlayback(track.id, { phase: 'ready' }); continue }
+      const current = this.recordings.get(track.id)
+      if (current?.sourceKey === key) {
+        if (this.setRecordingRate(track.id, current)) setRecordingPlayback(track.id, { phase: 'ready' })
+        continue
+      }
       const existing = this.recordingLoads.get(track.id)
       if (existing?.key === key) { work.push(existing.promise); continue }
       const take = song.recordingTakes.find(t => t.id === track.activeTakeId)!
@@ -466,28 +508,15 @@ export class MultiTrackAudioEngine {
     element.src = url.href
     let prepared: RecordingTrackAudio | undefined
     try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = window.setTimeout(() => finish(new Error('录音回放准备超时，请重试')), 120_000)
-        const ready = (): void => finish()
-        const failed = (): void => finish(new Error('录音回放加载失败，请重试'))
-        const cancelled = (): void => finish(new Error('RECORDING_PRELOAD_CANCELLED'))
-        const finish = (error?: Error): void => {
-          clearTimeout(timer); element.removeEventListener('canplay', ready); element.removeEventListener('error', failed); signal.removeEventListener('abort', cancelled)
-          error ? reject(error) : resolve()
-        }
-        if (signal.aborted) { cancelled(); return }
-        if (element.readyState >= 3) { ready(); return }
-        element.addEventListener('canplay', ready); element.addEventListener('error', failed); signal.addEventListener('abort', cancelled, { once: true }); element.load()
-      })
+      await waitForMediaReady(element, signal, 'recording')
       if (signal.aborted || generation !== this.loadGeneration) return
       const anchor = this.anchor(), playbackGeneration = this.playbackGeneration
       element.currentTime = takePreviewTimeSeconds((anchor?.currentTime ?? this.practice!.positionMs / 1000) * 1000, take.playbackRate)
-      element.playbackRate = recordingPlaybackRate(take, this.practice!)
       const source = context.createMediaElementSource(element), gain = context.createGain()
       gain.channelCount = 2; gain.channelCountMode = 'explicit'; gain.channelInterpretation = 'speakers'
       gain.gain.value = 0; source.connect(gain).connect(this.recordingEq?.input ?? this.recordingBus!)
       prepared = { element, source, gain, splitter: null, take, sourceKey: key }
-      if (anchor && !anchor.paused) await element.play()
+      if (this.setRecordingRate(id, prepared) && anchor && !anchor.paused) await element.play()
       if (signal.aborted || generation !== this.loadGeneration) return
       if (playbackGeneration !== this.playbackGeneration || anchor?.paused) element.pause()
       const old = this.recordings.get(id)
@@ -498,10 +527,13 @@ export class MultiTrackAudioEngine {
         this.resyncs.get(old.element)?.()
         old.gain.gain.cancelScheduledValues(context.currentTime)
         old.gain.gain.setTargetAtTime(0, context.currentTime, .01)
-        window.setTimeout(() => this.disposeRecording(old), 50)
+        this.fadingRecordings.set(old, window.setTimeout(() => {
+          this.fadingRecordings.delete(old)
+          this.disposeRecording(old)
+        }, 50))
       }
       if (this.practice) this.applyPractice(this.practice, false, true)
-      setRecordingPlayback(id, { phase: 'ready' })
+      if (!this.recordings.get(id)?.unsupportedRate) setRecordingPlayback(id, { phase: 'ready' })
     } finally {
       if (this.recordings.get(id)?.element !== element) {
         if (prepared) this.disposeRecording(prepared)
@@ -516,62 +548,99 @@ export class MultiTrackAudioEngine {
     recording.source.disconnect(); recording.gain.disconnect(); recording.splitter?.disconnect()
   }
 
-  async updateStemSources(song: SongDetail): Promise<void> {
-    if (this.native) { if (this.song?.id !== song.id) return; await window.bandbuddy.nativeAudio!.refresh(song.id); this.song = song; return }
-    if (!this.song || this.song.id !== song.id) return
-    const revision = ++this.stemRevision, loading = this.loadGeneration
-    const previousStemByType = new Map(this.song.stems.map((stem) => [stem.type, stem]))
-    const stemByType = new Map(song.stems.map((stem) => [stem.type, stem]))
-    const generation = this.playbackGeneration
-    const prepared: Array<{ type: StemType; element: HTMLAudioElement }> = []
-    for (const type of STEM_ORDER) {
-      const stem = stemByType.get(type)
-      const track = this.tracks.get(type)
-      if (!stem || !track || previousStemByType.get(type)?.mediaUrl === stem.mediaUrl) continue
-      const element = new Audio()
-      element.preload = 'auto'
-      element.src = stem.mediaUrl
-      element.crossOrigin = 'anonymous'
-      prepared.push({ type, element })
-    }
+  private setRecordingRate(id: string, recording: RecordingTrackAudio): boolean {
+    if (!this.practice) return false
+    const { element, take } = recording
+    const rate = recordingPlaybackRate(take, this.practice)
     try {
-      await Promise.all(prepared.map(({ element }) => new Promise<void>((resolve, reject) => {
-        if (element.readyState >= 3) { resolve(); return }
-        const timer = window.setTimeout(() => finish(new Error('STEM_PRELOAD_TIMEOUT')), 30_000)
-        const ready = (): void => finish()
-        const failed = (): void => finish(new Error('STEM_PRELOAD_FAILED'))
-        const finish = (error?: Error): void => { clearTimeout(timer); element.removeEventListener('canplay', ready); element.removeEventListener('error', failed); error ? reject(error) : resolve() }
-        element.addEventListener('canplay', ready, { once: true }); element.addEventListener('error', failed, { once: true }); element.load()
-      })))
-      if (loading !== this.loadGeneration || revision !== this.stemRevision || this.song?.id !== song.id || !this.context) return
-      for (const [type, track] of this.tracks) {
-        if (!stemByType.has(type) && previousStemByType.has(type)) {
-          this.resyncs.get(track.element)?.()
-          track.element.pause()
-          track.element.removeAttribute('src')
-          track.element.load()
-        }
-      }
-      const anchor = this.anchor(), currentTime = anchor?.currentTime ?? (this.practice?.positionMs ?? 0) / 1000
-      const mediaPlaying = Boolean(anchor && !anchor.paused)
-      for (const { type, element } of prepared) {
-        const track = this.tracks.get(type)!
-        element.playbackRate = this.practice?.playbackRate ?? song.practice.playbackRate
-        element.preservesPitch = true
-        element.currentTime = currentTime
-        const source = this.context.createMediaElementSource(element)
-        source.connect(track.gain)
-        this.resyncs.get(track.element)?.()
-        track.element.pause(); track.source.disconnect()
-        track.element = element; track.source = source
-      }
-      if (mediaPlaying && generation === this.playbackGeneration) await Promise.all(prepared.map(({ element }) => element.play()))
-    } finally {
-      for (const { type, element } of prepared) if (this.tracks.get(type)?.element !== element) { element.pause(); element.removeAttribute('src'); element.load() }
+      if (element.playbackRate !== rate) element.playbackRate = rate
+    } catch {
+      // Two valid speeds can still produce a ratio the browser rejects.
+      element.pause()
+      if (!recording.unsupportedRate) setRecordingPlayback(id, { phase: 'failed', error: '当前速度超出录音回放范围，请调回接近录音时的速度' })
+      recording.unsupportedRate = true
+      return false
     }
-    if (loading !== this.loadGeneration || revision !== this.stemRevision || this.song?.id !== song.id) return
-    this.song = { ...song, practice: this.practice ?? song.practice }
-    if (this.practice) this.applyPractice(this.practice, false, true)
+    if (recording.unsupportedRate) {
+      recording.unsupportedRate = false
+      setRecordingPlayback(id, { phase: 'ready' })
+    }
+    return true
+  }
+
+  async updateStemSources(song: SongDetail): Promise<boolean> {
+    if (this.song?.id !== song.id) return false
+    this.stemRefresh?.abort()
+    const refresh = new AbortController()
+    this.stemRefresh = refresh
+    const prepared: Array<{ track: TrackAudio; element: HTMLAudioElement; source?: MediaElementAudioSourceNode }> = []
+    try {
+      if (this.native) {
+        await window.bandbuddy.nativeAudio!.refresh(song.id)
+        if (refresh.signal.aborted) return false
+        this.song = { ...this.song, stems: song.stems }
+        return true
+      }
+      const context = this.context
+      if (!context) return false
+      const previous = new Map(this.song.stems.map(stem => [stem.type, stem.mediaUrl]))
+      for (const stem of song.stems) {
+        const track = this.tracks.get(stem.type)
+        if (!track || previous.get(stem.type) === stem.mediaUrl) continue
+        const element = new Audio()
+        element.preload = 'auto'
+        element.crossOrigin = 'anonymous'
+        element.preservesPitch = true
+        element.src = stem.mediaUrl
+        prepared.push({ track, element })
+      }
+      await Promise.all(prepared.map(({ element }) => waitForMediaReady(element, refresh.signal, 'stem')))
+      if (refresh.signal.aborted) return false
+      // Stage silent, disconnected sources. Only swap once all replacements
+      // can play, using the transport state *after* the asynchronous preload.
+      const anchor = this.anchor()
+      for (const item of prepared) {
+        item.element.playbackRate = this.practice?.playbackRate ?? song.practice.playbackRate
+        item.element.currentTime = anchor?.currentTime ?? (this.practice?.positionMs ?? 0) / 1000
+        item.source = context.createMediaElementSource(item.element)
+      }
+      if (anchor && !anchor.paused) await Promise.all(prepared.map(({ element }) => element.play()))
+      if (refresh.signal.aborted) return false
+      const paused = anchor?.paused, position = anchor?.currentTime
+      for (const { track, element, source } of prepared) {
+        if (paused) element.pause()
+        if (position !== undefined && Math.abs(element.currentTime - position) > .01) element.currentTime = position
+        element.playbackRate = this.practice?.playbackRate ?? song.practice.playbackRate
+        source!.connect(track.gain)
+        this.resyncs.get(track.element)?.()
+        track.element.pause(); track.element.removeAttribute('src'); track.element.load()
+        track.source.disconnect()
+        track.element = element; track.source = source!
+      }
+      // An older separation version can omit previously prepared child stems.
+      // Keep the graph nodes available for later versions, release stale audio.
+      const current = new Set(song.stems.map(stem => stem.type))
+      for (const [type, track] of this.tracks) {
+        if (!previous.has(type) || current.has(type)) continue
+        this.resyncs.get(track.element)?.()
+        track.element.pause()
+        track.element.removeAttribute('src')
+        track.element.load()
+      }
+      this.song = { ...this.song, stems: song.stems }
+      if (this.practice) this.applyPractice(this.practice, false, true)
+      return true
+    } catch (error) {
+      if (refresh.signal.aborted) return false
+      throw error
+    } finally {
+      if (this.stemRefresh === refresh) this.stemRefresh = null
+      refresh.abort()
+      for (const { track, element, source } of prepared) if (track.element !== element) {
+        source?.disconnect()
+        element.pause(); element.removeAttribute('src'); element.load()
+      }
+    }
   }
 
   async play(countInBeats: 0 | 4 | 8 = 0, onCountIn?: (remaining: number) => void): Promise<boolean> {
@@ -587,10 +656,23 @@ export class MultiTrackAudioEngine {
       })
       if (loadGeneration !== this.loadGeneration || generation !== this.playbackGeneration) return false
     }
-    if (this.native) { this.nativeEnded = false; this.countInListener = onCountIn ?? null; await window.bandbuddy.nativeAudio!.play(countInBeats); return true }
+    if (this.native) {
+      if (!this.nativeUnsubscribe) return false
+      const native = window.bandbuddy.nativeAudio!
+      // Older hosts keep the decoder at EOF until explicitly rewound.
+      if (this.nativeEnded) await native.seek(0)
+      if (generation !== this.playbackGeneration) return false
+      this.nativeEnded = false
+      this.countInListener = onCountIn ?? null
+      await native.play(countInBeats)
+      return generation === this.playbackGeneration
+    }
     if (!this.song || !this.practice) return false
     await this.ensureContext()
     await this.pitchTransition
+    await this.outputTransition.catch(() => undefined)
+    if (generation !== this.playbackGeneration || !this.context) return false
+    if (this.disconnected) throw new Error('输出设备已断开。请重新连接，或在「设置」中选择其他播放设备。')
     if (this.context!.state === 'suspended') await this.context!.resume()
     if (generation !== this.playbackGeneration) return false
     this.stopMetronome()
@@ -607,36 +689,41 @@ export class MultiTrackAudioEngine {
       this.countInListener = null
       if (generation !== this.playbackGeneration) return false
     }
-    const active = [...this.tracks.values()].filter(({ element }) => Boolean(element.src))
-    const anchor = this.anchor()
+    const active = [...this.tracks.values()].map(track => track.element).filter(element => Boolean(element.src))
+    const anchor = this.anchor() ?? active[0]
     if (!anchor) throw new Error('AUDIO_SOURCE_MISSING')
     const time = anchor.currentTime
-    for (const { element } of active) if (Math.abs(element.currentTime - time) > 0.01) element.currentTime = time
-    for (const recording of this.recordings.values()) {
-      if (!this.takeMatchesPractice(recording.take)) continue
-      recording.element.currentTime = takePreviewTimeSeconds(time * 1000, recording.take.playbackRate)
-      recording.element.playbackRate = recordingPlaybackRate(recording.take, this.practice)
-      active.push(recording)
+    for (const element of active) {
+      if (this.failedStems.delete(element)) element.load()
+      if (Math.abs(element.currentTime - time) > 0.01) element.currentTime = time
     }
-    const results = await Promise.allSettled(active.map(({ element }) => element.play()))
+    for (const [id, recording] of this.recordings) {
+      if (!this.takeMatchesPractice(recording.take) || !recording.element.src || !this.setRecordingRate(id, recording)) continue
+      recording.element.currentTime = takePreviewTimeSeconds(time * 1000, recording.take.playbackRate)
+      active.push(recording.element)
+    }
+    const results = await Promise.allSettled(active.map(element => element.play()))
     // pause/unload already stop their media synchronously. A stale completion
     // must not pause elements now owned by a newer restart request.
     if (generation !== this.playbackGeneration) return false
-    const failures = results.filter((result) => result.status === 'rejected')
-    if (failures.length > 0) {
-      for (let index = 0; index < results.length; index += 1) {
-        if (results[index]?.status === 'rejected') {
-          active[index]?.element.pause()
-          active[index]?.element.removeAttribute('src')
-          for (const [id, recording] of this.recordings) {
-            if (recording.element !== active[index]?.element) continue
-            recording.sourceKey = '' // Retry must actually prepare a new source.
-            setRecordingPlayback(id, { phase: 'failed', error: '录音回放启动失败，请重试' })
-          }
-        }
+    for (let index = 0; index < results.length; index += 1) {
+      if (results[index]?.status !== 'rejected') continue
+      const element = active[index]!
+      element.pause()
+      // Keep the URL so a transient decode/device failure can be retried
+      // without reopening the entire song. A failed stem cannot be the clock.
+      if ([...this.tracks.values()].some(track => track.element === element)) this.failedStems.add(element)
+      for (const [id, recording] of this.recordings) {
+        if (recording.element !== element) continue
+        element.removeAttribute('src')
+        recording.sourceKey = ''
+        setRecordingPlayback(id, { phase: 'failed', error: '录音回放启动失败，请重试' })
       }
     }
-    if (failures.length === results.length) throw new Error('AUDIO_PLAYBACK_FAILED')
+    if (!this.anchor()) {
+      this.pause()
+      throw new Error('AUDIO_PLAYBACK_FAILED')
+    }
     if (this.practice.metronomeEnabled) this.startMetronome()
     this.monitor()
     return true
@@ -644,7 +731,18 @@ export class MultiTrackAudioEngine {
 
   pause(): void {
     this.playbackGeneration += 1
-    if (this.native) { this.lastNativePlaying = false; clearTrackLevels(); void window.bandbuddy.nativeAudio!.pause().catch(error => this.errorListener?.(error)); this.countInListener?.(0); return }
+    if (this.native) {
+      clearTrackLevels()
+      this.countInListener?.(0)
+      this.countInListener = null
+      const generation = this.playbackGeneration
+      void window.bandbuddy.nativeAudio!.pause().catch(error => {
+        if (generation !== this.playbackGeneration || this.nativeError === String(error)) return
+        this.nativeError = String(error)
+        this.errorListener?.(error)
+      })
+      return
+    }
     this.resetMediaClocks()
     clearTrackLevels()
     cancelAnimationFrame(this.frame)
@@ -670,10 +768,11 @@ export class MultiTrackAudioEngine {
   }
 
   applyPractice(practice: PracticeState, immediate = false, forceMix = false): void {
-    // Scrolling, segment notes and cursor saves do not change any audio
-    // parameter. Avoid reconfiguring dozens of nodes or serializing markers.
+    if (this.song?.id !== practice.songId) return
+    // Skip metadata-only snapshots. Explicitly reapplying the same instance
+    // still synchronizes fresh native timelines and replaced media sources.
     const previous = this.practice
-    if (previous && !immediate && !forceMix && previous.songId === practice.songId
+    if (previous && previous !== practice && !immediate && !forceMix && previous.songId === practice.songId
       && previous.tracks === practice.tracks && previous.eq === practice.eq
       && previous.playbackRate === practice.playbackRate && previous.pitchSemitones === practice.pitchSemitones
       && previous.masterGainDb === practice.masterGainDb && previous.listen === practice.listen
@@ -687,7 +786,7 @@ export class MultiTrackAudioEngine {
     }
     if (this.native) {
       this.practice = practice
-      void window.bandbuddy.nativeAudio!.update({ ...practice, segments: undefined }).catch(error => this.errorListener?.(error))
+      void window.bandbuddy.nativeAudio!.update(playbackState(practice)).catch(error => this.errorListener?.(error))
       return
     }
     const previousPractice = this.practice
@@ -745,7 +844,7 @@ export class MultiTrackAudioEngine {
     for (const recordingState of recordingStates) {
       const recording = this.recordings.get(recordingState.id)
       if (!recording) continue
-      const matchesPractice = recordingState.activeTakeId === recording.take.id
+      const matchesPractice = recordingState.activeTakeId === recording.take.id && !recording.unsupportedRate && Boolean(recording.element.src)
       if (!this.resyncs.has(recording.element)) this.rampTrackGain(recording, matchesPractice ? gains.get(recordingState.id) ?? 0 : 0, ramp)
       if (!recording.element.preservesPitch) recording.element.preservesPitch = true
       if (!matchesPractice) recording.element.pause()
@@ -774,9 +873,48 @@ export class MultiTrackAudioEngine {
 
   async setOutputDevice(deviceId: string): Promise<void> {
     if (this.native) return // Native output is selected in the shared device settings.
-    this.outputTransition = this.outputTransition.catch(() => undefined).then(() => setAudioContextOutputDevice(this.context, deviceId))
+    const generation = this.loadGeneration
+    this.outputTransition = this.outputTransition.catch(() => undefined).then(async () => {
+      if (generation !== this.loadGeneration || !this.context) return
+      await setAudioContextOutputDevice(this.context, deviceId)
+      if (generation !== this.loadGeneration) return
+      this.configureOutputGraph()
+      if (this.song) this.observeOutput(deviceId)
+    })
     await this.outputTransition
-    this.configureOutputGraph()
+  }
+
+  private observeOutput(preferred: string, fallback = false): void {
+    this.stopOutputWatch?.()
+    this.disconnected = false
+    const context = this.context!
+    let revision = 0
+    if (fallback) this.outputListener?.(this.availableOutputChannelPairs, '找不到已选输出设备，暂时使用系统默认输出。连接后将恢复原设备。')
+    const stop = watchAudioOutput(context, preferred, available => {
+      const current = ++revision
+      if (!available) {
+        if (!fallback && !this.disconnected) {
+          this.disconnected = true
+          this.pause()
+          this.errorListener?.(new Error('输出设备已断开，播放已暂停。请重新连接，或在「设置」中选择其他播放设备。'))
+        }
+        return
+      }
+      this.outputTransition = this.outputTransition.catch(() => undefined).then(async () => {
+        if (current !== revision || stop !== this.stopOutputWatch) return
+        const reconnect = fallback || this.disconnected
+        if (reconnect) await setAudioContextOutputDevice(context, preferred)
+        if (current !== revision || stop !== this.stopOutputWatch) return
+        if (!reconnect && routableOutputChannelCount(context.destination) === this.routableOutputChannels) return
+        this.configureOutputGraph()
+        this.disconnected = false
+        fallback = false
+        this.outputListener?.(this.availableOutputChannelPairs, reconnect ? '已恢复原输出设备' : undefined)
+      }).catch(() => {
+        if (current === revision && stop === this.stopOutputWatch) this.outputListener?.(this.availableOutputChannelPairs, '无法恢复原输出设备，请在「设置」中检查音频输出。')
+      })
+    })
+    this.stopOutputWatch = stop
   }
 
   private queuePitchShift(semitones: number, immediate: boolean, mediaPlaying: boolean): void {
@@ -895,6 +1033,7 @@ export class MultiTrackAudioEngine {
         if (!Number.isFinite(latency) || latency < 0 || latency >= 2) {
           throw new Error('SIGNALSMITH_LATENCY_INVALID')
         }
+        if (context !== this.context || harmonicBus !== this.harmonicBus) throw new Error('SIGNALSMITH_CONTEXT_CHANGED')
         this.pitchLatencySeconds = latency
         this.pitchNode = node
         return node
@@ -904,7 +1043,7 @@ export class MultiTrackAudioEngine {
         throw error
       }
     }).finally(() => {
-      this.pitchNodePromise = null
+      if (context === this.context) this.pitchNodePromise = null
     })
     return this.pitchNodePromise
   }
@@ -1070,7 +1209,7 @@ export class MultiTrackAudioEngine {
   private anchor(): HTMLAudioElement | null {
     for (const type of STEM_ORDER) {
       const element = this.tracks.get(type)?.element
-      if (element?.src) return element
+      if (element?.src && !this.failedStems.has(element)) return element
     }
     return null
   }
@@ -1168,10 +1307,7 @@ export class MultiTrackAudioEngine {
     for (const { element } of this.tracks.values()) {
       if (element.playbackRate !== this.practice.playbackRate) element.playbackRate = this.practice.playbackRate
     }
-    for (const { element, take } of this.recordings.values()) {
-      const rate = recordingPlaybackRate(take, this.practice)
-      if (element.playbackRate !== rate) element.playbackRate = rate
-    }
+    for (const [id, recording] of this.recordings) this.setRecordingRate(id, recording)
   }
 
   private synchronizeTrack(id: string, track: TrackAudio, anchor: HTMLAudioElement, anchorTime: number, timeScale = 1): void {
@@ -1249,6 +1385,7 @@ export class MultiTrackAudioEngine {
       this.synchronizeTrack(id, recording, anchor, anchorTime, recording.take.playbackRate)
     }
     for (const [id, meter] of this.meters) {
+      if (!trackLevelObserved(id)) continue
       meter.node.getFloatTimeDomainData(meter.data)
       let peak = 0; for (const sample of meter.data) peak = Math.max(peak, Math.abs(sample))
       publishTrackLevel(id, peak)
@@ -1258,6 +1395,18 @@ export class MultiTrackAudioEngine {
   }
 
   private destroyTracks(): void {
+    this.stopOutputWatch?.()
+    this.stopOutputWatch = undefined
+    this.disconnected = false
+    this.latestRecordingSong = null
+    this.recordingRefresh = Promise.resolve()
+    for (const [old, timer] of this.fadingRecordings) {
+      clearTimeout(timer)
+      this.disposeRecording(old)
+    }
+    this.fadingRecordings.clear()
+    this.stemRefresh?.abort()
+    this.stemRefresh = null
     this.resetMediaClocks()
     for (const [id, job] of this.recordingLoads) { job.abort.abort(); setRecordingPlayback(id, null) }
     this.recordingLoads.clear()
@@ -1297,10 +1446,12 @@ export class MultiTrackAudioEngine {
     this.pause()
     this.pitchGeneration += 1
     this.destroyTracks()
+    this.song = null
+    this.practice = null
     this.musicEq?.destroy(); this.recordingEq?.destroy(); this.eqResponse?.destroy()
     this.musicEq = null; this.recordingEq = null; this.eqResponse = null
     this.eqConfiguration = null; this.eqSignature = ''; this.eqChannels = 0
-    void this.context?.close()
+    void this.context?.close().catch(() => undefined)
     this.context = null
     this.master = null
     this.compressor = null
@@ -1318,6 +1469,7 @@ export class MultiTrackAudioEngine {
     this.auxiliaryDelay = null
     this.auxiliaryOutputSplitter = null
     this.outputMerger = null
+    this.metronomeMerger = null
     this.outputConnections = []
     this.routableOutputChannels = 2
     this.pitchNode = null

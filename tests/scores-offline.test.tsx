@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createScoreFixtureApi } from '../src/renderer/src/scores/fixtures.js'
 import ScoresPage from '../src/renderer/src/pages/ScoresPage.js'
 import { installFixtureBridge } from '../src/renderer/src/mock-bridge.js'
 
@@ -13,6 +14,7 @@ afterEach(() => { cleanup(); onlineManager.setOnline(true); vi.restoreAllMocks()
 it('reads the score library, cached notes and new notation pages while offline', async () => {
   Object.defineProperty(window, 'bandbuddy', { configurable: true, writable: true, value: undefined })
   installFixtureBridge()
+  window.bandbuddy.scores = createScoreFixtureApi()
   const list = vi.spyOn(window.bandbuddy.scores, 'list'), get = vi.spyOn(window.bandbuddy.scores, 'get'), notation = vi.spyOn(window.bandbuddy.scores, 'notation')
   onlineManager.setOnline(false)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

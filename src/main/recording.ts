@@ -2,7 +2,7 @@ import { recoverFloatCapture } from './wave-recovery.js'
 import type { ArsenalService } from './arsenal.js'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   type AudioBackend,
@@ -22,6 +22,7 @@ import type { AppPaths } from './paths.js'
 import { runProcess } from './process.js'
 import type { RecordingPlaybackService } from './recording-playback.js'
 import { RecordingBacking } from './recording-backing.js'
+import { managedCapture, managedDirectory, saveRecordingJournal, scanRecordingSessions } from './recording-recovery.js'
 import { recordingMonitorGain } from '@shared/practice-mix.js'
 
 interface ResolvedDeviceConfiguration {
@@ -56,6 +57,7 @@ interface SessionMetadata {
 
 interface ActiveSession extends SessionMetadata {
   backing?: RecordingBacking
+  opening?: Promise<AudioHostStartResult>
   stopping?: Promise<RecordingTake | null>
   publishedTakeId?: string
   recordingTrackId: string
@@ -118,23 +120,32 @@ export class RecordingService {
   arsenal?: ArsenalService
   playback?: RecordingPlaybackService
   beforeDeleteTake?: (takeId: string) => Promise<void>
-  async arsenalDeviceConfiguration(): Promise<Record<string, unknown>> {
+  async arsenalDeviceConfiguration(preferredOutput?: string) {
     await this.ensureInputPermission()
-    const device=await this.resolveDeviceConfiguration()
-    return this.hostParameters(device)
+    const device = await this.resolveDeviceConfiguration(preferredOutput)
+    return {
+      ...this.hostParameters(device),
+      outputName: device.output.name,
+      outputEndpointId: device.output.endpointId
+    }
   }
   private state = idleState()
   private active: ActiveSession | null = null
   private recovering = false
+  private recoveryQueue = Promise.resolve()
+  private readonly recoveredSongs = new Set<string>()
+  private readonly stopRecovery = new AbortController()
+  private discovery?: Promise<void>
+  private recoveryHolds = 0
   private preparingId: string | null = null
   private preparationAbort: AbortController | null = null
   private readonly cancelledPreparations = new Set<string>()
   private startingTest = false
-  private waveformJobs = new Map<string, { abort: AbortController; done: Promise<void> }>()
+  private waveformJobs = new Map<string, { songId: string; abort: AbortController; done: Promise<void> }>()
 
   private queueWaveform(take: RecordingTake, source: string, songDurationMs: number): void {
     this.waveformJobs.get(take.id)?.abort.abort()
-    const abort = new AbortController(), job = { abort, done: Promise.resolve() }
+    const abort = new AbortController(), job = { songId: take.songId, abort, done: Promise.resolve() }
     this.waveformJobs.set(take.id, job)
     job.done = (async () => {
       const partial = path.join(path.dirname(source), `peaks-${randomUUID()}.json`)
@@ -158,7 +169,8 @@ export class RecordingService {
         await writeFile(partial, JSON.stringify({ ...raw, min, max }))
         const output = path.join(path.dirname(source), `preview-${take.alignmentOffsetMs}.peaks.json`)
         await rename(partial, output)
-        if (abort.signal.aborted || this.waveformJobs.get(take.id) !== job) return
+        if (abort.signal.aborted || this.waveformJobs.get(take.id) !== job
+          || this.database.getRecordingTake(take.id)?.alignmentOffsetMs !== take.alignmentOffsetMs) return
         this.database.updateRecordingTake(take.id, { peaksRelPath: this.paths.toLibraryRelative(this.database.getSettings().libraryRoot, output) })
         this.changed()
       } catch (error) { if (!abort.signal.aborted) this.logger.warn('recording waveform generation failed; audio remains playable', error) }
@@ -174,7 +186,8 @@ export class RecordingService {
     private readonly logger: Logger,
     private readonly emitState: (state: RecordingState) => void,
     private readonly emitMeter: (meter: RecordingMeter) => void,
-    private readonly changed: () => void
+    private readonly changed: () => void,
+    private readonly reportRecovery?: (songTitle: string, recovered: number, failed: number) => void
   ) {
     this.host.onEvent((event) => this.handleHostEvent(event))
   }
@@ -182,59 +195,61 @@ export class RecordingService {
   getState(): RecordingState { return this.state }
   isActive(): boolean { return !['idle', 'failed'].includes(this.state.phase) }
 
-  private recoveryQueue = Promise.resolve()
-  private recovered = new Set<string>()
-  private idleTimer?: NodeJS.Timeout
-  private idleClosing = false
-  private recoveryRoot = ''
-
-  // Process at most one library entry per idle slice. Opening a particular
-  // song can get ahead of the remaining entries, and never waits for a scan.
-  scheduleRecovery(available: () => boolean): void {
-    if (this.idleTimer || this.idleClosing) return
-    let ids: string[] | undefined
-    const tick = async (): Promise<void> => {
-      if (this.idleClosing) return
-      let delay = 2000
-      try {
-        if (!this.isActive() && available()) {
-          ids ??= this.database.recoveryTargets().map(song => song.id)
-          const id = ids.pop()
-          if (!id) return
-          await this.recoverSong(id)
-          delay = 100
-        }
-      } catch (error) {
-        this.logger.warn('background recording recovery deferred', String(error))
-      }
-      if (!this.idleClosing) this.idleTimer = setTimeout(tick, delay).unref()
-    }
-    this.idleTimer = setTimeout(tick, 8000).unref()
-  }
-
-  recoverSong(songId: string): Promise<void> {
-    const task = this.recoveryQueue.then(async () => {
-      const root = this.database.getSettings().libraryRoot
-      if (this.recoveryRoot !== root) { this.recoveryRoot = root; this.recovered.clear() }
-      if (this.recovered.has(songId) || this.active || this.recovering || this.idleClosing) return
-      await this.recoverInterruptedSessions(songId)
-      this.recovered.add(songId)
+  startBackgroundRecovery(audioBusy: () => boolean): void {
+    this.discovery ??= scanRecordingSessions({
+      database: this.database,
+      signal: this.stopRecovery.signal,
+      busy: () => this.recoveryHolds > 0 || this.isActive() || this.recovering || this.waveformJobs.size > 0 || audioBusy(),
+      directory: id => {
+        const root = this.database.getSettings().libraryRoot
+        return this.recoveredSongs.has(path.join(root, id)) ? null : this.paths.songDirectory(root, id)
+      },
+      recover: id => this.ensureSongRecovered(id),
+      failed: (id, error) => this.logger.warn('recording discovery failed for song', { id, error })
+    }).catch(error => {
+      if (!this.stopRecovery.signal.aborted) this.logger.warn('background recording discovery failed', error)
     })
-    this.recoveryQueue = task.catch(() => undefined)
-    return task
   }
 
-  async recoverInterruptedSessions(only?: string): Promise<void> {
-    if (this.recovering || this.active) return
+  // Wait for the one in-flight publication before moving or deleting its
+  // storage. New opens during a hold cannot initiate another publication.
+  async withRecoveryPaused<T>(operation: () => Promise<T>, movingSong?: string | true): Promise<T> {
+    this.recoveryHolds++
+    try {
+      await this.recoveryQueue
+      if (movingSong) {
+        const writes = [...this.waveformJobs.values()].filter(job => movingSong === true || job.songId === movingSong)
+        await Promise.allSettled(writes.map(job => job.done))
+      }
+      return await operation()
+    } finally { this.recoveryHolds-- }
+  }
+
+  // Foreground opens and background discovery share the publication queue.
+  ensureSongRecovered(songId: string): Promise<void> {
+    const recovery = this.recoveryQueue.then(async () => {
+      if (this.stopRecovery.signal.aborted || this.recoveryHolds || this.active || this.preparingId || this.recovering || this.isActive()) return
+      const key = path.join(this.database.getSettings().libraryRoot, songId)
+      if (this.recoveredSongs.has(key)) return
+      if (await this.recoverInterruptedSessions(songId)) this.recoveredSongs.add(key)
+    })
+    this.recoveryQueue = recovery.catch(() => undefined)
+    return recovery
+  }
+
+  async recoverInterruptedSessions(songId?: string): Promise<boolean> {
+    if (this.recovering || this.active || this.preparingId) return false
     this.recovering = true
     try {
       const settings = this.database.getSettings()
-      const row = only ? this.database.getSongRow(only) : null
-      const songs = only ? (row ? [{ id: only, durationMs: row.duration_ms ?? 0 }] : [])
-        : this.database.recoveryTargets?.() ?? this.database.listSongs('', 'all')
-      for (const song of songs) {
-        const recordingsRoot = path.join(this.paths.songDirectory(settings.libraryRoot, song.id), 'recordings')
-        for (const entry of await readdir(recordingsRoot).catch(() => [] as string[])) {
+      let complete = true
+      for (const song of this.database.listPlaybackSongs(songId)) {
+        const songRoot = this.paths.songDirectory(settings.libraryRoot, song.id)
+        const recordingsRoot = path.join(songRoot, 'recordings')
+        const root = path.join(songRoot, '.recording-sessions')
+        const present = await managedDirectory(songRoot)
+        const recordings = present && await managedDirectory(recordingsRoot)
+        for (const entry of recordings ? await readdir(recordingsRoot) : []) {
           const match = /^\.deleted-([0-9a-f-]{36})-[0-9a-f-]{36}$/i.exec(entry)
           if (!match) continue
           const trash = path.join(recordingsRoot, entry), original = path.join(recordingsRoot, match[1]!)
@@ -243,35 +258,66 @@ export class RecordingService {
             if (!existsSync(original)) await rename(trash, original).catch(error => this.logger.warn('recording deletion rollback failed', { trash, error }))
           } else await rm(trash, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined)
         }
-        for (const take of this.database.getRecordingTakes?.(song.id) ?? this.database.getSong(song.id)?.recordingTakes ?? []) {
-          if (take.deviceSnapshot.compactRecording && !take.peaksUrl) {
+        for (const take of this.database.getRecordingTakes(song.id)) {
+          if (take.deviceSnapshot.compactRecording && !take.peaksUrl && !this.waveformJobs.has(take.id)) {
             const file = this.database.getRecordingTakeFile(take.id)
-            if (file) this.queueWaveform(take, this.paths.resolveLibraryPath(settings.libraryRoot, file.sourceRelPath), song.durationMs)
+            const source = file && this.paths.resolveLibraryPath(settings.libraryRoot, file.sourceRelPath)
+            if (source && existsSync(source)) this.queueWaveform(take, source, song.durationMs)
           }
         }
-        const root = path.join(this.paths.songDirectory(settings.libraryRoot, song.id), '.recording-sessions')
-        let entries: string[] = []
-        try { entries = await readdir(root) } catch { continue }
-        for (const entry of entries) {
-          const sessionRoot = path.join(root, entry)
+        if (!present || !await managedDirectory(root)) continue
+        let recoveredCount = 0, failed = 0
+        for (const entry of await readdir(root, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue
+          if (this.stopRecovery.signal.aborted || this.active || this.preparingId) return false
+          const sessionRoot = path.join(root, entry.name)
           try {
             const metadata = JSON.parse(await readFile(path.join(sessionRoot, 'session.json'), 'utf8')) as SessionMetadata
+            if (![1, 2, 3].includes(metadata.version) || metadata.songId !== song.id) throw new Error('RECORDING_SESSION_INVALID')
+            const captured = path.join(sessionRoot, 'capture.part.wav')
+            metadata.capturePath = captured
             let publication: { takeId: string; result: AudioHostStopResult } | null = null
-            try { publication = JSON.parse(await readFile(path.join(sessionRoot, 'publish.json'), 'utf8')) } catch { /* Capture remains recoverable before publication. */ }
-            if (publication && /^[0-9a-f-]{36}$/i.test(publication.takeId)) {
-              if (this.database.getRecordingTake(publication.takeId)) {
+            try { publication = JSON.parse(await readFile(path.join(sessionRoot, 'publish.json'), 'utf8')) }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+            if (publication) {
+              if (!/^[0-9a-f-]{36}$/i.test(publication.takeId)) throw new Error('RECORDING_TAKE_PATH_INVALID')
+              const publishedRoot = path.join(recordingsRoot, publication.takeId)
+              const published = path.join(publishedRoot, 'source.wav')
+              const hasPublished = await managedDirectory(publishedRoot) && await managedCapture(published)
+              const committed = this.database.getRecordingTake(publication.takeId)
+              if (committed) {
+                const hasCapture = await managedCapture(captured)
+                if (committed.songId !== song.id || hasPublished === hasCapture) throw new Error('RECORDING_CAPTURE_CONFLICT')
+                if (hasCapture) {
+                  // Older builds could commit the row, then move the WAV back
+                  // on a failed readback. Restore only its exact journaled file.
+                  const file = this.database.getRecordingTakeFile(publication.takeId)
+                  if (metadata.id !== entry.name || metadata.recordingTrackId !== committed.recordingTrackId
+                    || !file || this.paths.resolveLibraryPath(settings.libraryRoot, file.sourceRelPath) !== published
+                    || !(publication.result?.frames > 0) || recoverFloatCapture(captured).frames !== publication.result.frames) {
+                    throw new Error('RECORDING_CAPTURE_CONFLICT')
+                  }
+                  await mkdir(publishedRoot, { recursive: true })
+                  await rename(captured, published)
+                  if (!committed.peaksUrl) this.queueWaveform(committed, published, song.durationMs)
+                  recoveredCount++
+                  this.changed()
+                }
                 await rm(sessionRoot, { recursive: true, force: true }); continue
               }
-              const published = path.join(this.paths.songDirectory(settings.libraryRoot, song.id), 'recordings', publication.takeId, 'source.wav')
-              if (existsSync(published)) metadata.capturePath = published
-            } else publication = null
-            if (![1, 2, 3].includes(metadata.version) || metadata.songId !== song.id || !existsSync(metadata.capturePath)) continue
-            const recordingTrack = (metadata.recordingTrackId ? this.database.getRecordingTrack(metadata.recordingTrackId) : null)
-              ?? this.database.getRecordingTracks(song.id)[0]
-              ?? this.database.createRecordingTrack(song.id)
-            await repairWaveHeader(metadata.capturePath)
+              if (hasPublished) {
+                if (await managedCapture(captured)) throw new Error('RECORDING_CAPTURE_CONFLICT')
+                metadata.capturePath = published
+              }
+            }
+            if (metadata.id !== entry.name || !await managedCapture(metadata.capturePath)) throw new Error('RECORDING_CAPTURE_MISSING')
+            if (!Number.isFinite(metadata.startPositionMs) || !(metadata.playbackRate > 0) || !metadata.device?.settings?.inputChannels?.length) throw new Error('RECORDING_SESSION_INVALID')
+            const target = metadata.recordingTrackId ? this.database.getRecordingTrack(metadata.recordingTrackId) : null
+            if (target && target.songId !== song.id) throw new Error('RECORDING_TRACK_NOT_FOUND')
+            const capture = recoverFloatCapture(metadata.capturePath)
             const probe = await this.media.probe(metadata.capturePath)
-            if (probe.durationMs <= 0) { await rm(sessionRoot, { recursive: true, force: true }); continue }
+            if (!capture.frames || !Number.isFinite(probe.durationMs) || probe.durationMs <= 0) throw new Error('RECORDING_CAPTURE_EMPTY')
+            const recordingTrack = target ?? this.database.getRecordingTracks(song.id)[0] ?? this.database.createRecordingTrack(song.id)
             const session: ActiveSession = {
               ...metadata,
               pitchSemitones: metadata.pitchSemitones ?? 0,
@@ -279,22 +325,30 @@ export class RecordingService {
               sessionRoot,
               finalizing: null,
               cancelled: false,
-              ...(publication ? { publishedTakeId: publication.takeId } : {})
+              backing: undefined,
+              publishedTakeId: publication?.takeId
             }
             const recovered = await this.finalizeSession(session, {
               ...publication?.result,
-              frames: Math.round(probe.durationMs * (probe.sampleRate ?? metadata.device.sampleRate) / 1000),
+              frames: capture.frames,
               sampleRate: probe.sampleRate ?? metadata.device.sampleRate,
               channels: probe.channels ?? metadata.device.settings.inputChannels.length,
-              xruns: 0,
-              durationMs: probe.durationMs
+              xruns: publication?.result?.xruns ?? 0,
+              durationMs: capture.durationMs
             }, true)
-            if (recovered) this.logger.info('interrupted recording recovered', { songId: song.id, takeId: recovered.id })
+            if (recovered) {
+              recoveredCount++
+              this.logger.info('interrupted recording recovered', { songId: song.id, takeId: recovered.id })
+            }
           } catch (error) {
+            complete = false
+            failed++
             this.logger.warn('interrupted recording could not be recovered', { sessionRoot, error: String(error) })
           }
         }
+        if (recoveredCount || failed) this.reportRecovery?.(song.title, recoveredCount, failed)
       }
+      return complete
     } finally {
       this.recovering = false
     }
@@ -310,6 +364,8 @@ export class RecordingService {
 
   async startTest(): Promise<void> {
     await this.arsenal?.stopMonitor()
+    await this.recoveryQueue
+    this.stopRecovery.signal.throwIfAborted()
     if (this.isActive()) throw new Error('RECORDING_SESSION_BUSY')
     this.startingTest = true
     this.patchState({ phase: 'preparing', message: '正在打开音频输入', error: null })
@@ -346,6 +402,8 @@ export class RecordingService {
   async start(request: RecordingStartRequest): Promise<{ sessionId: string }> {
     const startedAt = performance.now()
     await this.arsenal?.stopMonitor()
+    await this.recoveryQueue
+    this.stopRecovery.signal.throwIfAborted()
     if (this.isActive()) throw new Error('RECORDING_SESSION_BUSY')
     const song = this.database.getSong(request.songId)
     if (!song || !song.stems.length) throw new Error('SONG_NOT_READY')
@@ -394,7 +452,10 @@ export class RecordingService {
         host: null,
         createdAt: new Date().toISOString()
       }
-      await writeFile(path.join(sessionRoot, 'session.json'), JSON.stringify(metadata), 'utf8')
+      await saveRecordingJournal(sessionRoot, 'session.json', metadata)
+      if (this.cancelledPreparations.has(id)) throw new Error('RECORDING_CANCELLED')
+      const effects = recordingTrack.effects ? await this.arsenal?.prepare(recordingTrack.effects.chain) : undefined
+      if (this.cancelledPreparations.has(id)) throw new Error('RECORDING_CANCELLED')
       const session: ActiveSession = {
         ...metadata,
         backing,
@@ -407,12 +468,12 @@ export class RecordingService {
       this.preparingId = null
       this.preparationAbort = null
       const preparedAt = performance.now()
-      const opened = await this.host.start({
+      session.opening = this.host.start({
         ...this.hostParameters(device),
         backingPath,
         backingFrames: backing.frames,
         capturePath,
-        ...(recordingTrack.effects ? { effects: await this.arsenal?.prepare(recordingTrack.effects.chain), monitorMode: recordingTrack.effects.monitorMode === 'off' ? 0 : recordingTrack.effects.monitorMode === 'dry' || !recordingTrack.effects.enabled ? 1 : 2, monitorGain: recordingMonitorGain(song, recordingTrack.id, request.practice) } : {}),
+        ...(recordingTrack.effects ? { effects, monitorMode: recordingTrack.effects.monitorMode === 'off' ? 0 : recordingTrack.effects.monitorMode === 'dry' || !recordingTrack.effects.enabled ? 1 : 2, monitorGain: recordingMonitorGain(song, recordingTrack.id, request.practice) } : {}),
         playbackRate: request.practice.playbackRate,
         startPositionMs,
         endPositionMs,
@@ -421,12 +482,18 @@ export class RecordingService {
         metronomeOffsetMs: request.practice.metronomeOffsetMs,
         countInBeats: request.practice.countInBeats
       })
+      const opened = await session.opening
+      session.opening = undefined
       if (session.cancelled) throw new Error('RECORDING_CANCELLED')
       session.host = opened
       this.logger.info('recording start latency', { prepareMs: preparedAt - startedAt, openMs: performance.now() - preparedAt, streamingBacking: true })
-      await writeFile(path.join(sessionRoot, 'session.json'), JSON.stringify(sessionMetadata(session)), 'utf8')
+      // The initial journal already points to the capture. Losing the extra
+      // latency metadata must never cancel a running recording.
+      await saveRecordingJournal(sessionRoot, 'session.json', sessionMetadata(session))
+        .catch(error => this.logger.warn('recording device metadata refresh failed', error))
+      if (this.active !== session || session.stopping || session.finalizing || session.cancelled) return { sessionId: id }
       this.patchState({
-        phase: this.state.phase === 'recording' ? 'recording' : request.practice.metronomeEnabled && request.practice.countInBeats > 0 ? 'countIn' : 'armed',
+        phase: this.state.phase === 'recording' ? 'recording' : request.practice.countInBeats > 0 ? 'countIn' : 'armed',
         sampleRate: opened.sampleRate,
         bufferFrames: opened.bufferFrames,
         latencyMs: opened.latencyMs,
@@ -438,17 +505,24 @@ export class RecordingService {
         this.logger.error('recording backing stream failed', error)
         // Keep any captured audio if a decoder fails during recording.
         session.stopping = this.stopSession(session, true)
-        void session.stopping.then(() => this.fail(error), failure => this.fail(failure))
+        void session.stopping.then(() => {
+          if (!this.active && this.state.phase === 'idle') this.fail(error)
+        }, () => { /* stopSession already reported the failure */ })
       })
       return { sessionId: id }
     } catch (error) {
       const cancelled = this.cancelledPreparations.delete(id)
+      if (this.preparingId !== id && this.active?.id !== id) throw error
+      if (this.active?.id === id) await this.host.cancel().catch(() => undefined)
+      await backing?.dispose()
+      // A driver may fail to acknowledge start after it already wrote audio.
+      // Only explicit discard or a confirmed missing capture permits cleanup.
+      if (cancelled || !await managedCapture(capturePath).catch(() => true)) {
+        await rm(sessionRoot, { recursive: true, force: true }).catch(() => undefined)
+      }
       if (this.preparingId === id) this.preparingId = null
       this.preparationAbort = null
       this.active = null
-      await this.host.cancel().catch(() => undefined)
-      await backing?.dispose()
-      await rm(sessionRoot, { recursive: true, force: true }).catch(() => undefined)
       if (cancelled) this.setState(idleState())
       else this.fail(error)
       throw error
@@ -456,15 +530,12 @@ export class RecordingService {
   }
 
   async stop(): Promise<RecordingTake | null> {
-    if (this.state.phase === 'preparing') {
-      await this.cancel()
-      return null
-    }
     const session = this.active
     if (!session) {
       if (this.preparingId) await this.cancel()
       return null
     }
+    if (session.cancelled) return null
     if (session.finalizing) return await session.finalizing
     return session.stopping ??= this.stopSession(session)
   }
@@ -472,6 +543,11 @@ export class RecordingService {
   private async stopSession(session: ActiveSession, interrupted = false): Promise<RecordingTake | null> {
     const startedAt = performance.now()
     this.patchState({ phase: 'stopping', message: '正在结束录音' })
+    // A capture may already be writing while the native start acknowledgement
+    // or latency journal is pending. Stop must drain that session, never discard it.
+    if (session.opening) await session.opening
+    if (session.finalizing) return await session.finalizing
+    if (this.active !== session || session.cancelled) return null
     let result: AudioHostStopResult | null
     try {
       result = await this.host.stop()
@@ -479,17 +555,13 @@ export class RecordingService {
       if (session.finalizing) return await session.finalizing
       if (!result) throw new Error('录音设备未返回保存结果，原始录音已保留，可重启应用恢复')
     } catch (error) {
-      void session.backing?.dispose()
-      if (this.active?.id === session.id) this.active = null
-      this.fail(error)
+      if (session.finalizing) return await session.finalizing
+      if (this.active === session) {
+        void session.backing?.dispose()
+        this.active = null
+        this.fail(error)
+      }
       throw error
-    }
-    if (result.frames <= 0) {
-      await session.backing?.dispose()
-      if (this.active?.id === session.id) this.active = null
-      await rm(session.sessionRoot, { recursive: true, force: true }).catch(() => undefined)
-      this.setState(idleState())
-      return null
     }
     return await this.beginFinalize(session, result, interrupted)
   }
@@ -506,12 +578,17 @@ export class RecordingService {
       } else if (this.state.phase === 'testing') await this.stopTest()
       return
     }
-    if (session.finalizing) {
-      await session.finalizing
+    if (session.finalizing || session.stopping) {
+      await (session.finalizing ?? session.stopping)
       return
     }
     session.cancelled = true
-    if (this.state.phase === 'preparing') this.cancelledPreparations.add(session.id)
+    if (session.opening) {
+      // The start catch owns cleanup after the native request settles.
+      this.cancelledPreparations.add(session.id)
+      while (this.active === session) await wait(20)
+      return
+    }
     await this.host.cancel().catch(() => undefined)
     await session.backing?.dispose()
     this.active = null
@@ -522,6 +599,7 @@ export class RecordingService {
   async updateTake(input: { takeId: string; name?: string; alignmentOffsetMs?: number }): Promise<RecordingTake> {
     const take = this.database.getRecordingTake(input.takeId)
     if (!take) throw new Error('RECORDING_TAKE_NOT_FOUND')
+    const alignmentChanged = input.alignmentOffsetMs !== undefined && input.alignmentOffsetMs !== take.alignmentOffsetMs
     let regenerated: Awaited<ReturnType<RecordingService['regeneratePreview']>> | null = null
     if (!take.deviceSnapshot.compactRecording && input.alignmentOffsetMs !== undefined && input.alignmentOffsetMs !== take.alignmentOffsetMs) {
       regenerated = await this.regeneratePreview({ ...take, alignmentOffsetMs: input.alignmentOffsetMs })
@@ -531,6 +609,7 @@ export class RecordingService {
       updated = this.database.updateRecordingTake(input.takeId, {
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.alignmentOffsetMs !== undefined ? { alignmentOffsetMs: input.alignmentOffsetMs } : {}),
+        ...(take.deviceSnapshot.compactRecording && alignmentChanged ? { peaksRelPath: null } : {}),
         ...(regenerated ? { previewRelPath: regenerated.previewRelPath, peaksRelPath: regenerated.peaksRelPath } : {})
       })
     } catch (error) {
@@ -538,7 +617,7 @@ export class RecordingService {
       throw error
     }
     if (regenerated) await Promise.all(regenerated.oldFiles.map((file) => rm(file, { force: true }).catch(() => undefined)))
-    if (take.deviceSnapshot.compactRecording && input.alignmentOffsetMs !== undefined) {
+    if (take.deviceSnapshot.compactRecording && alignmentChanged) {
       const file = this.database.getRecordingTakeFile(take.id), song = this.database.getSong(take.songId)
       if (file && song) this.queueWaveform(updated, this.paths.resolveLibraryPath(this.database.getSettings().libraryRoot, file.sourceRelPath), song.durationMs)
     }
@@ -614,8 +693,8 @@ export class RecordingService {
   }
 
   async shutdown(save = true): Promise<void> {
-    this.idleClosing = true
-    clearTimeout(this.idleTimer)
+    this.stopRecovery.abort()
+    await this.discovery
     await this.recoveryQueue
     if (this.startingTest || this.state.phase === 'testing') {
       await this.stopTest()
@@ -635,7 +714,7 @@ export class RecordingService {
     else if (this.preparingId || this.active) await this.stop()
   }
 
-  private async resolveDeviceConfiguration(): Promise<ResolvedDeviceConfiguration> {
+  private async resolveDeviceConfiguration(preferredOutput?: string): Promise<ResolvedDeviceConfiguration> {
     const settings = this.database.getSettings().recordingAudio
     const backend: Exclude<AudioBackend, 'auto'> = settings.backend === 'auto'
       ? (process.platform === 'darwin' ? 'coreaudio' : 'wasapi-shared')
@@ -645,9 +724,14 @@ export class RecordingService {
     const input = settings.inputDeviceId
       ? candidates.find((device) => device.id === settings.inputDeviceId)
       : candidates.find((device) => device.defaultInput && device.inputChannels > 0) ?? candidates.find((device) => device.inputChannels > 0)
+    // A default monitor output may follow the current backing track without
+    // changing recording preferences. Never override an explicit interface.
+    const companion = preferredOutput && (backend === 'wasapi-shared' || backend === 'coreaudio')
+      ? candidates.find(device => device.outputChannels >= 2 && device.endpointId === preferredOutput)
+      : undefined
     const output = settings.outputDeviceId
       ? candidates.find((device) => device.id === settings.outputDeviceId)
-      : candidates.find((device) => device.defaultOutput && device.outputChannels > 0) ?? candidates.find((device) => device.outputChannels > 0)
+      : companion ?? candidates.find((device) => device.defaultOutput && device.outputChannels > 0) ?? candidates.find((device) => device.outputChannels > 0)
     if (!input) throw new Error(settings.inputDeviceId ? 'SELECTED_INPUT_DEVICE_MISSING' : 'NO_AUDIO_INPUT_DEVICE')
     if (!output) throw new Error(settings.outputDeviceId ? 'SELECTED_OUTPUT_DEVICE_MISSING' : 'NO_AUDIO_OUTPUT_DEVICE')
     const channels = settings.inputChannels
@@ -692,7 +776,7 @@ export class RecordingService {
     if (!await systemPreferences.askForMediaAccess('microphone')) throw new Error('MICROPHONE_PERMISSION_DENIED')
   }
 
-  private hostParameters(device: ResolvedDeviceConfiguration): Record<string, unknown> {
+  private hostParameters(device: ResolvedDeviceConfiguration) {
     return {
       backend: device.backend,
       inputDeviceId: device.input.id,
@@ -707,6 +791,7 @@ export class RecordingService {
 
   private handleHostEvent(event: AudioHostEvent): void {
     const session = this.active
+    if (session?.cancelled || session?.finalizing) return
     if (event.event === 'crashed') {
       if (session) {
         void session.backing?.dispose()
@@ -734,7 +819,7 @@ export class RecordingService {
     if (event.event === 'error') {
       void session.backing?.dispose()
       if (event.data.capture && event.data.capture.frames > 0) {
-        void this.beginFinalize(session, event.data.capture, true).catch((error) => this.fail(error))
+        void this.beginFinalize(session, event.data.capture, true).catch(() => { /* finalizeSession reports the error */ })
       } else {
         this.active = null
         this.fail(new Error(event.data.error))
@@ -742,7 +827,7 @@ export class RecordingService {
       return
     }
     if (event.event === 'finished') {
-      void this.beginFinalize(session, event.data, false).catch((error) => this.fail(error))
+      void this.beginFinalize(session, event.data, false).catch(() => { /* finalizeSession reports the error */ })
       return
     }
     if (event.event !== 'meter') return
@@ -776,7 +861,24 @@ export class RecordingService {
     if (session.cancelled) return null
     if (this.active?.id === session.id) this.patchState({ phase: 'finalizing', message: '正在保存录音' })
     try {
-      if (!existsSync(session.capturePath) || result.frames <= 0) throw new Error('RECORDING_CAPTURE_EMPTY')
+      if (!existsSync(session.capturePath)) throw new Error('RECORDING_CAPTURE_MISSING')
+      if (result.frames <= 0) {
+        // Only remove a verified empty WAV. A stale zero-frame response must
+        // never discard samples already flushed by the native writer.
+        const capture = recoverFloatCapture(session.capturePath)
+        if (!capture.frames) {
+          await cleanup
+          await rm(session.sessionRoot, { recursive: true, force: true }).catch(() => undefined)
+          if (result.outputFrames) throw new Error('录音未收到输入信号，请检查录音设备和输入通道')
+          if (this.active === session) {
+            this.active = null
+            this.setState(idleState())
+          }
+          return null
+        }
+        result = { ...result, ...capture }
+        interrupted = true
+      }
       const settings = this.database.getSettings()
       const song = this.database.getSong(session.songId)
       if (!song) throw new Error('SONG_NOT_FOUND')
@@ -790,7 +892,7 @@ export class RecordingService {
       // encode, silence pad, effect render or waveform pass.
       // Recover either side of the rename/SQLite boundary after a crash, and
       // recognize an already committed take before removing its old session.
-      await writeFile(path.join(session.sessionRoot, 'publish.json'), JSON.stringify({ takeId, result }))
+      await saveRecordingJournal(session.sessionRoot, 'publish.json', { takeId, result })
       if (session.capturePath !== source) await rename(session.capturePath, source)
       const correctionRatio = session.device.splitDevices ? result.clockCorrectionRatio ?? 1 : 1
       const alignmentOffsetMs = calculateTakeAlignmentOffset(
@@ -844,15 +946,20 @@ export class RecordingService {
         },
         interrupted
       }) } catch (error) { if (session.capturePath !== source) await rename(source, session.capturePath); throw error }
-      if (this.active?.id === session.id) this.active = null
-      this.setState(idleState())
+      if (this.active?.id === session.id) {
+        this.active = null
+        this.setState(idleState())
+      }
       this.changed()
-      void cleanup.then(() => rm(session.sessionRoot, { recursive: true, force: true })).catch(error => this.logger.warn('recording session cleanup failed', error))
+      const removed = cleanup.then(() => rm(session.sessionRoot, { recursive: true, force: true })).catch(error => this.logger.warn('recording session cleanup failed', error))
+      if (this.recovering) await removed
       this.queueWaveform(take, source, song.durationMs)
       return take
     } catch (error) {
-      if (this.active?.id === session.id) this.active = null
-      this.fail(error)
+      if (this.active?.id === session.id) {
+        this.active = null
+        this.fail(error)
+      }
       throw error
     }
   }
@@ -926,6 +1033,11 @@ export class RecordingService {
 
   private fail(error: unknown): void {
     const message = String(error).replace(/^Error:\s*/, '')
+    // Retry a failed capture on the next open, without a database read in
+    // this error path (the database itself may have failed).
+    if (this.state.songId) {
+      for (const key of this.recoveredSongs) if (path.basename(key) === this.state.songId) this.recoveredSongs.delete(key)
+    }
     this.setState({ ...this.state, phase: 'failed', message: '录音已停止', error: message })
     this.logger.error('recording session failed', { error: message })
   }

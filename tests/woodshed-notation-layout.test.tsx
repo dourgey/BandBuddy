@@ -10,9 +10,9 @@ import { DEFAULT_EXERCISE } from '../src/renderer/src/woodshed/types.js'
 
 afterEach(() => { cleanup(); localStorage.clear() })
 const parse = (xml: string) => new DOMParser().parseFromString(xml, 'application/xml')
-function notes(xml: string, staff: number) {
+function notes(document: Document, staff: number) {
   const result: string[] = []; let divisions = 1
-  for (const measure of parse(xml).querySelectorAll('measure')) {
+  for (const measure of document.querySelectorAll('measure')) {
     divisions = Number(measure.querySelector('divisions')?.textContent || divisions)
     let cursor = 0, last = 0
     for (const node of measure.children) {
@@ -27,37 +27,37 @@ function notes(xml: string, staff: number) {
   return result
 }
 describe('instrument-first notation', () => {
-  it('preserves every authored TAB note, rest and timing with either staff setting', () => {
-    for (const file of readdirSync('resources/learning/scores').filter(f => f.endsWith('.musicxml'))) {
-      const raw = readFileSync(`resources/learning/scores/${file}`, 'utf8')
-      if (/piano|keyboard|drums|ensemble/.test(file)) continue
-      const instrument = file.includes('ukulele') ? 'ukulele' : file.includes('bass') ? 'bass' : 'guitar-electric'
-      let xml: string
-      try { xml = addTextbookTab(raw, instrument) } catch (e) { throw new Error(file + ': ' + e) }
-      expect(parse(xml).querySelector('clef[number="2"] sign')?.textContent, file).toBe('TAB')
-      expect(notes(xml, 1), file).toEqual(notes(raw, 1))
-      const strings = instrument === 'guitar-electric' ? 6 : 4
-      for (const measure of parse(xml).querySelectorAll('measure')) {
-        let used = new Set<string>()
-        for (const note of measure.querySelectorAll('note')) {
-          if (note.querySelector('staff')?.textContent !== '2' || !note.querySelector('pitch')) continue
-          if (!note.querySelector('chord')) used = new Set()
-          const string = note.querySelector('technical string')!.textContent!
-          expect(Number(string)).toBeGreaterThanOrEqual(1); expect(Number(string)).toBeLessThanOrEqual(strings)
-          expect(used.has(string), file).toBe(false); used.add(string)
-        }
-      }
-      const clef = [...parse(xml).querySelectorAll('clef')].find(c => c.querySelector('sign')?.textContent === 'TAB')
-      if (!clef) continue
-      const original = Number(clef.getAttribute('number') || 1)
-      for (const visible of [false, true]) {
-        const next = tabFirst(xml, visible)
-        expect(notes(next.xml, 1), file).toEqual(notes(xml, original))
-        expect(parse(next.xml).querySelector('clef[number="1"] sign')?.textContent, file).toBe('TAB')
-        if (!visible) expect(parse(next.xml).querySelectorAll('clef').length, file).toBe(1)
+  const stringScores = readdirSync('resources/learning/scores')
+    .filter(file => file.endsWith('.musicxml') && !/piano|keyboard|drums|ensemble/.test(file))
+  it.each(stringScores)('preserves TAB notes, rests and timing in %s', (file) => {
+    const raw = readFileSync(`resources/learning/scores/${file}`, 'utf8')
+    const instrument = file.includes('ukulele') ? 'ukulele' : file.includes('bass') ? 'bass' : 'guitar-electric'
+    let xml: string
+    try { xml = addTextbookTab(raw, instrument) } catch (e) { throw new Error(file + ': ' + e) }
+    const layout = parse(xml)
+    expect(layout.querySelector('clef[number="2"] sign')?.textContent, file).toBe('TAB')
+    expect(notes(layout, 1), file).toEqual(notes(parse(raw), 1))
+    const strings = instrument === 'guitar-electric' ? 6 : 4
+    for (const measure of layout.querySelectorAll('measure')) {
+      let used = new Set<string>()
+      for (const note of measure.querySelectorAll('note')) {
+        if (note.querySelector('staff')?.textContent !== '2' || !note.querySelector('pitch')) continue
+        if (!note.querySelector('chord')) used = new Set()
+        const string = note.querySelector('technical string')!.textContent!
+        expect(Number(string)).toBeGreaterThanOrEqual(1); expect(Number(string)).toBeLessThanOrEqual(strings)
+        expect(used.has(string), file).toBe(false); used.add(string)
       }
     }
-  }, 20000)
+    const clef = layout.querySelector('clef[number="2"]')!
+    const original = Number(clef.getAttribute('number') || 1)
+    for (const visible of [false, true]) {
+      const next = tabFirst(xml, visible)
+      const visibleLayout = parse(next.xml)
+      expect(notes(visibleLayout, 1), file).toEqual(notes(layout, original))
+      expect(visibleLayout.querySelector('clef[number="1"] sign')?.textContent, file).toBe('TAB')
+      if (!visible) expect(visibleLayout.querySelectorAll('clef').length, file).toBe(1)
+    }
+  })
   it('remaps playback anchors for generated string exercises', () => {
     for (const exercise of PRACTICE_EXERCISES) for (const variant of exercise.variants) {
       const document = exerciseToMusicXml(variant.events, practiceTuning(exercise.instrument), { ...DEFAULT_EXERCISE, meter: variant.meter, pattern: 'scale' } as typeof DEFAULT_EXERCISE)
