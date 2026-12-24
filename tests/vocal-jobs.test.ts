@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
@@ -14,7 +14,16 @@ import { AppPaths } from '../src/main/paths.js'
 import { removeTestAnalysisWorker, testAnalysisWorker } from './helpers/analysis-worker.js'
 import type { MediaAnalysisRequest } from '../src/main/media-analysis.js'
 
-vi.mock('electron', () => ({ app: { isPackaged: false }, Notification: { isSupported: () => false } }))
+vi.mock('electron', () => ({
+  app: { isPackaged: false }, Notification: { isSupported: () => false },
+  session: { fromPartition: () => ({
+    setProxy: async () => {},
+    fetch: (url: string, options: RequestInit) => {
+      if (!process.env.BANDBUDDY_OFFLINE_FIXTURE || process.env.BANDBUDDY_OFFLINE_ONNX) throw new Error('UNEXPECTED_NETWORK_REQUEST')
+      return fetch(url, options)
+    }
+  }) }
+}))
 vi.mock('../src/main/vocal-models.js', () => ({ prepareVocalModel: vi.fn().mockResolvedValue(undefined) }))
 vi.mock('../src/main/media-analysis.js', async importOriginal => {
   const original = await importOriginal<typeof import('../src/main/media-analysis.js')>()
@@ -171,6 +180,33 @@ describe.skipIf(!hasTools)('offline separation modes', () => {
     expect(f.db.getSong(f.id)!.status).toBe('ready')
   })
 
+  it('cancels and retries an ONNX download without installing Python or replacing the current tracks', async () => {
+    const f = await setup()
+    await f.scheduler.cancel(f.job)
+    const prepareNativeSix = vi.fn<RuntimeManager['prepareNativeSix']>()
+      .mockImplementationOnce(async (_root, signal, status) => {
+        status('正在从 ModelScope 下载兼容六轨模型 · 50%', .5)
+        return new Promise<string>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+      })
+      .mockRejectedValueOnce(new Error('MODEL_DOWNLOAD_FAILED'))
+    Object.assign(f.runtime, { prepareNativeSix, getInfo: () => ({ nativeSix: true, status: 'missing', selectedDevice: 'cpu' }) })
+    const job = f.imports.reSeparate(f.id, 'onnx')
+    expect(f.db.getJob(job)?.status).toBe('queued')
+    expect(prepareNativeSix).not.toHaveBeenCalled()
+    f.scheduler.kick()
+    await vi.waitFor(() => expect(f.db.getJob(job)).toMatchObject({ status: 'preparing', phase: expect.stringContaining('50%') }), { timeout: 10000 })
+    await f.scheduler.cancel(job)
+    await f.finish('cancelled', job)
+    f.scheduler.retry(job)
+    await f.finish('failed', job)
+    expect(f.db.getJob(job)?.errorCode).toBe('MODEL_DOWNLOAD_FAILED')
+    expect(prepareNativeSix).toHaveBeenCalledTimes(2)
+    expect(f.runtime.ensureDetected).not.toHaveBeenCalled()
+    expect(f.runWorker).not.toHaveBeenCalled()
+    expect(f.db.getSong(f.id)).toMatchObject({ status: 'ready', stems: expect.any(Array) })
+    expect(f.db.getSong(f.id)!.stems).toHaveLength(6)
+  }, 25000)
+
   it.skipIf(!process.env.BANDBUDDY_OFFLINE_FIXTURE)('runs both engines through import, FFmpeg, the database and version switching', async () => {
     const f = await setup()
     await f.scheduler.cancel(f.job)
@@ -178,10 +214,20 @@ describe.skipIf(!hasTools)('offline separation modes', () => {
     Object.assign(f.runtime, { pythonExecutable: () => path.join(f.root, 'no-python') })
     const bundled = process.env.BANDBUDDY_OFFLINE_RESOURCES
     if (bundled) f.paths.separationDirectory = () => path.join(bundled, 'separation', 'win32-x64')
+    const cached = path.join(f.db.getSettings().modelRoot, 'onnx', 'htdemucs_6s.onnx')
+    if (process.env.BANDBUDDY_OFFLINE_ONNX) {
+      mkdirSync(path.dirname(cached), { recursive: true })
+      await copyFile(process.env.BANDBUDDY_OFFLINE_ONNX, cached)
+    }
+    const native = new RuntimeManager(f.paths, f.db, f.logger as never)
+    Object.assign(f.runtime, { prepareNativeSix: native.prepareNativeSix.bind(native) })
     const imported = await f.imports.importSource({ filePath: process.env.BANDBUDDY_OFFLINE_FIXTURE, separationMode: 'auto' })
     const id = imported.songId!
     f.scheduler.kick()
-    await f.finish('completed', imported.jobId!, 100000)
+    try {
+      await f.finish('completed', imported.jobId!, 180000)
+      if (!existsSync(path.join(f.paths.separationDirectory(), 'htdemucs_6s.onnx'))) expect(existsSync(cached)).toBe(true)
+    } finally { await native.shutdown() }
     expect(f.runtime.ensureDetected).not.toHaveBeenCalled()
     expect(f.runWorker).not.toHaveBeenCalled()
     const [original] = f.db.separationVersions(id)
@@ -206,7 +252,7 @@ describe.skipIf(!hasTools)('offline separation modes', () => {
       expect(f.db.selectVersion(id, four!.id).stems).toHaveLength(4)
       expect(f.db.selectVersion(id, original!.id).stems).toHaveLength(6)
     } finally { await real.shutdown() }
-  }, 220000)
+  }, 300000)
 })
 
 describe.skipIf(!hasTools)('vocal task lifecycle with real FFmpeg and isolated library', () => {

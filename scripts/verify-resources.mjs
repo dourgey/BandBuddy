@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyBundledIrs } from './verify-bundled-irs.mjs'
@@ -32,19 +32,26 @@ const bin = path.join(root, 'resources', 'bin')
 const failures = []
 verifyBundledIrs()
 if (targetKey === 'win32-x64' && (existsSync(path.join(root, 'resources/separation', targetKey)) ||
-    process.env.BANDBUDDY_REQUIRE_NATIVE_SIX === '1')) {
+    process.env.BANDBUDDY_REQUIRE_NATIVE_SIX === '1' || process.env.BANDBUDDY_REQUIRE_NATIVE_SIX_MODEL === '1')) {
   const engines = path.join(root, 'resources/separation', targetKey)
   const pins = {
-    'htdemucs_6s.onnx': '23b8998567e2db1757c2ffe2956aaefbbdb9209e13112c2831c740aaeecf24fc',
     'onnxruntime.dll': '18370c375f07357fa5874344a9d9ac17e6b6fe1eb18b1dd209d79483b4470257',
     'onnxruntime_providers_shared.dll': '599629fa643707defe9156140ae5edd73531f221aa97b7585b1c9bb0a93586f8'
   }
-  for (const file of ['bandbuddy-separate.exe', 'onnxruntime-LICENSE', 'onnxruntime-ThirdPartyNotices.txt',
+  for (const file of ['bandbuddy-separate.exe', 'Demucs-LICENSE.txt', 'onnxruntime-LICENSE', 'onnxruntime-ThirdPartyNotices.txt', 'onnxruntime-Privacy.md',
     'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', ...Object.keys(pins)]) {
     const source = path.join(engines, file)
-    if (!existsSync(source) || (pins[file] && createHash('sha256').update(readFileSync(source)).digest('hex') !== pins[file])) {
-      throw new Error('Offline engine missing or invalid: ' + file + '. See native/separation/README.md and run pnpm native:separation --model <graph>.')
+    const info = statSync(source, { throwIfNoEntry: false })
+    if (!info?.isFile() || !info.size || (pins[file] && createHash('sha256').update(readFileSync(source)).digest('hex') !== pins[file])) {
+      throw new Error('Offline engine missing or invalid: ' + file + '. See native/separation/README.md and run pnpm native:separation.')
     }
+  }
+  const model = path.join(engines, 'htdemucs_6s.onnx')
+  const info = statSync(model, { throwIfNoEntry: false })
+  if ((info || process.env.BANDBUDDY_REQUIRE_NATIVE_SIX_MODEL === '1') &&
+      (!info?.isFile() || info.size !== 114628114 ||
+        createHash('sha256').update(readFileSync(model)).digest('hex') !== '23b8998567e2db1757c2ffe2956aaefbbdb9209e13112c2831c740aaeecf24fc')) {
+    throw new Error('Offline model missing or invalid: htdemucs_6s.onnx. Run pnpm native:separation --model <graph>.')
   }
 }
 

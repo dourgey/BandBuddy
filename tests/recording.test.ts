@@ -6,6 +6,8 @@ import { DATABASE_MIGRATIONS } from '../src/main/database.js'
 import { buildMixFilter } from '../src/main/export-filter.js'
 import { RecordingService, buildClockCorrectionFilters, calculateTakeAlignmentOffset, resolveRecordingRange } from '../src/main/recording.js'
 
+vi.mock('electron', () => ({ systemPreferences: { getMediaAccessStatus: () => 'granted' } }))
+
 describe('recording range and device configuration', () => {
   it.each([
     { current: 44_100, requested: 0, expected: 44_100 },

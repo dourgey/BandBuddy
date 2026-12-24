@@ -265,10 +265,15 @@ export class JobScheduler {
       })
     }
     const nativeWorker = async () => {
-      this.setJobState(jobId, 'preparing', '正在校验内置六轨模型', preparationProgress)
+      this.setJobState(jobId, 'preparing', '正在校验兼容六轨模型', preparationProgress)
       this.changed()
-      const result = await runNativeSix(this.paths, separationSource, workerRoot, signal, fraction => {
-        this.reportProgress(jobId, 'separating', '正在生成六轨 · ONNX CPU', preparationProgress + fraction * (0.82 - preparationProgress))
+      let ready = preparationProgress
+      const graph = await this.runtime.prepareNativeSix(settings.modelRoot, signal, (message, fraction) => {
+        ready = Math.max(ready, preparationProgress + fraction * 0.12)
+        this.reportProgress(jobId, 'preparing', message, ready)
+      })
+      const result = await runNativeSix(this.paths, graph, separationSource, workerRoot, signal, fraction => {
+        this.reportProgress(jobId, 'separating', '正在生成六轨 · ONNX CPU', ready + fraction * (0.82 - ready))
       })
       return { selected: 'cpu' as const, result }
     }

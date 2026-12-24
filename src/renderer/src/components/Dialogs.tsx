@@ -90,6 +90,8 @@ function readDroppedSource(files: File[]): { path: string; name: string } | { er
 }
 
 const separationLabels = { auto: '标准六轨', subroformer: '高质量四轨', onnx: '兼容六轨' } as const
+const nativeSixDownloadSize = '约 109 MiB'
+const nativeSixHint = `使用 CPU，无需 Python。本地缺少模型时从 ModelScope 下载${nativeSixDownloadSize}，之后可离线使用。`
 
 function SeparationPicker({ value, onChange, nativeSix, disabled }: {
   value: SeparationMode
@@ -98,8 +100,8 @@ function SeparationPicker({ value, onChange, nativeSix, disabled }: {
   disabled?: boolean
 }): React.JSX.Element {
   const hint = value === 'subroformer' ? '人声、鼓、贝斯和其他。吉他与钢琴合并到其他轨。需安装分轨环境。'
-    : value === 'onnx' ? '内置 CPU 推理，无需 Python。吉他与人声细分可另行开启。'
-      : nativeSix ? '保留独立吉他和钢琴轨。缺少分轨环境时自动使用内置 CPU。' : '保留独立吉他和钢琴轨，支持后续细分。'
+    : value === 'onnx' ? nativeSixHint
+      : nativeSix ? `保留独立吉他和钢琴轨。分轨环境不可用时自动切换到兼容六轨，按需下载${nativeSixDownloadSize} 模型。` : '保留独立吉他和钢琴轨，支持后续细分。'
   return <div className="offline-separation-picker">
     <div role="group" aria-label="分轨模式">
       {(['auto', 'subroformer', 'onnx'] as const).filter(key => key !== 'onnx' || nativeSix).map(key =>
@@ -540,7 +542,7 @@ export function SettingsDrawer({
     </section>
     <section className="settings-section"><h3><Zap />运行状态</h3>
       <EnvironmentStatus />
-      {runtime.nativeSix && runtime.status !== 'ready' && <p>兼容六轨使用内置 CPU。高质量四轨、GPU 加速和细分轨需要安装扩展环境。</p>}
+      {runtime.nativeSix && runtime.status !== 'ready' && <p>兼容六轨{nativeSixHint}高质量四轨、GPU 加速和细分轨需要安装扩展环境。</p>}
       <details open={runtime.nativeSix && runtime.status !== 'ready' ? true : undefined}><summary>高级组件信息与手动设置</summary>
       <div className={`runtime-card ${runtime.status}`}><header><span><i /><b>{statusLabel(runtime.status)}</b></span><em>{runtime.selectedDevice.toUpperCase()}</em></header><p>{runtime.stage}</p>{runtime.progress !== null && <div className="progress-line"><i style={{ width: `${runtime.progress * 100}%` }} /></div>}{runtime.error && <pre>{toUserErrorMessage(runtime.error, '运行环境异常，请尝试修复或重新安装')}</pre>}
         <dl>{runtime.windowsVcRuntimeVersion && <div><dt>VC++</dt><dd>{runtime.windowsVcRuntimeVersion}</dd></div>}<div><dt>Python</dt><dd>{runtime.pythonVersion ?? '—'}</dd></div><div><dt>PyTorch</dt><dd>{runtime.torchVersion ?? '—'}</dd></div><div><dt>CUDA</dt><dd>{runtime.cudaVersion ?? '—'}</dd></div></dl>

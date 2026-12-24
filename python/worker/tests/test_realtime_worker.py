@@ -357,7 +357,8 @@ class RealtimeWorkerTests(unittest.TestCase):
             i = native.read.call_count
             if i == 60:
                 commands.put({'op': 'stop'})
-            data = np.arange(8192, dtype=np.float32) + (i-1) * 8192
+            # Adding a large Python integer promotes float32 to float64 on NumPy 1.x.
+            data = np.arange((i - 1) * 8192, i * 8192, dtype=np.float32)
             return np.column_stack([data, data]), data.astype(np.float64) / rate
         def write(data, source, timestamps, count):
             np.testing.assert_allclose(source[:, 0], timestamps * rate, atol=1e-5)

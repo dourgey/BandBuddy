@@ -199,7 +199,7 @@ export class EnvironmentManager {
           audio.checks.forEach(check => this.setCheck(check)); audio.issues.forEach(issue => this.fail(issue))
         } else this.setCheck({ id: 'audio-device', component: 'audio-device', stage: '音频设备配置', status: 'blocked', blockedBy: 'native-components', level: 'inventory' })
       }
-      // A fresh Windows install can separate offline without fetching the optional Python environment.
+      // Only probe the engine here. A separation job prepares its own weights on demand.
       if (wanted('separation') && !operation.explicit && operation.mode !== 'repair' && this.runtime.nativeSixOnly?.()) {
         await this.component('separation', 'dependencies', 'native-six', 'launch',
           () => this.runtime.checkNativeSix(signal), async () => {}, { mode: 'check' }, signal)

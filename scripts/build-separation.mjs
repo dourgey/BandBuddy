@@ -1,6 +1,6 @@
-// Build the Win64 CPU runner with an explicitly supplied, locally verified model.
+// Build the Win64 CPU runner. The model is optional and is never downloaded here.
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,6 +10,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const source = path.join(root, 'native', 'separation')
 const target = path.join(root, 'resources', 'separation', 'win32-x64')
 const model = path.join(target, 'htdemucs_6s.onnx')
+const modelSize = 114628114
 const modelHash = '23b8998567e2db1757c2ffe2956aaefbbdb9209e13112c2831c740aaeecf24fc'
 const usage = 'node scripts/build-separation.mjs [--model <path-to-htdemucs_6s-desktop7-core-legacy.onnx>]'
 const args = process.argv.slice(2)
@@ -19,6 +20,7 @@ if (args.length === 1 && args[0] === '--help') {
 }
 if (args.length && (args.length !== 2 || args[0] !== '--model' || !args[1])) throw new Error(usage)
 const modelSource = args.length ? path.resolve(args[1]) : model
+const requireModel = args.length > 0 || process.env.BANDBUDDY_REQUIRE_NATIVE_SIX_MODEL === '1'
 const work = path.join(source, 'build', 'win32-x64')
 const version = '1.28.0'
 const name = 'onnxruntime-win-x64-' + version
@@ -42,11 +44,15 @@ function verify(file, expected) {
   if (actual !== expected) throw new Error('SHA-256 mismatch for ' + file + ' (' + actual + ')')
 }
 
-if (!existsSync(modelSource)) {
-  throw new Error('Missing desktop 7-second model at ' + modelSource + '. Supply a local model with ' + usage +
-    '. See native/separation/README.md. The build does not download weights.')
+function verifyModel(file) {
+  const info = statSync(file, { throwIfNoEntry: false })
+  if (!info) throw new Error('Missing desktop 7-second model at ' + file + '. Supply a local model with ' + usage)
+  if (!info.isFile() || info.size !== modelSize) throw new Error('Expected a ' + modelSize + '-byte model at ' + file)
+  verify(file, modelHash)
 }
-verify(modelSource, modelHash)
+
+const includeModel = requireModel || existsSync(modelSource)
+if (includeModel) verifyModel(modelSource)
 mkdirSync(work, { recursive: true })
 const vswhere = path.join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
 const vs = run(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
@@ -85,15 +91,20 @@ run(cmake, ['--install', build, '--config', 'Release'])
 for (const [file, expected] of Object.entries(dlls)) verify(path.join(target, file), expected)
 run(path.join(target, 'bandbuddy-separate.exe'), ['--version'])
 copyFileSync(path.join(source, 'Demucs-LICENSE.txt'), path.join(target, 'Demucs-LICENSE.txt'))
-if (modelSource !== model && (!existsSync(model) || createHash('sha256').update(readFileSync(model)).digest('hex') !== modelHash)) {
+if (modelSource !== model && (statSync(model, { throwIfNoEntry: false })?.size !== modelSize ||
+    createHash('sha256').update(readFileSync(model)).digest('hex') !== modelHash)) {
   const temporary = model + '.' + process.pid + '.part'
   try {
     copyFileSync(modelSource, temporary)
-    verify(temporary, modelHash)
+    verifyModel(temporary)
     renameSync(temporary, model)
   } finally {
     rmSync(temporary, { force: true })
   }
 }
-verify(model, modelHash)
-console.log('Desktop six-stem model verified:', modelHash)
+if (includeModel) {
+  verifyModel(model)
+  console.log('Desktop six-stem model verified:', modelHash)
+} else {
+  console.log('Desktop six-stem CPU runner ready. BandBuddy will download the model on first use.')
+}

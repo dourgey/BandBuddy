@@ -2,17 +2,31 @@
 
 Windows x64 命令行程序。运行时使用 C++、ONNX Runtime CPU 和本项目实现的 4096 点 FFT。程序只读写本地文件，不调用声卡、Python、PyTorch、CUDA 或模型下载服务。每次运行只创建一个模型会话，CPU 算子使用两个线程。
 
-GitHub 的 Windows 4.0.0 公开包不含 `htdemucs_6s.onnx`。[上游维护者说明](https://github.com/facebookresearch/demucs/issues/327#issuecomment-1134828611)预训练权重只供研究使用。下文的原生兼容六轨测试基于本地研究构建，公开包没有该文件时会隐藏该选项。
+GitHub 的 Windows x64 公开包包含原生引擎，不含 `htdemucs_6s.onnx`。支持按需下载的桌面版本在分轨任务首次需要「兼容六轨」时，依次检查引擎目录和用户模型目录里的本地文件。若没有校验通过的模型，桌面应用会从 ModelScope 下载约 109 MiB 的文件，按下表校验大小和 SHA-256。启动应用和检查原生引擎都不会触发模型下载。
+
+下载后的文件位于用户模型目录下的 `onnx/htdemucs_6s.onnx`，后续可离线使用。离线电脑也可以将已授权且校验一致的文件预先放到这个位置。默认路径为 `%LOCALAPPDATA%\BandBuddy\envs\models\onnx\htdemucs_6s.onnx`，自定义模型目录时以应用设置为准。
+
+客户端锁定 [ModelScope 版本 5d9e7ff](https://modelscope.cn/models/Zzzzzzorz/BandBuddy-Models/files?Revision=5d9e7ff5e6e78aa7afc47b5c1aa088ac4414b3ea)，并在启动原生分轨进程前校验文件。模型下载中断后可重试，校验失败的文件不会交给推理引擎。
+
+[上游维护者说明](https://github.com/facebookresearch/demucs/issues/327#issuecomment-1134828611)预训练权重只供研究使用。使用模型前请确认授权范围。
 
 ## 构建
 
 在仓库根目录用 PowerShell 执行。需要 x64 Node.js、Visual Studio Build Tools 的 MSVC x64 工具和 Windows SDK、CMake 3.23 或更高版本、系统 curl。此次验证环境为 Node.js 24.19.0、Visual Studio 2026 Build Tools、MSVC 19.51.36256、Windows SDK 10.0.26100.0、CMake 4.3.1。
 
+只构建引擎时不需要模型。构建脚本会检查已有的本地权重，不会联网获取权重。
+
 ```powershell
-node scripts/build-separation.mjs --model .tmp/deformer-lab/onnx-probes/htdemucs_6s-desktop7-core-legacy.onnx
+node scripts/build-separation.mjs
 ```
 
-首次构建须提供已授权的本地模型。脚本验证 SHA-256 后复制到 `resources/separation/win32-x64/htdemucs_6s.onnx`，不下载模型。已有固定模型时可直接运行 `node scripts/build-separation.mjs`。缺少模型或摘要不匹配都会在构建前报错。
+若本地离线构建需要预置模型，可用 `--model` 指定已授权的 ONNX 文件。脚本校验后将其放到 `resources/separation/win32-x64/htdemucs_6s.onnx`。指定的文件缺失、大小或摘要不匹配都会中止构建。
+
+```powershell
+node scripts/build-separation.mjs --model .\htdemucs_6s.onnx
+```
+
+运行 `node scripts/verify-resources.mjs` 时，设置 `BANDBUDDY_REQUIRE_NATIVE_SIX=1` 可强制检查引擎和相关文件，即使引擎目录完全缺失也会报错。设置 `BANDBUDDY_REQUIRE_NATIVE_SIX_MODEL=1` 可在构建和资源检查时额外要求本地权重。已有权重始终要通过校验。GitHub 打包配置 `electron-builder.github.cjs` 会排除公开包内的模型，不影响本地文件。
 
 | 输入 | SHA-256 |
 | --- | --- |
@@ -27,11 +41,11 @@ node scripts/build-separation.mjs --model .tmp/deformer-lab/onnx-probes/htdemucs
 $env:BANDBUDDY_ORT_ARCHIVE = 'D:\cache\onnxruntime-win-x64-1.28.0.zip'
 ```
 
-构建脚本通过 vswhere 选择本机的 MSVC 和可再发行文件，可用 `CMAKE_EXECUTABLE` 指定 CMake。构建完成后 `resources/separation/win32-x64/` 包含可执行文件、模型、两个 ORT DLL、四个 VC++ 运行库 DLL、许可证和第三方声明。工具链版本会影响可执行文件的字节内容。
+构建脚本通过 vswhere 选择本机的 MSVC 和可再发行文件，可用 `CMAKE_EXECUTABLE` 指定 CMake。构建完成后 `resources/separation/win32-x64/` 包含可执行文件、两个 ORT DLL、四个 VC++ 运行库 DLL、许可证和第三方声明，模型为可选文件。工具链版本会影响可执行文件的字节内容。
 
 ## 运行接口
 
-输入为 44,100 Hz 双声道、交错 float32 小端 WAV，支持 IEEE_FLOAT、WAVE_FORMAT_EXTENSIBLE IEEE float 及带 ds64 的 RF64。输出目录可以不存在或为空。程序拒绝覆盖非空目录。
+命令行程序的 `--version` 自检无需模型。直接运行分轨时，`--model` 须指向可读取的本地 ONNX 文件。输入为 44,100 Hz 双声道、交错 float32 小端 WAV，支持 IEEE_FLOAT、WAVE_FORMAT_EXTENSIBLE IEEE float 及带 ds64 的 RF64。输出目录可以不存在或为空。程序拒绝覆盖非空目录。
 
 ```powershell
 $bin = 'resources\separation\win32-x64'
@@ -56,7 +70,7 @@ $bin = 'resources\separation\win32-x64'
 
 ## 验证
 
-默认回归仅使用全零输入。它检查三种 WAV 头、中文路径、进度与峰值、损坏数据、非有限值、非法偏移、模型缺失和非空目录保护。
+以下回归测试需要在引擎目录预置已校验的 `htdemucs_6s.onnx`。默认回归仅使用全零输入。它检查三种 WAV 头、中文路径、进度与峰值、损坏数据、非有限值、非法偏移、模型缺失和非空目录保护。
 
 ```powershell
 python -B tests/separation-native.py

@@ -30,11 +30,14 @@ describe('library dialogs', () => {
     const props = { onOpenChange: vi.fn(), onImported: vi.fn(), onOpenDuplicate: vi.fn(), onNeedsRuntime: vi.fn() }
     const { rerender } = render(<ImportDialog open {...props} />)
     expect(screen.queryByText('兼容六轨')).toBeNull()
+    expect(screen.queryByText(/109 MiB/)).toBeNull()
     rerender(<ImportDialog open nativeSix {...props} />)
     expect(screen.getByText('标准六轨').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText(/兼容六轨，按需下载约 109 MiB/)).toBeTruthy()
     fireEvent.click(screen.getByText('兼容六轨'))
-    expect(screen.getByText(/无需 Python/)).toBeTruthy()
+    expect(screen.getByText(/无需 Python/).textContent).toContain('本地缺少模型时从 ModelScope 下载约 109 MiB，之后可离线使用')
     fireEvent.click(screen.getByText('高质量四轨'))
+    expect(screen.queryByText(/109 MiB/)).toBeNull()
     const submit = vi.spyOn(window.bandbuddy.library, 'importSource')
     vi.spyOn(window.bandbuddy.library, 'chooseSource').mockResolvedValue({ path: 'test.wav', name: 'test.wav', inferredTitle: 'test' })
     fireEvent.click(screen.getByText('选择音频或视频文件'))
@@ -50,9 +53,33 @@ describe('library dialogs', () => {
       onImportLyrics={vi.fn()} onEditMetadata={vi.fn()} onReseparate={onReseparate} />)
     fireEvent.click(screen.getByText('重新分轨'))
     fireEvent.click(screen.getByText('兼容六轨'))
+    expect(screen.getByText(/ModelScope 下载约 109 MiB/)).toBeTruthy()
     expect(onReseparate).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText('生成兼容六轨'))
     expect(onReseparate).toHaveBeenCalledWith('onnx')
+  })
+
+  it('submits an on-demand six-track job only after the user confirms the import', async () => {
+    const submit = vi.spyOn(window.bandbuddy.library, 'importSource')
+    vi.spyOn(window.bandbuddy.library, 'chooseSource').mockResolvedValue({ path: 'test.wav', name: 'test.wav', inferredTitle: 'test' })
+    render(<ImportDialog open nativeSix onOpenChange={vi.fn()} onImported={vi.fn()} onOpenDuplicate={vi.fn()} onNeedsRuntime={vi.fn()} />)
+    fireEvent.click(screen.getByText('选择音频或视频文件'))
+    await screen.findByText('test.wav')
+    fireEvent.click(screen.getByText('兼容六轨'))
+    expect(submit).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('导入并处理'))
+    await waitFor(() => expect(submit).toHaveBeenCalledWith(expect.objectContaining({ separationMode: 'onnx' })))
+  })
+
+  it('explains on-demand CPU separation without requiring the extended runtime', async () => {
+    const settings = await window.bandbuddy.settings.get()
+    const runtime = await window.bandbuddy.runtime.get()
+    const install = vi.spyOn(window.bandbuddy.runtime, 'install')
+    render(<SettingsDrawer open onOpenChange={vi.fn()} runtime={{ ...runtime, nativeSix: true, status: 'missing' }}
+      settings={settings} onSaved={vi.fn()} onRefresh={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '分轨与运行环境' }))
+    expect(screen.getByText(/兼容六轨使用 CPU/).textContent).toContain('本地缺少模型时从 ModelScope 下载约 109 MiB')
+    expect(install).not.toHaveBeenCalled()
   })
 
   it('starts each import session with fresh metadata', async () => {

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { availableParallelism } from 'node:os'
 import { app } from 'electron'
-import { checkNativeSix, nativeSixAvailable } from './native-six.js'
+import { checkNativeSix, nativeSixAvailable, prepareNativeSixGraph } from './native-six.js'
 import { prepareRealtimeWeights } from './realtime-weights.js'
 import type { ComputeDevice, GpuInfo, RuntimeInfo } from '@shared/domain.js'
 import { matchRuntimeSourcePreset, RUNTIME_SOURCE_PRESETS, resolvePytorchSourceUrl, selectPytorchBackend } from '@shared/runtime-sources.js'
@@ -261,6 +261,10 @@ export class RuntimeManager {
 
   async checkNativeSix(signal: AbortSignal): Promise<void> {
     await checkNativeSix(this.paths, signal)
+  }
+
+  prepareNativeSix(modelRoot: string, signal: AbortSignal, status: (message: string, fraction: number) => void): Promise<string> {
+    return prepareNativeSixGraph(this.paths, modelRoot, this.network, this.database.getSettings().network, signal, status)
   }
 
   async prepareOfflineFour(modelRoot: string, signal: AbortSignal, status: (message: string) => void): Promise<void> {
